@@ -204,12 +204,12 @@ export const Footer: React.FC = () => {
                   onClick={() => {
                     setSelectedCategorySlug(null);
                     setSelectedSubcategorySlug(null);
-                    setActiveView('catalogue');
+                    setActiveView('all-products');
                     window.scrollTo({ top: 0, behavior: 'smooth' });
                   }}
                   className="hover:text-zinc-950 transition-colors duration-150 text-left cursor-pointer inline-block py-0.5"
                 >
-                  All Silhouettes
+                  All Products
                 </button>
               </li>
             </ul>

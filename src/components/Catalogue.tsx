@@ -472,6 +472,43 @@ export const Catalogue: React.FC = () => {
     <div className="w-full bg-white font-sans text-zinc-900 pb-20 sm:pb-12">
       {isBrowsingSubcategoryShowcase ? (
         <section className="w-full bg-zinc-950 overflow-hidden">
+          {/* Quick bar on Subcategory Showcase so customers can view All Products or All in this Category */}
+          <div className="w-full bg-white border-b border-zinc-200 px-3 sm:px-6 lg:px-8 py-2.5">
+            <div className="max-w-[1920px] mx-auto flex items-center justify-between gap-3">
+              <span className="text-[11px] sm:text-xs font-semibold uppercase tracking-[0.18em] text-zinc-900 truncate">
+                {currentCategory?.name || 'Collection'}
+              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  id="showcase-view-all-category"
+                  onClick={() => {
+                    setSelectedSubcategorySlug(null);
+                    setSubcategoriesShowcaseCategorySlug(null);
+                    window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
+                  }}
+                  className="px-3 py-1.5 text-[11px] font-semibold uppercase tracking-[0.14em] border border-zinc-300 text-zinc-800 hover:border-zinc-950 hover:text-black transition whitespace-nowrap cursor-pointer"
+                >
+                  All {currentCategory?.name || 'Styles'}
+                </button>
+                <button
+                  type="button"
+                  id="showcase-view-all-products"
+                  onClick={() => {
+                    setSelectedCategorySlug(null);
+                    setSelectedSubcategorySlug(null);
+                    setSubcategoriesShowcaseCategorySlug(null);
+                    setActiveView('all-products');
+                    window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
+                  }}
+                  className="px-3 py-1.5 text-[11px] font-semibold uppercase tracking-[0.14em] bg-zinc-950 text-white hover:bg-zinc-800 transition whitespace-nowrap cursor-pointer"
+                >
+                  All Products
+                </button>
+              </div>
+            </div>
+          </div>
+
           {/* 1. Mobile Subcategories (Stacked Full-Screen Banners) */}
           <div className="md:hidden w-full flex flex-col">
             {activeSubcategories.map((sub, idx) => {
@@ -707,53 +744,70 @@ export const Catalogue: React.FC = () => {
           </div>
 
           {/* ========================================================================= */}
-          {/* 2B. SUBCATEGORY QUICK FILTER CHIPS (e.g. Straight Fit, Regular Fit)        */}
+          {/* 2B. SUBCATEGORY & ALL PRODUCTS QUICK FILTER BAR                           */}
+          {/* Always provides direct "All Products" access alongside style filters      */}
           {/* ========================================================================= */}
-          {activeSubcategories.length > 0 && (
-            <div className="w-full bg-zinc-50/80 border-b border-zinc-200/90 py-2.5 px-3 sm:px-6 lg:px-8">
-              <div className="max-w-[1920px] mx-auto flex items-center gap-2 overflow-x-auto no-scrollbar">
-                <span className="text-[10px] font-bold uppercase tracking-[0.18em] text-zinc-400 mr-1 shrink-0 select-none">
-                  STYLE:
-                </span>
-                <button
-                  type="button"
-                  id="subcat-chip-all"
-                  onClick={() => {
-                    setSelectedSubcategorySlug(null);
-                    setSelectedSubSubcategorySlug(null);
-                  }}
-                  className={`px-3.5 py-1.5 rounded-full text-[11px] font-semibold uppercase tracking-wider transition shrink-0 cursor-pointer ${
-                    !selectedSubcategorySlug
-                      ? 'bg-zinc-950 text-white shadow-xs'
-                      : 'bg-white text-zinc-700 hover:bg-zinc-100 hover:text-black border border-zinc-200'
-                  }`}
-                >
-                  All {currentCategory?.name || 'Styles'}
-                </button>
-                {activeSubcategories.map((sub) => {
-                  const isSelected = selectedSubcategorySlug?.toLowerCase() === sub.slug.toLowerCase();
-                  return (
-                    <button
-                      key={sub.id}
-                      type="button"
-                      id={`subcat-chip-${sub.slug}`}
-                      onClick={() => {
-                        setSelectedSubcategorySlug(isSelected ? null : sub.slug);
-                        setSelectedSubSubcategorySlug(null);
-                      }}
-                      className={`px-3.5 py-1.5 rounded-full text-[11px] font-semibold uppercase tracking-wider transition shrink-0 cursor-pointer ${
-                        isSelected
-                          ? 'bg-zinc-950 text-white shadow-xs'
-                          : 'bg-white text-zinc-700 hover:bg-zinc-100 hover:text-black border border-zinc-200'
-                      }`}
-                    >
-                      {sub.name}
-                    </button>
-                  );
-                })}
-              </div>
+          <div className="w-full bg-zinc-50/80 border-b border-zinc-200/90 py-2.5 px-3 sm:px-6 lg:px-8">
+            <div className="max-w-[1920px] mx-auto flex items-center gap-2 overflow-x-auto no-scrollbar">
+              <button
+                type="button"
+                id="catalogue-all-products-btn"
+                onClick={() => {
+                  setSelectedCategorySlug(null);
+                  setSelectedSubcategorySlug(null);
+                  setSelectedSubSubcategorySlug(null);
+                  setSubcategoriesShowcaseCategorySlug(null);
+                  setActiveView('all-products');
+                  window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
+                }}
+                className="px-3.5 py-1.5 text-[11px] font-semibold uppercase tracking-[0.14em] transition whitespace-nowrap shrink-0 cursor-pointer border border-zinc-300 bg-white text-zinc-900 hover:border-zinc-950 hover:bg-zinc-950 hover:text-white"
+              >
+                All Products
+              </button>
+
+              {activeSubcategories.length > 0 && (
+                <>
+                  <span className="text-zinc-300 select-none shrink-0" aria-hidden="true">|</span>
+                  <button
+                    type="button"
+                    id="subcat-chip-all"
+                    onClick={() => {
+                      setSelectedSubcategorySlug(null);
+                      setSelectedSubSubcategorySlug(null);
+                    }}
+                    className={`px-3.5 py-1.5 text-[11px] font-semibold uppercase tracking-[0.14em] transition whitespace-nowrap shrink-0 cursor-pointer border ${
+                      !selectedSubcategorySlug
+                        ? 'bg-zinc-950 text-white border-zinc-950'
+                        : 'bg-white text-zinc-700 border-zinc-200 hover:border-zinc-900 hover:text-black'
+                    }`}
+                  >
+                    All {currentCategory?.name || 'Styles'}
+                  </button>
+                  {activeSubcategories.map((sub) => {
+                    const isSelected = selectedSubcategorySlug?.toLowerCase() === sub.slug.toLowerCase();
+                    return (
+                      <button
+                        key={sub.id}
+                        type="button"
+                        id={`subcat-chip-${sub.slug}`}
+                        onClick={() => {
+                          setSelectedSubcategorySlug(isSelected ? null : sub.slug);
+                          setSelectedSubSubcategorySlug(null);
+                        }}
+                        className={`px-3.5 py-1.5 text-[11px] font-semibold uppercase tracking-[0.14em] transition whitespace-nowrap shrink-0 cursor-pointer border ${
+                          isSelected
+                            ? 'bg-zinc-950 text-white border-zinc-950'
+                            : 'bg-white text-zinc-700 border-zinc-200 hover:border-zinc-900 hover:text-black'
+                        }`}
+                      >
+                        {sub.name}
+                      </button>
+                    );
+                  })}
+                </>
+              )}
             </div>
-          )}
+          </div>
 
           {/* ========================================================================= */}
           {/* 2C. SUB-SUBCATEGORY (VARIETY / CHILD STYLES) FILTER CHIPS                 */}
@@ -915,18 +969,22 @@ export const Catalogue: React.FC = () => {
                 </span>
                 <div className="space-y-2 text-xs">
                   <button
+                    type="button"
                     onClick={() => {
                       setSelectedCategorySlug(null);
                       setSelectedSubcategorySlug(null);
+                      setSubcategoriesShowcaseCategorySlug(null);
+                      setIsFilterDrawerOpen(false);
+                      setActiveView('all-products');
                     }}
-                    className={`w-full text-left py-1.5 px-2 flex items-center justify-between transition ${
+                    className={`w-full text-left py-1.5 px-2 flex items-center justify-between transition cursor-pointer ${
                       !selectedCategorySlug
                         ? 'text-black font-bold bg-zinc-100'
                         : 'text-zinc-600 hover:text-black'
                     }`}
                   >
-                    <span>All Silhouettes</span>
-                    <span className="text-zinc-400">
+                    <span>All Products</span>
+                    <span className="text-zinc-400 tabular-nums">
                       {products.filter((p) => p.published !== false).length}
                     </span>
                   </button>

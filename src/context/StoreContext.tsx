@@ -679,6 +679,7 @@ function rehydrateProductFromFirestore(raw: Partial<Product>): Partial<Product> 
 
 export type ActiveView =
   | 'home'
+  | 'all-products'
   | 'catalogue'
   | 'product-detail'
   | 'cart'
@@ -1332,6 +1333,11 @@ export function parseCurrentLocation(allProducts?: Product[]): {
     return { view: 'product-detail', productId: foundId, categorySlug: null, subcategorySlug: null, blogId: null };
   }
 
+  // Dedicated All Products page: /all-products or /products
+  if (first === 'all-products' || (first === 'products' && !segments[1])) {
+    return { view: 'all-products', productId: null, categorySlug: null, subcategorySlug: null, blogId: null };
+  }
+
   // Collections & Catalogue:
   // /collection
   // /collection/:cat
@@ -1391,6 +1397,7 @@ export function computeTargetPath(
   allProducts: Product[]
 ): string {
   if (view === 'admin') return '/admin';
+  if (view === 'all-products') return '/all-products';
   if (view === 'product-detail') {
     if (prodId) {
       const prod = allProducts.find((p) => p.id === prodId || p.slug === prodId);

@@ -257,6 +257,7 @@ export const UniversalPaymentPanel: React.FC<UniversalPaymentPanelProps> = ({
   // Field change handler
   const handleFieldChange = (field: keyof PaymentGatewayConfig, value: any) => {
     if (!currentGateway) return;
+    if (saveButtonState === 'error') setSaveButtonState('idle');
     setGateways((prev) =>
       prev.map((g) => {
         if (g.id === currentGateway.id) {
@@ -407,6 +408,7 @@ export const UniversalPaymentPanel: React.FC<UniversalPaymentPanelProps> = ({
 
   // Save changes
   const handleSaveChanges = async () => {
+    if (saveButtonState === 'saving') return;
     if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
     setSaveButtonState('saving');
     setSaveError(null);
@@ -421,21 +423,32 @@ export const UniversalPaymentPanel: React.FC<UniversalPaymentPanelProps> = ({
     }));
     setGateways(cleaned);
 
-    const result = await updatePaymentGateways(cleaned, activeDomesticId, activeInternationalId);
-    if (result?.success !== false) {
-      setSaveButtonState('saved');
+    try {
+      const result = await updatePaymentGateways(cleaned, activeDomesticId, activeInternationalId);
+      if (result?.success !== false) {
+        setSaveButtonState('saved');
+        saveTimerRef.current = window.setTimeout(() => {
+          setSaveButtonState('idle');
+        }, 2000);
+      } else {
+        setSaveButtonState('error');
+        setSaveError(result?.error || 'Failed to save payment gateway settings. Please try again.');
+        saveTimerRef.current = window.setTimeout(() => {
+          setSaveButtonState('idle');
+        }, 2500);
+      }
+    } catch (err: any) {
+      setSaveButtonState('error');
+      setSaveError(err?.message || 'Failed to save payment gateway settings. Please try again.');
       saveTimerRef.current = window.setTimeout(() => {
         setSaveButtonState('idle');
-      }, 2000);
-    } else {
-      setSaveButtonState('error');
-      setSaveError(result?.error || 'Failed to save payment gateway settings. Please try again.');
+      }, 2500);
     }
   };
 
   // Test connection
   const handleTestConnection = async () => {
-    if (!currentGateway) return;
+    if (!currentGateway || testButtonState === 'testing') return;
     if (testTimerRef.current) window.clearTimeout(testTimerRef.current);
 
     const cleanKey = cleanPaymentCredential(currentGateway.apiKey);

@@ -237,6 +237,7 @@ export const UniversalLogisticsPanel: React.FC<UniversalLogisticsPanelProps> = (
   // Field change handler (auto-syncs Delhivery API host when environment switches)
   const handleFieldChange = (field: keyof ShippingChannelConfig, value: any) => {
     if (!currentChannel) return;
+    if (saveButtonState === 'error') setSaveButtonState('idle');
     setChannels((prev) =>
       prev.map((ch) => {
         if (ch.id === currentChannel.id) {
@@ -378,6 +379,7 @@ export const UniversalLogisticsPanel: React.FC<UniversalLogisticsPanelProps> = (
 
   // Save changes
   const handleSaveChanges = async () => {
+    if (saveButtonState === 'saving') return;
     if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
     setSaveButtonState('saving');
     setSaveError(null);
@@ -395,21 +397,32 @@ export const UniversalLogisticsPanel: React.FC<UniversalLogisticsPanelProps> = (
     }));
     setChannels(updatedChannels);
 
-    const result = await updateShippingChannels(updatedChannels, activeChannelId);
-    if (result?.success !== false) {
-      setSaveButtonState('saved');
+    try {
+      const result = await updateShippingChannels(updatedChannels, activeChannelId);
+      if (result?.success !== false) {
+        setSaveButtonState('saved');
+        saveTimerRef.current = window.setTimeout(() => {
+          setSaveButtonState('idle');
+        }, 2000);
+      } else {
+        setSaveButtonState('error');
+        setSaveError(result?.error || 'Failed to save courier settings. Please try again.');
+        saveTimerRef.current = window.setTimeout(() => {
+          setSaveButtonState('idle');
+        }, 2500);
+      }
+    } catch (err: any) {
+      setSaveButtonState('error');
+      setSaveError(err?.message || 'Failed to save courier settings. Please try again.');
       saveTimerRef.current = window.setTimeout(() => {
         setSaveButtonState('idle');
-      }, 2000);
-    } else {
-      setSaveButtonState('error');
-      setSaveError(result?.error || 'Failed to save courier settings. Please try again.');
+      }, 2500);
     }
   };
 
   // Test connection
   const handleTestConnection = async () => {
-    if (!currentChannel) return;
+    if (!currentChannel || testButtonState === 'testing') return;
     if (testTimerRef.current) window.clearTimeout(testTimerRef.current);
 
     if (!currentChannel.apiKey || !currentChannel.apiKey.trim()) {

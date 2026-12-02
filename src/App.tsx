@@ -11,6 +11,7 @@ import { TrackOrder } from './components/TrackOrder';
 import { MyAccount } from './components/MyAccount';
 import { ContactUs } from './components/ContactUs';
 import { Catalogue } from './components/Catalogue';
+import { AllProductsPage } from './components/AllProductsPage';
 import { Blogs } from './components/Blogs';
 import { WishlistView } from './components/WishlistView';
 import { SearchModal } from './components/SearchModal';
@@ -426,7 +427,16 @@ const StoreContent: React.FC = () => {
         }
       }
 
-      // 4. Catalogue (/catalogue or /shop)
+      // 4. Dedicated All Products Page (/all-products) & Catalogue (/catalogue or /shop)
+      if (first === 'all-products' || (first === 'products' && !second)) {
+        setSelectedCategorySlug(null);
+        setSelectedSubcategorySlug(null);
+        setSelectedProductId(null);
+        setIsLoginOpen(false);
+        setActiveView('all-products');
+        return;
+      }
+
       if (first === 'catalogue' || first === 'catalog' || first === 'shop' || first === 'products') {
         if (second) {
           const matchedCat = findCategory(second);
@@ -442,7 +452,7 @@ const StoreContent: React.FC = () => {
         setSelectedCategorySlug(null);
         setSelectedSubcategorySlug(null);
         setIsLoginOpen(false);
-        setActiveView('catalogue');
+        setActiveView('all-products');
         return;
       }
 
@@ -618,6 +628,8 @@ const StoreContent: React.FC = () => {
     switch (activeView) {
       case 'home':
         return <HomeView />;
+      case 'all-products':
+        return <AllProductsPage />;
       case 'catalogue':
         return <Catalogue />;
       case 'product-detail':

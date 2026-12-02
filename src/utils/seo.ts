@@ -45,6 +45,7 @@ export function resolveCanonicalPath({
 }: CanonicalRouteInput): string {
   if (isLoginOpen) return '/login';
   if (activeView === 'home') return '/';
+  if (activeView === 'all-products') return '/all-products';
 
   if (activeView === 'catalogue') {
     if (selectedCategorySlug) {
@@ -551,6 +552,30 @@ export function buildSeoData({
         '@context': 'https://schema.org',
         '@type': 'CollectionPage',
         name: `All Collections | ${brandName}`,
+        description,
+        url: canonicalUrl,
+      },
+    };
+  }
+
+  // 2B. DEDICATED ALL PRODUCTS PAGE
+  if (activeView === 'all-products') {
+    const title = `All Products — Kurtis, Kurti Sets, Trousers & Jewellery | ${brandName}`;
+    const description = `Shop all ${brandName} designer ethnic wear in one place — handcrafted Kurtis, Kurti Sets, tailored Trousers, and fine Jewellery with pan-India delivery.`;
+
+    return {
+      title,
+      description,
+      keywords: `all products, designer kurtis, kurti sets, trousers, ethnic jewellery, ${brandName}`,
+      canonicalUrl,
+      robots: 'index, follow',
+      ogSiteName: brandName,
+      ogType: 'website',
+      ogImage: defaultImage,
+      jsonLd: {
+        '@context': 'https://schema.org',
+        '@type': 'CollectionPage',
+        name: `All Products | ${brandName}`,
         description,
         url: canonicalUrl,
       },

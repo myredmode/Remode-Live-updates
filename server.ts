@@ -1653,8 +1653,10 @@ async function startServer() {
       const nowIso = new Date().toISOString();
 
       let savedOrder: any;
+      let prevOrderSnapshot: any = null;
       if (idx >= 0) {
         const prevOrder = existing[idx];
+        prevOrderSnapshot = prevOrder;
         // Never allow stale client payload to regress authoritative webhook/manual confirmation transitions
         const prevSync = Number(prevOrder.syncVersion || 0);
         const incSync = Number(incoming.syncVersion || 0);
@@ -1742,6 +1744,59 @@ async function startServer() {
           await persistOrderToFirestore(refreshed);
         }
         return res.json({ success: true, order: refreshed, whatsappAutomation: waResult });
+      }
+
+      // Existing order update transitions (e.g., website customer cancel via TrackOrder.tsx, or manual courier status update)
+      if (prevOrderSnapshot) {
+        const prevSt = String(prevOrderSnapshot.orderStatus || '').toLowerCase();
+        const nextSt = String(savedOrder.orderStatus || '').toLowerCase();
+        const waPolicy = getEffectiveWhatsAppPolicy();
+
+        if (!prevSt.includes('cancel') && nextSt.includes('cancel')) {
+          const restoreResult = restoreOrderStockAtomicallyOnce(savedOrder);
+          recordConfirmationAuditLog({
+            orderId: savedOrder.id,
+            eventType: 'ORDER_CANCELLED_WEBSITE',
+            previousStatus: String(prevOrderSnapshot.orderStatus || 'Upcoming'),
+            newStatus: 'Cancelled',
+            confirmationMethod: 'System',
+            notes: `Order cancelled via storefront/update (${savedOrder.cancellationReason || 'Customer/Order Update'}). Stock restored: ${
+              restoreResult.restored ? `${restoreResult.restoredUnits} unit(s)` : 'already restored/none'
+            }.`,
+          });
+          if (!waPolicy.isLegacyTemplateMode) {
+            await dispatchLifecycleWhatsAppTemplate({
+              order: savedOrder,
+              messageType: 'order_cancelled',
+            }).catch(() => {});
+          }
+          const refreshed = readServerOrders().find((o) => o.id === savedOrder.id) || savedOrder;
+          if (isServerFirestoreEnabled()) {
+            await persistOrderToFirestore(refreshed);
+          }
+          return res.json({ success: true, order: refreshed });
+        }
+
+        const wasShipped = prevSt.includes('transit') || prevSt.includes('shipped') || prevSt.includes('dispatched');
+        const isNowShipped = nextSt.includes('transit') || nextSt.includes('shipped') || nextSt.includes('dispatched');
+        const genuineAwb = String(savedOrder.awb_number || savedOrder.shipmozo?.awb || '').trim();
+        if (!wasShipped && isNowShipped && genuineAwb && !waPolicy.isLegacyTemplateMode && waPolicy.orderDispatchTrackingEnabled) {
+          await dispatchLifecycleWhatsAppTemplate({
+            order: savedOrder,
+            messageType: 'order_shipped',
+            awb: genuineAwb,
+            courierName: savedOrder.courier_name || savedOrder.shipmozo?.courier || 'Delhivery',
+          }).catch(() => {});
+        }
+
+        const wasDelivered = prevSt.includes('deliver') || prevSt === 'completed';
+        const isNowDelivered = nextSt.includes('deliver') || nextSt === 'completed';
+        if (!wasDelivered && isNowDelivered && !waPolicy.isLegacyTemplateMode && waPolicy.deliveredReviewEnabled) {
+          await dispatchLifecycleWhatsAppTemplate({
+            order: savedOrder,
+            messageType: 'order_delivered',
+          }).catch(() => {});
+        }
       }
 
       return res.json({ success: true, order: savedOrder });
@@ -3174,6 +3229,13 @@ async function startServer() {
     customerPhone: string;
     messageType:
       | 'order_confirmation'
+      | 'prepaid_payment'
+      | 'order_confirmed'
+      | 'cancel_reason'
+      | 'order_cancelled'
+      | 'order_shipped'
+      | 'order_delivered'
+      | 'support_reply'
       | 'reminder_23h'
       | 'confirm_ack'
       | 'cancel_ack'
@@ -3189,7 +3251,7 @@ async function startServer() {
     failedAt?: string;
     scheduledFor?: string;
     customerReply?: string;
-    replyAction?: 'YES' | 'CANCEL' | 'OTHER';
+    replyAction?: 'YES' | 'CANCEL' | 'CANCEL_REASON' | 'EDIT_REQUEST' | 'OTHER';
     errorCode?: string;
     errorMessage?: string;
     retryCount: number;
@@ -3205,6 +3267,12 @@ async function startServer() {
     statuses: Record<string, string>;
     remindersSent: Record<string, string>;
     confirmationsSent: Record<string, string>;
+    prepaidPaymentSent: Record<string, string>;
+    orderConfirmedSent: Record<string, string>;
+    cancelReasonSent: Record<string, string>;
+    orderCancelledSent: Record<string, string>;
+    orderShippedSent: Record<string, string>;
+    orderDeliveredSent: Record<string, string>;
   }
 
   interface ConfirmationAuditLogRecord {
@@ -3226,6 +3294,7 @@ async function startServer() {
   const whatsappProcessedDbPath = path.join(dataDir, 'whatsapp-processed-events.json');
   const confirmationAuditLogsDbPath = path.join(dataDir, 'confirmation-audit-logs.json');
   const waConfirmationInFlight = new Set<string>();
+  const waLifecycleInFlight = new Set<string>();
   const waConfirmAtomicLock = new Set<string>();
   const waCancelAtomicLock = new Set<string>();
   const waReminderInFlight = new Set<string>();
@@ -3339,35 +3408,60 @@ async function startServer() {
   }
 
   function readProcessedWhatsAppEvents(): ProcessedWhatsAppEventsState {
+    const emptyState: ProcessedWhatsAppEventsState = {
+      messages: {},
+      statuses: {},
+      remindersSent: {},
+      confirmationsSent: {},
+      prepaidPaymentSent: {},
+      orderConfirmedSent: {},
+      cancelReasonSent: {},
+      orderCancelledSent: {},
+      orderShippedSent: {},
+      orderDeliveredSent: {},
+    };
     try {
       if (fs.existsSync(whatsappProcessedDbPath)) {
         const parsed = JSON.parse(fs.readFileSync(whatsappProcessedDbPath, 'utf-8'));
         if (parsed && typeof parsed === 'object') {
+          const obj = (v: any) => (v && typeof v === 'object' ? v : {});
           return {
-            messages: parsed.messages && typeof parsed.messages === 'object' ? parsed.messages : {},
-            statuses: parsed.statuses && typeof parsed.statuses === 'object' ? parsed.statuses : {},
-            remindersSent: parsed.remindersSent && typeof parsed.remindersSent === 'object' ? parsed.remindersSent : {},
-            confirmationsSent:
-              parsed.confirmationsSent && typeof parsed.confirmationsSent === 'object' ? parsed.confirmationsSent : {},
+            messages: obj(parsed.messages),
+            statuses: obj(parsed.statuses),
+            remindersSent: obj(parsed.remindersSent),
+            confirmationsSent: obj(parsed.confirmationsSent),
+            prepaidPaymentSent: obj(parsed.prepaidPaymentSent),
+            orderConfirmedSent: obj(parsed.orderConfirmedSent),
+            cancelReasonSent: obj(parsed.cancelReasonSent),
+            orderCancelledSent: obj(parsed.orderCancelledSent),
+            orderShippedSent: obj(parsed.orderShippedSent),
+            orderDeliveredSent: obj(parsed.orderDeliveredSent),
           };
         }
       }
     } catch {}
-    return { messages: {}, statuses: {}, remindersSent: {}, confirmationsSent: {} };
+    return emptyState;
   }
 
   function writeProcessedWhatsAppEvents(state: ProcessedWhatsAppEventsState) {
     try {
-      const trimMap = (obj: Record<string, string>, maxEntries = 2000): Record<string, string> => {
+      const trimMap = (obj: Record<string, string> | undefined, maxEntries = 2000): Record<string, string> => {
+        if (!obj || typeof obj !== 'object') return {};
         const entries = Object.entries(obj);
         if (entries.length <= maxEntries) return obj;
         return Object.fromEntries(entries.slice(-maxEntries));
       };
-      const trimmed = {
+      const trimmed: ProcessedWhatsAppEventsState = {
         messages: trimMap(state.messages),
         statuses: trimMap(state.statuses),
         remindersSent: trimMap(state.remindersSent),
         confirmationsSent: trimMap(state.confirmationsSent),
+        prepaidPaymentSent: trimMap(state.prepaidPaymentSent),
+        orderConfirmedSent: trimMap(state.orderConfirmedSent),
+        cancelReasonSent: trimMap(state.cancelReasonSent),
+        orderCancelledSent: trimMap(state.orderCancelledSent),
+        orderShippedSent: trimMap(state.orderShippedSent),
+        orderDeliveredSent: trimMap(state.orderDeliveredSent),
       };
       writeJsonAtomic(whatsappProcessedDbPath, trimmed);
       if (isServerFirestoreEnabled()) {
@@ -3382,10 +3476,25 @@ async function startServer() {
     const cfg = readServerIntegrations();
     const waCfg = cfg.whatsappSettings || {};
     const isDeleted = cfg.whatsappIntegrationDeleted === true;
+    const confirmationTemplateName = (
+      waCfg.confirmationTemplateName ||
+      process.env.WHATSAPP_CONFIRMATION_TEMPLATE ||
+      'redmode_cod_confirmation'
+    ).trim();
+    const isLegacyTemplateMode =
+      confirmationTemplateName === 'redmode_order_confirmation' &&
+      !waCfg.prepaidPaymentTemplateName &&
+      !waCfg.orderConfirmedTemplateName;
     return {
       enabled: !isDeleted && waCfg.enabled !== false,
       orderConfirmationEnabled: !isDeleted && waCfg.orderConfirmationEnabled !== false,
       reminder23hEnabled: !isDeleted && waCfg.reminder23hEnabled !== false,
+      orderDispatchTrackingEnabled: !isDeleted && waCfg.orderDispatchTrackingEnabled !== false,
+      deliveredReviewEnabled: !isDeleted && waCfg.deliveredReviewEnabled !== false,
+      cancelReasonEnabled:
+        !isDeleted &&
+        (waCfg.cancelReasonEnabled !== undefined ? Boolean(waCfg.cancelReasonEnabled) : !isLegacyTemplateMode),
+      isLegacyTemplateMode,
       confirmCodOrders: waCfg.confirmCodOrders !== false,
       confirmPrepaidOrders: waCfg.confirmPrepaidOrders !== false,
       respectSendingWindow: waCfg.respectSendingWindow !== false,
@@ -3401,10 +3510,36 @@ async function startServer() {
         typeof waCfg.manualFollowUpHours === 'number' && waCfg.manualFollowUpHours > 0
           ? waCfg.manualFollowUpHours
           : 26,
-      confirmationTemplateName: (
-        waCfg.confirmationTemplateName ||
-        process.env.WHATSAPP_CONFIRMATION_TEMPLATE ||
-        'redmode_order_confirmation'
+      confirmationTemplateName,
+      prepaidPaymentTemplateName: (
+        waCfg.prepaidPaymentTemplateName ||
+        process.env.WHATSAPP_PREPAID_PAYMENT_TEMPLATE ||
+        'redmode_prepaid_payment'
+      ).trim(),
+      orderConfirmedTemplateName: (
+        waCfg.orderConfirmedTemplateName ||
+        process.env.WHATSAPP_ORDER_CONFIRMED_TEMPLATE ||
+        'redmode_order_confirmed'
+      ).trim(),
+      cancelReasonTemplateName: (
+        waCfg.cancelReasonTemplateName ||
+        process.env.WHATSAPP_CANCEL_REASON_TEMPLATE ||
+        'redmode_cancel_reason'
+      ).trim(),
+      orderCancelledTemplateName: (
+        waCfg.orderCancelledTemplateName ||
+        process.env.WHATSAPP_ORDER_CANCELLED_TEMPLATE ||
+        'redmode_order_cancelled'
+      ).trim(),
+      orderShippedTemplateName: (
+        waCfg.orderShippedTemplateName ||
+        process.env.WHATSAPP_ORDER_SHIPPED_TEMPLATE ||
+        'redmode_order_shipped'
+      ).trim(),
+      orderDeliveredTemplateName: (
+        waCfg.orderDeliveredTemplateName ||
+        process.env.WHATSAPP_ORDER_DELIVERED_TEMPLATE ||
+        'redmode_order_delivered'
       ).trim(),
       reminderTemplateName: (
         waCfg.reminderTemplateName ||
@@ -3788,9 +3923,343 @@ async function startServer() {
     }
   }
 
+  function formatIstDeliveryDate(isoOrDate?: string | Date): string {
+    try {
+      const dt = isoOrDate ? new Date(isoOrDate) : new Date();
+      if (Number.isNaN(dt.getTime())) throw new Error('Invalid date');
+      return new Intl.DateTimeFormat('en-IN', {
+        timeZone: 'Asia/Kolkata',
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric',
+      }).format(dt);
+    } catch {
+      return new Date().toISOString().slice(0, 10);
+    }
+  }
+
+  type LifecycleWhatsAppTemplateType =
+    | 'prepaid_payment'
+    | 'order_confirmed'
+    | 'cancel_reason'
+    | 'order_cancelled'
+    | 'order_shipped'
+    | 'order_delivered';
+
+  async function dispatchLifecycleWhatsAppTemplate(params: {
+    order: any;
+    messageType: LifecycleWhatsAppTemplateType;
+    awb?: string;
+    courierName?: string;
+    estimatedDelivery?: string;
+    allowDuplicate?: boolean;
+  }): Promise<{
+    success: boolean;
+    skipped?: boolean;
+    reason?: string;
+    wamid?: string;
+    templateName?: string;
+    log?: WhatsAppMessageLogRecord;
+    error?: string;
+    errorCode?: string;
+  }> {
+    const { order, messageType } = params;
+    const normId = normalizeWaOrderId(order?.id);
+    if (!normId) {
+      return { success: false, skipped: true, reason: 'missing_order_id' };
+    }
+
+    const dedupMapKey: Record<LifecycleWhatsAppTemplateType, keyof ProcessedWhatsAppEventsState> = {
+      prepaid_payment: 'prepaidPaymentSent',
+      order_confirmed: 'orderConfirmedSent',
+      cancel_reason: 'cancelReasonSent',
+      order_cancelled: 'orderCancelledSent',
+      order_shipped: 'orderShippedSent',
+      order_delivered: 'orderDeliveredSent',
+    };
+    const lockKey = `${messageType}:${normId}`;
+    if (waLifecycleInFlight.has(lockKey)) {
+      return { success: false, skipped: true, reason: 'in_flight' };
+    }
+
+    const processedBefore = readProcessedWhatsAppEvents();
+    const mapField = dedupMapKey[messageType];
+    if (!params.allowDuplicate && processedBefore[mapField]?.[normId]) {
+      return { success: true, skipped: true, reason: 'already_sent' };
+    }
+
+    const policy = getEffectiveWhatsAppPolicy();
+    const creds = getEffectiveWhatsAppCreds();
+    const nowIso = new Date().toISOString();
+    const vars = buildOrderSummaryVariables(order);
+    const rawPhone = order?.customer?.mobile || order?.customer?.phone || '';
+    const formattedTo = normalizeIndianPhoneForWa(rawPhone);
+    const logId = `walog_${messageType}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+
+    let templateName = '';
+    let components: any[] = [];
+    let payloadSummary = '';
+
+    if (messageType === 'prepaid_payment') {
+      templateName = policy.prepaidPaymentTemplateName;
+      const paymentRef = String(
+        order?.razorpayPaymentId ||
+          order?.paypalOrderId ||
+          order?.paymentId ||
+          order?.transactionId ||
+          vars.orderId
+      )
+        .trim()
+        .slice(0, 100);
+      const paymentMethod = String(
+        order?.paymentMethodLabel ||
+          (order?.razorpayPaymentId
+            ? 'UPI / Card (Razorpay)'
+            : order?.paypalOrderId
+            ? 'PayPal'
+            : 'Online Prepaid')
+      )
+        .trim()
+        .slice(0, 80);
+      components = [
+        {
+          type: 'body',
+          parameters: [
+            { type: 'text', text: vars.customerName },
+            { type: 'text', text: vars.orderId },
+            { type: 'text', text: vars.amount },
+            { type: 'text', text: paymentRef },
+            { type: 'text', text: paymentMethod },
+          ],
+        },
+      ];
+      payloadSummary = `${vars.orderId} | ${vars.customerName} | Paid ${vars.amount} | Ref: ${paymentRef} (${paymentMethod})`;
+    } else if (messageType === 'order_confirmed') {
+      templateName = policy.orderConfirmedTemplateName;
+      components = [
+        {
+          type: 'body',
+          parameters: [
+            { type: 'text', text: vars.customerName },
+            { type: 'text', text: vars.itemsSummary },
+          ],
+        },
+      ];
+      payloadSummary = `${vars.orderId} | ${vars.customerName} | Confirmed: ${vars.itemsSummary}`;
+    } else if (messageType === 'cancel_reason') {
+      // Omit button components: Meta renders all static template quick-reply buttons automatically and returns msg.button.text
+      templateName = policy.cancelReasonTemplateName;
+      components = [
+        {
+          type: 'body',
+          parameters: [
+            { type: 'text', text: vars.customerName },
+            { type: 'text', text: vars.orderId },
+          ],
+        },
+      ];
+      payloadSummary = `${vars.orderId} | ${vars.customerName} | Cancel reason prompt`;
+    } else if (messageType === 'order_cancelled') {
+      templateName = policy.orderCancelledTemplateName;
+      components = [
+        {
+          type: 'body',
+          parameters: [
+            { type: 'text', text: vars.customerName },
+            { type: 'text', text: vars.orderId },
+          ],
+        },
+      ];
+      payloadSummary = `${vars.orderId} | ${vars.customerName} | Order Cancelled`;
+    } else if (messageType === 'order_shipped') {
+      const cleanAwb = String(params.awb || order?.awb_number || order?.shipmozo?.awb || '').trim();
+      if (!cleanAwb || cleanAwb.length < 5 || /^(mock|fake|pending|none|na)$/i.test(cleanAwb)) {
+        return { success: false, skipped: true, reason: 'missing_genuine_awb' };
+      }
+      templateName = policy.orderShippedTemplateName;
+      const courierName = String(
+        params.courierName || order?.courier_name || order?.shipmozo?.courier || 'Delhivery'
+      )
+        .trim()
+        .slice(0, 60);
+      const estimatedDelivery = String(params.estimatedDelivery || order?.estimatedDelivery || '3-5 business days')
+        .trim()
+        .slice(0, 60);
+      components = [
+        {
+          type: 'body',
+          parameters: [
+            { type: 'text', text: vars.customerName },
+            { type: 'text', text: vars.orderId },
+            { type: 'text', text: courierName },
+            { type: 'text', text: cleanAwb },
+            { type: 'text', text: estimatedDelivery },
+          ],
+        },
+        {
+          type: 'button',
+          sub_type: 'url',
+          index: '0',
+          parameters: [{ type: 'text', text: cleanAwb }],
+        },
+      ];
+      payloadSummary = `${vars.orderId} | ${vars.customerName} | Shipped via ${courierName} AWB ${cleanAwb} (${estimatedDelivery})`;
+    } else if (messageType === 'order_delivered') {
+      templateName = policy.orderDeliveredTemplateName;
+      const deliveryDateStr = formatIstDeliveryDate(order?.deliveredAt || nowIso);
+      components = [
+        {
+          type: 'body',
+          parameters: [
+            { type: 'text', text: vars.customerName },
+            { type: 'text', text: vars.orderId },
+            { type: 'text', text: vars.itemsSummary },
+            { type: 'text', text: deliveryDateStr },
+          ],
+        },
+      ];
+      payloadSummary = `${vars.orderId} | ${vars.customerName} | Delivered on ${deliveryDateStr} | ${vars.itemsSummary}`;
+    }
+
+    if (!policy.enabled || !creds.token || !creds.phoneNumberId || !formattedTo || formattedTo.length < 10) {
+      const errCode = !policy.enabled
+        ? 'INTEGRATION_DISABLED'
+        : !formattedTo || formattedTo.length < 10
+        ? 'INVALID_PHONE'
+        : 'MISSING_CREDENTIALS';
+      const errMsg = !policy.enabled
+        ? 'Meta WhatsApp Cloud API integration is deactivated.'
+        : !formattedTo || formattedTo.length < 10
+        ? 'Valid customer phone number is required for WhatsApp delivery.'
+        : 'WhatsApp Cloud API Access Token or Phone Number ID is not configured.';
+      const log = upsertWhatsAppLog({
+        id: logId,
+        orderId: order.id,
+        customerName: vars.customerName,
+        customerPhone: formattedTo || rawPhone || 'Missing',
+        messageType,
+        direction: 'outbound',
+        templateName,
+        status: 'failed',
+        sentAt: nowIso,
+        failedAt: nowIso,
+        errorCode: errCode,
+        errorMessage: errMsg,
+        retryCount: 0,
+        maxRetries: 2,
+        retryStatus: 'none',
+        payloadSummary,
+        updatedAt: nowIso,
+      });
+      return { success: false, templateName, log, error: errMsg, errorCode: errCode };
+    }
+
+    waLifecycleInFlight.add(lockKey);
+    try {
+      const metaEndpoint = `${policy.apiEndpoint}/${creds.phoneNumberId}/messages`;
+      const metaRes = await fetch(metaEndpoint, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${creds.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          messaging_product: 'whatsapp',
+          recipient_type: 'individual',
+          to: formattedTo,
+          type: 'template',
+          template: {
+            name: templateName,
+            language: { code: policy.templateLanguageCode || 'en' },
+            components,
+          },
+        }),
+      });
+      const metaData: any = await metaRes.json().catch(() => ({}));
+      const wamid = metaData?.messages?.[0]?.id;
+
+      if (!metaRes.ok || !wamid) {
+        const errCode = String(metaData?.error?.code || metaRes.status || 'META_API_ERROR');
+        const errMsg =
+          metaData?.error?.error_user_msg ||
+          metaData?.error?.message ||
+          `Meta WhatsApp API returned HTTP ${metaRes.status}`;
+        const log = upsertWhatsAppLog({
+          id: logId,
+          orderId: order.id,
+          customerName: vars.customerName,
+          customerPhone: formattedTo,
+          messageType,
+          direction: 'outbound',
+          templateName,
+          status: 'failed',
+          sentAt: nowIso,
+          failedAt: nowIso,
+          errorCode: errCode,
+          errorMessage: errMsg,
+          retryCount: 1,
+          maxRetries: 2,
+          retryStatus: 'none',
+          payloadSummary,
+          updatedAt: nowIso,
+        });
+        return { success: false, templateName, log, error: errMsg, errorCode: errCode };
+      }
+
+      // Mark sent durably ONLY after Meta returns real wamid
+      const latestProcessed = readProcessedWhatsAppEvents();
+      latestProcessed[mapField][normId] = nowIso;
+      writeProcessedWhatsAppEvents(latestProcessed);
+
+      const log = upsertWhatsAppLog({
+        id: logId,
+        wamid,
+        orderId: order.id,
+        customerName: vars.customerName,
+        customerPhone: formattedTo,
+        messageType,
+        direction: 'outbound',
+        templateName,
+        status: 'sent',
+        sentAt: nowIso,
+        retryCount: 0,
+        maxRetries: 2,
+        retryStatus: 'none',
+        payloadSummary,
+        updatedAt: nowIso,
+      });
+
+      return { success: true, wamid, templateName, log };
+    } catch (err: any) {
+      const errMsg = err?.message || 'Network failure contacting Meta WhatsApp Cloud API.';
+      const log = upsertWhatsAppLog({
+        id: logId,
+        orderId: order.id,
+        customerName: vars.customerName,
+        customerPhone: formattedTo,
+        messageType,
+        direction: 'outbound',
+        templateName,
+        status: 'failed',
+        sentAt: nowIso,
+        failedAt: nowIso,
+        errorCode: 'NETWORK_ERROR',
+        errorMessage: errMsg,
+        retryCount: 1,
+        maxRetries: 2,
+        retryStatus: 'none',
+        payloadSummary,
+        updatedAt: nowIso,
+      });
+      return { success: false, templateName, log, error: errMsg, errorCode: 'NETWORK_ERROR' };
+    } finally {
+      waLifecycleInFlight.delete(lockKey);
+    }
+  }
+
   async function dispatchWhatsAppSessionText(params: {
     order: any;
-    messageType: 'confirm_ack' | 'cancel_ack';
+    messageType: 'confirm_ack' | 'cancel_ack' | 'support_reply';
     textBody: string;
   }) {
     const { order, messageType, textBody } = params;
@@ -3997,6 +4466,72 @@ async function startServer() {
 
     waConfirmationInFlight.add(normId);
     try {
+      // Prepaid orders in modern 7-template mode receive immediate transactional payment confirmation (`redmode_prepaid_payment`)
+      if (mode === 'Prepaid' && !policy.isLegacyTemplateMode) {
+        const prepaidRes = await dispatchLifecycleWhatsAppTemplate({
+          order,
+          messageType: 'prepaid_payment',
+          allowDuplicate: Boolean(options?.allowRetryOverride),
+        });
+
+        if (prepaidRes.success && prepaidRes.wamid) {
+          const latestProcessed = readProcessedWhatsAppEvents();
+          latestProcessed.confirmationsSent[normId] = nowIso;
+          writeProcessedWhatsAppEvents(latestProcessed);
+
+          updateServerOrderById(order.id, (prev) => ({
+            ...prev,
+            whatsappStatus: 'Sent',
+            whatsappDeliveryStatus: 'sent',
+            whatsappMessageId: prepaidRes.wamid,
+            whatsappSentAt: nowIso,
+            confirmationSentAt: nowIso,
+            scheduledConfirmationTime: undefined,
+            whatsappError: undefined,
+            needsManualFollowUp: false,
+            manualFollowUpReason: undefined,
+            confirmationTask: {
+              status: 'sent',
+              createdAt: prev.confirmationTask?.createdAt || nowIso,
+              updatedAt: nowIso,
+              lastAttemptAt: nowIso,
+              method: 'WhatsApp',
+            },
+            activityLog: appendOrderActivity(
+              prev,
+              'WhatsApp Prepaid Payment Confirmation Sent',
+              `Approved Utility Template (${policy.prepaidPaymentTemplateName}) sent with payment receipt details (WAMID: ${prepaidRes.wamid}).`,
+              'whatsapp'
+            ),
+          }));
+
+          recordConfirmationAuditLog({
+            orderId: order.id,
+            eventType: 'WHATSAPP_PREPAID_PAYMENT_SENT',
+            previousStatus: 'Upcoming',
+            newStatus: 'Upcoming',
+            confirmationMethod: 'WhatsApp',
+            whatsappMessageId: prepaidRes.wamid,
+            notes: `Utility template ${policy.prepaidPaymentTemplateName} sent for prepaid order.`,
+          });
+
+          return { status: 'sent', wamid: prepaidRes.wamid, logId: prepaidRes.log?.id };
+        }
+
+        const failureReason = prepaidRes.error || 'WhatsApp prepaid payment confirmation delivery failed.';
+        updateServerOrderById(order.id, (prev) => ({
+          ...prev,
+          orderStatus: prev.orderStatus === 'NEW' || !prev.orderStatus ? 'NEW' : prev.orderStatus,
+          whatsappStatus: 'Failed',
+          whatsappDeliveryStatus: 'failed',
+          whatsappError: failureReason,
+          needsManualFollowUp: true,
+          manualFollowUpFlaggedAt: nowIso,
+          manualFollowUpReason: failureReason,
+        }));
+        return { status: 'failed', error: failureReason, errorCode: prepaidRes.errorCode };
+      }
+
       const windowCheck =
         policy.respectSendingWindow && !options?.forceNowOverride
           ? evaluateIstSendingWindow(nowDate, policy.sendingWindowStartHour, policy.sendingWindowEndHour)
@@ -4324,8 +4859,25 @@ async function startServer() {
         notes: params.note || (isManual ? 'Admin explicitly confirmed customer contact and agreement.' : 'Customer replied YES.'),
       });
 
-      // Best-effort acknowledgement for WhatsApp confirmations only (never required for Manual confirmation)
-      if (!isManual) {
+      // Best-effort confirmation notification:
+      // - Modern 7-template mode: send approved `redmode_order_confirmed` (2 vars) for BOTH WhatsApp YES and Manual Admin confirmations (once per order), falling back to 24h text on WhatsApp YES failure.
+      // - Legacy mode: send 24h session text ack on WhatsApp YES only.
+      const waPolicyConfirm = getEffectiveWhatsAppPolicy();
+      if (!waPolicyConfirm.isLegacyTemplateMode) {
+        const tplRes = await dispatchLifecycleWhatsAppTemplate({
+          order: confirmedOrder,
+          messageType: 'order_confirmed',
+        }).catch(() => ({ success: false } as any));
+        if (!tplRes?.success && !isManual) {
+          const customerName = confirmedOrder.customer?.name || 'Customer';
+          const totalStr = Math.round(Number(confirmedOrder.total || 0)).toLocaleString('en-IN');
+          await dispatchWhatsAppSessionText({
+            order: confirmedOrder,
+            messageType: 'confirm_ack',
+            textBody: `Thank you ${customerName}! Your RedMode order ${confirmedOrder.id} (Rs ${totalStr}, ${confirmedOrder.paymentMode}) is CONFIRMED. We are preparing your parcel for Delhivery dispatch and will share tracking details once handed over.`,
+          }).catch(() => {});
+        }
+      } else if (!isManual) {
         const customerName = confirmedOrder.customer?.name || 'Customer';
         const totalStr = Math.round(Number(confirmedOrder.total || 0)).toLocaleString('en-IN');
         await dispatchWhatsAppSessionText({
@@ -4543,13 +5095,29 @@ async function startServer() {
         notes: `${cancelReason} | Stock restored: ${restoreResult.restored ? `${restoreResult.restoredUnits} unit(s)` : 'already restored/none'}.`,
       });
 
-      if (isWa && cancelledOrder) {
-        const customerName = cancelledOrder.customer?.name || 'Customer';
-        await dispatchWhatsAppSessionText({
-          order: cancelledOrder,
-          messageType: 'cancel_ack',
-          textBody: `Hello ${customerName}, your RedMode order ${cancelledOrder.id} has been CANCELLED as requested. If you paid online, any eligible refund will be processed per RedMode policy. Thank you.`,
-        }).catch(() => {});
+      if (cancelledOrder) {
+        const waPolicyCancel = getEffectiveWhatsAppPolicy();
+        if (!waPolicyCancel.isLegacyTemplateMode) {
+          const cancelTplRes = await dispatchLifecycleWhatsAppTemplate({
+            order: cancelledOrder,
+            messageType: 'order_cancelled',
+          }).catch(() => ({ success: false } as any));
+          if (!cancelTplRes?.success && isWa) {
+            const customerName = cancelledOrder.customer?.name || 'Customer';
+            await dispatchWhatsAppSessionText({
+              order: cancelledOrder,
+              messageType: 'cancel_ack',
+              textBody: `Hello ${customerName}, your RedMode order ${cancelledOrder.id} has been CANCELLED as requested. If you paid online, any eligible refund will be processed per RedMode policy. Thank you.`,
+            }).catch(() => {});
+          }
+        } else if (isWa) {
+          const customerName = cancelledOrder.customer?.name || 'Customer';
+          await dispatchWhatsAppSessionText({
+            order: cancelledOrder,
+            messageType: 'cancel_ack',
+            textBody: `Hello ${customerName}, your RedMode order ${cancelledOrder.id} has been CANCELLED as requested. If you paid online, any eligible refund will be processed per RedMode policy. Thank you.`,
+          }).catch(() => {});
+        }
       }
 
       const finalOrder = readServerOrders().find((o) => normalizeWaOrderId(o?.id) === normId) || cancelledOrder;
@@ -4768,10 +5336,11 @@ async function startServer() {
   }
 
   function parseWhatsAppOrderReply(msg: any): {
-    action: 'YES' | 'CANCEL' | 'OTHER';
+    action: 'YES' | 'CANCEL' | 'CANCEL_REASON' | 'EDIT_REQUEST' | 'OTHER';
     orderId?: string;
     rawText: string;
     rawPayload: string;
+    editCategory?: 'address' | 'size_color';
   } {
     const rawPayload = String(
       msg?.button?.payload || msg?.interactive?.button_reply?.id || ''
@@ -4792,12 +5361,47 @@ async function startServer() {
 
     // 2. Fallback: extract order ID from text if customer typed e.g. "YES #12345" or "CANCEL RM-101"
     const upper = rawText.toUpperCase();
+    const lower = rawText.toLowerCase();
     const textOrderMatch = rawText.match(/(#[A-Za-z0-9_-]{3,}|RM-[A-Za-z0-9_-]{3,})/i);
     const extractedOrderId = textOrderMatch ? textOrderMatch[1].trim() : undefined;
 
     if (upper === 'YES' || upper === 'CONFIRM' || upper.startsWith('YES ') || upper.includes('CONFIRM ORDER')) {
       return { action: 'YES', orderId: extractedOrderId, rawText, rawPayload };
     }
+
+    // 3. Edit-request quick replies (save order instead of cancelling!)
+    if (
+      lower.includes('update delivery address') ||
+      lower.includes('change address') ||
+      lower.includes('wrong address') ||
+      lower.includes('edit address') ||
+      lower.includes('delivery address')
+    ) {
+      return { action: 'EDIT_REQUEST', orderId: extractedOrderId, rawText, rawPayload, editCategory: 'address' };
+    }
+    if (
+      lower.includes('change size') ||
+      lower.includes('size or color') ||
+      lower.includes('wrong size') ||
+      lower.includes('size / color') ||
+      lower.includes('size/color') ||
+      lower.includes('change color')
+    ) {
+      return { action: 'EDIT_REQUEST', orderId: extractedOrderId, rawText, rawPayload, editCategory: 'size_color' };
+    }
+
+    // 4. Direct cancellation reason quick replies from `redmode_cancel_reason`
+    if (
+      lower.includes('delivery time too long') ||
+      lower.includes('ordered by mistake') ||
+      lower.includes('changed my mind') ||
+      lower.includes('other reason') ||
+      lower.includes('found cheaper') ||
+      lower.includes('no longer needed')
+    ) {
+      return { action: 'CANCEL_REASON', orderId: extractedOrderId, rawText, rawPayload };
+    }
+
     if (upper === 'CANCEL' || upper === 'NO' || upper.startsWith('CANCEL ') || upper.includes('CANCEL ORDER')) {
       return { action: 'CANCEL', orderId: extractedOrderId, rawText, rawPayload };
     }
@@ -4984,17 +5588,21 @@ async function startServer() {
                   writeServerOrders(allOrders);
                 }
               }
+              const matchingUpcoming = allOrders.filter((o) => {
+                const phone10 = String(o?.customer?.mobile || o?.customer?.phone || '')
+                  .replace(/\D/g, '')
+                  .slice(-10);
+                const rawSt = String(o?.orderStatus || '').toLowerCase();
+                const isUpcoming =
+                  !o?.customerConfirmed &&
+                  (rawSt === 'new' || rawSt === 'pending' || rawSt === 'cod verification' || rawSt === '');
+                return phone10 === cleanSender10 && isUpcoming;
+              });
+              // Prioritize an order currently awaiting a cancel-reason selection from this customer
               targetOrder =
-                allOrders.find((o) => {
-                  const phone10 = String(o?.customer?.mobile || o?.customer?.phone || '')
-                    .replace(/\D/g, '')
-                    .slice(-10);
-                  const rawSt = String(o?.orderStatus || '').toLowerCase();
-                  const isUpcoming =
-                    !o?.customerConfirmed &&
-                    (rawSt === 'new' || rawSt === 'pending' || rawSt === 'cod verification' || rawSt === '');
-                  return phone10 === cleanSender10 && isUpcoming;
-                }) || null;
+                matchingUpcoming.find((o) => Boolean(o?.whatsappCancelReasonRequestedAt)) ||
+                matchingUpcoming[0] ||
+                null;
             }
 
             // Record inbound message permanently in processed store BEFORE side effects (atomic idempotency)
@@ -5023,7 +5631,16 @@ async function startServer() {
               updatedAt: nowIso,
             });
 
-            if (!targetOrder || (parsedReply.action !== 'YES' && parsedReply.action !== 'CANCEL')) {
+            const awaitingCancelReason = Boolean(targetOrder?.whatsappCancelReasonRequestedAt);
+            const isActionable =
+              Boolean(targetOrder) &&
+              (parsedReply.action === 'YES' ||
+                parsedReply.action === 'CANCEL' ||
+                parsedReply.action === 'EDIT_REQUEST' ||
+                parsedReply.action === 'CANCEL_REASON' ||
+                (parsedReply.action === 'OTHER' && awaitingCancelReason && Boolean(parsedReply.rawText)));
+
+            if (!targetOrder || !isActionable) {
               results.actions.push({
                 type: 'inbound_unactioned',
                 wamid,
@@ -5035,17 +5652,19 @@ async function startServer() {
 
             const rawOrderStatus = String(targetOrder.orderStatus || '').toLowerCase();
             const isAlreadyCancelled = rawOrderStatus.includes('cancel') || rawOrderStatus.includes('expire');
-            const isAlreadyConfirmedOrFurther =
-              targetOrder.customerConfirmed === true ||
-              rawOrderStatus === 'confirmed' ||
-              rawOrderStatus === 'rtd' ||
-              rawOrderStatus.includes('ready to') ||
+            const isAlreadyDispatched =
               rawOrderStatus.includes('transit') ||
               rawOrderStatus.includes('shipped') ||
               rawOrderStatus.includes('deliver') ||
               rawOrderStatus === 'completed';
 
             if (parsedReply.action === 'YES') {
+              if (targetOrder.whatsappCancelReasonRequestedAt) {
+                updateServerOrderById(targetOrder.id, (prev) => ({
+                  ...prev,
+                  whatsappCancelReasonRequestedAt: undefined,
+                }));
+              }
               const confirmRes = await confirmOrderAtomically({
                 orderId: targetOrder.id,
                 method: 'WhatsApp',
@@ -5071,7 +5690,128 @@ async function startServer() {
                   awb: confirmRes.awb || null,
                 });
               }
+            } else if (parsedReply.action === 'EDIT_REQUEST') {
+              // Customer wants to change size/color or delivery address — SAVE the order instead of cancelling!
+              if (isAlreadyCancelled || isAlreadyDispatched) {
+                results.actions.push({
+                  type: 'edit_request_ignored_state',
+                  wamid,
+                  orderId: targetOrder.id,
+                  currentStatus: targetOrder.orderStatus,
+                });
+              } else {
+                const editLabel = parsedReply.rawText || 'Order update requested';
+                updateServerOrderById(targetOrder.id, (prev) => ({
+                  ...prev,
+                  whatsappCancelReasonRequestedAt: undefined,
+                  whatsappReply: editLabel,
+                  whatsappReplyAt: nowIso,
+                  needsManualFollowUp: true,
+                  manualFollowUpFlaggedAt: nowIso,
+                  manualFollowUpReason: `Customer requested order edit via WhatsApp: ${editLabel}`,
+                  whatsappProcessedMessageIds: Array.from(
+                    new Set([
+                      ...(Array.isArray(prev.whatsappProcessedMessageIds) ? prev.whatsappProcessedMessageIds : []),
+                      wamid,
+                    ])
+                  ),
+                  activityLog: appendOrderActivity(
+                    prev,
+                    `Customer Requested Order Edit (${editLabel})`,
+                    `Order kept in Upcoming (not cancelled). Free 24h WhatsApp reply sent asking customer for updated details.`,
+                    'whatsapp'
+                  ),
+                }));
+
+                recordConfirmationAuditLog({
+                  orderId: targetOrder.id,
+                  eventType: 'ORDER_EDIT_REQUESTED_WHATSAPP',
+                  previousStatus: String(targetOrder.orderStatus || 'Upcoming'),
+                  newStatus: String(targetOrder.orderStatus || 'Upcoming'),
+                  confirmationMethod: 'WhatsApp',
+                  whatsappMessageId: wamid,
+                  notes: `Order saved from cancellation. Customer selected "${editLabel}".`,
+                });
+
+                const customerName = targetOrder.customer?.name || 'Customer';
+                const replyMsg =
+                  parsedReply.editCategory === 'address'
+                    ? `No problem ${customerName}! Your RedMode order ${targetOrder.id} has NOT been cancelled. Please reply with your updated delivery address (including pincode) and our team will update your order right away.`
+                    : `No problem ${customerName}! Your RedMode order ${targetOrder.id} has NOT been cancelled. Please reply with your preferred size or color and our team will update your order right away.`;
+
+                await dispatchWhatsAppSessionText({
+                  order: targetOrder,
+                  messageType: 'support_reply',
+                  textBody: replyMsg,
+                }).catch(() => {});
+
+                results.actions.push({
+                  type: 'edit_requested_order_saved',
+                  wamid,
+                  orderId: targetOrder.id,
+                  orderStatus: targetOrder.orderStatus,
+                  editCategory: parsedReply.editCategory || 'size_color',
+                });
+              }
             } else if (parsedReply.action === 'CANCEL') {
+              const waPolicyInbound = getEffectiveWhatsAppPolicy();
+              const normTargetId = normalizeWaOrderId(targetOrder.id);
+              const processedCancelState = readProcessedWhatsAppEvents();
+              const shouldAskCancelReason =
+                waPolicyInbound.cancelReasonEnabled &&
+                !isAlreadyCancelled &&
+                !isAlreadyDispatched &&
+                !targetOrder.whatsappCancelReasonRequestedAt &&
+                !processedCancelState.cancelReasonSent[normTargetId];
+
+              if (shouldAskCancelReason) {
+                const reasonPromptRes = await dispatchLifecycleWhatsAppTemplate({
+                  order: targetOrder,
+                  messageType: 'cancel_reason',
+                }).catch(() => ({ success: false } as any));
+
+                if (reasonPromptRes?.success) {
+                  updateServerOrderById(targetOrder.id, (prev) => ({
+                    ...prev,
+                    whatsappCancelReasonRequestedAt: nowIso,
+                    whatsappReply: parsedReply.rawText || 'CANCEL',
+                    whatsappReplyAt: nowIso,
+                    whatsappProcessedMessageIds: Array.from(
+                      new Set([
+                        ...(Array.isArray(prev.whatsappProcessedMessageIds) ? prev.whatsappProcessedMessageIds : []),
+                        wamid,
+                      ])
+                    ),
+                    activityLog: appendOrderActivity(
+                      prev,
+                      'Cancel Reason Requested via WhatsApp',
+                      `Customer tapped Cancel. Sent ${waPolicyInbound.cancelReasonTemplateName} (WAMID: ${reasonPromptRes.wamid}) to confirm reason or offer size/address update.`,
+                      'whatsapp'
+                    ),
+                  }));
+
+                  recordConfirmationAuditLog({
+                    orderId: targetOrder.id,
+                    eventType: 'WHATSAPP_CANCEL_REASON_SENT',
+                    previousStatus: String(targetOrder.orderStatus || 'Upcoming'),
+                    newStatus: String(targetOrder.orderStatus || 'Upcoming'),
+                    confirmationMethod: 'WhatsApp',
+                    whatsappMessageId: reasonPromptRes.wamid,
+                    notes: `Sent ${waPolicyInbound.cancelReasonTemplateName}; awaiting customer reason before cancelling.`,
+                  });
+
+                  results.actions.push({
+                    type: 'cancel_reason_requested',
+                    wamid,
+                    orderId: targetOrder.id,
+                    orderStatus: targetOrder.orderStatus,
+                    templateName: waPolicyInbound.cancelReasonTemplateName,
+                  });
+                  continue;
+                }
+              }
+
+              // Either cancel-reason step is disabled, already asked once, or prompt send failed → proceed to atomic cancellation
               const cancelRes = await cancelOrderAtomically({
                 orderId: targetOrder.id,
                 source: 'whatsapp_customer',
@@ -5093,6 +5833,38 @@ async function startServer() {
                   wamid,
                   orderId: targetOrder.id,
                   orderStatus: 'Cancelled',
+                  stockRestored: cancelRes.stockRestored,
+                  restoredUnits: cancelRes.restoredUnits,
+                });
+              }
+            } else if (
+              parsedReply.action === 'CANCEL_REASON' ||
+              (parsedReply.action === 'OTHER' && awaitingCancelReason)
+            ) {
+              const reasonText = parsedReply.rawText || 'Customer confirmed cancellation';
+              const cancelRes = await cancelOrderAtomically({
+                orderId: targetOrder.id,
+                source: 'whatsapp_customer',
+                wamid,
+                customerReply: reasonText,
+                reason: `Customer cancelled via WhatsApp: ${reasonText}`,
+              });
+
+              if (!cancelRes.cancelled) {
+                results.actions.push({
+                  type: 'cancel_ignored_state',
+                  wamid,
+                  orderId: targetOrder.id,
+                  currentStatus: cancelRes.order?.orderStatus || targetOrder.orderStatus,
+                  reason: cancelRes.blockedReason,
+                });
+              } else {
+                results.actions.push({
+                  type: 'cancelled',
+                  wamid,
+                  orderId: targetOrder.id,
+                  orderStatus: 'Cancelled',
+                  reason: reasonText,
                   stockRestored: cancelRes.stockRestored,
                   restoredUnits: cancelRes.restoredUnits,
                 });
@@ -5249,13 +6021,15 @@ async function startServer() {
         const processed = readProcessedWhatsAppEvents();
         const alreadyReminded = Boolean(order.reminder23hSent || processed.remindersSent[normId]);
 
+        const isPrepaidOrder = String(order?.paymentMode || '').toUpperCase() === 'PREPAID';
         if (
           policy.enabled &&
           policy.reminder23hEnabled &&
           !alreadyReminded &&
           !waReminderInFlight.has(normId) &&
           elapsedHours >= policy.reminderDelayHours &&
-          order.confirmationSentAt
+          order.confirmationSentAt &&
+          (policy.isLegacyTemplateMode || !isPrepaidOrder)
         ) {
           waReminderInFlight.add(normId);
           try {
@@ -7128,7 +7902,7 @@ async function startServer() {
   });
 
   // Universal Inbound Webhook for courier pickup/delivery updates (supports flat & Delhivery nested payloads)
-  app.post('/api/shipping/webhook', (req: Request, res: Response) => {
+  app.post('/api/shipping/webhook', async (req: Request, res: Response) => {
     const body = req.body || {};
     const nestedShipment = body.Shipment || body.shipment || null;
     const nestedStatus = nestedShipment?.Status || nestedShipment?.status || null;
@@ -7206,7 +7980,7 @@ async function startServer() {
 
         if (isDeliveredScan && (currentRaw.includes('transit') || currentRaw.includes('shipped') || currentRaw === 'rtd')) {
           const prevStatus = String(matchedOrder.orderStatus);
-          updateServerOrderById(matchedOrder.id, (prev) => ({
+          const deliveredOrder = updateServerOrderById(matchedOrder.id, (prev) => ({
             ...prev,
             orderStatus: 'Delivered',
             deliveredAt: prev.deliveredAt || nowIso,
@@ -7228,9 +8002,17 @@ async function startServer() {
             confirmationMethod: 'System',
             notes: `Verified Delhivery delivery scan (${finalStatus}) for AWB #${finalAwb}.`,
           });
+
+          const waPolicyShip = getEffectiveWhatsAppPolicy();
+          if (deliveredOrder && !waPolicyShip.isLegacyTemplateMode && waPolicyShip.deliveredReviewEnabled) {
+            await dispatchLifecycleWhatsAppTemplate({
+              order: deliveredOrder,
+              messageType: 'order_delivered',
+            }).catch(() => {});
+          }
         } else if (isPickupOrTransitScan && isEligibleForTransit) {
           const prevStatus = String(matchedOrder.orderStatus);
-          updateServerOrderById(matchedOrder.id, (prev) => ({
+          const shippedOrder = updateServerOrderById(matchedOrder.id, (prev) => ({
             ...prev,
             orderStatus: 'In Transit',
             pickedUpAt: prev.pickedUpAt || nowIso,
@@ -7252,6 +8034,16 @@ async function startServer() {
             confirmationMethod: 'System',
             notes: `Verified Delhivery pickup/transit scan (${finalStatus}) for AWB #${finalAwb}.`,
           });
+
+          const waPolicyShip = getEffectiveWhatsAppPolicy();
+          if (shippedOrder && !waPolicyShip.isLegacyTemplateMode && waPolicyShip.orderDispatchTrackingEnabled) {
+            await dispatchLifecycleWhatsAppTemplate({
+              order: shippedOrder,
+              messageType: 'order_shipped',
+              awb: finalAwb,
+              courierName: finalCourier || shippedOrder.courier_name || 'Delhivery',
+            }).catch(() => {});
+          }
         }
       }
     }

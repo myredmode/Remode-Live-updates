@@ -245,6 +245,7 @@ export const SmsIntegrationPanel: React.FC<SmsIntegrationPanelProps> = ({
   };
 
   const handleUpdateGlobal = (field: keyof SmsIntegrationSettings, value: any) => {
+    if (saveButtonState === 'error') setSaveButtonState('idle');
     setSmsData((prev) => ({ ...prev, [field]: value }));
   };
 
@@ -257,6 +258,7 @@ export const SmsIntegrationPanel: React.FC<SmsIntegrationPanelProps> = ({
   };
 
   const handleUpdateGateway = (gatewayId: string, updates: Partial<SmsGatewayConfig>) => {
+    if (saveButtonState === 'error') setSaveButtonState('idle');
     setSmsData((prev) => ({
       ...prev,
       gateways: prev.gateways.map((g) => (g.id === gatewayId ? { ...g, ...updates } : g)),
@@ -392,48 +394,74 @@ export const SmsIntegrationPanel: React.FC<SmsIntegrationPanelProps> = ({
     }
   };
 
-  const handleTestMetaConnection = async () => {
-    if (!currentGateway || currentGateway.provider !== 'meta_whatsapp') return;
+  const handleTestConnection = async () => {
+    if (!currentGateway) return;
     if (testButtonState === 'testing') return;
     if (testTimerRef.current) window.clearTimeout(testTimerRef.current);
     setTestResult(null);
     setTestButtonState('testing');
 
-    try {
-      const adminToken =
-        sessionStorage.getItem('redmode_admin_token') ||
-        localStorage.getItem('redmode_admin_token') ||
-        '';
-      const res = await fetch('/api/whatsapp/test', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
-        },
-        credentials: 'include',
-        body: JSON.stringify({
-          accessToken: (currentGateway.accessToken || '').trim(),
-          phoneNumberId: (currentGateway.phoneNumberId || '').trim(),
-          wabaId: (currentGateway.wabaId || '').trim(),
-        }),
-      });
-      const data = await res.json().catch(() => ({}));
-      const isOk = Boolean(res.ok && data?.success);
-      const message =
-        data?.message ||
-        (isOk
-          ? 'Meta WhatsApp Cloud API connection verified.'
-          : 'Meta WhatsApp connection failed.');
+    const adminToken =
+      sessionStorage.getItem('redmode_admin_token') ||
+      localStorage.getItem('redmode_admin_token') ||
+      '';
+    const authHeaders: Record<string, string> = adminToken
+      ? { Authorization: `Bearer ${adminToken}` }
+      : {};
 
-      setTestResult({ success: isOk, message });
-      setTestButtonState(isOk ? 'connected' : 'failed');
-      testTimerRef.current = window.setTimeout(() => setTestButtonState('idle'), 2000);
+    try {
+      if (currentGateway.provider === 'meta_whatsapp') {
+        const res = await fetch('/api/whatsapp/test', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...authHeaders,
+          },
+          credentials: 'include',
+          body: JSON.stringify({
+            accessToken: (currentGateway.accessToken || '').trim(),
+            phoneNumberId: (currentGateway.phoneNumberId || '').trim(),
+            wabaId: (currentGateway.wabaId || '').trim(),
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        const isOk = Boolean(res.ok && data?.success);
+        const message =
+          data?.message ||
+          (isOk
+            ? 'Meta WhatsApp Cloud API connection verified.'
+            : 'Meta WhatsApp connection failed.');
+
+        setTestResult({ success: isOk, message });
+        setTestButtonState(isOk ? 'connected' : 'failed');
+      } else {
+        const res = await fetch('/api/admin/sms-settings', {
+          headers: authHeaders,
+          credentials: 'include',
+        });
+        const raw = await res.text();
+        const data = raw && raw.trim().startsWith('{') ? JSON.parse(raw) : null;
+        if (data?.envConnected) {
+          setEnvConnected(data.envConnected);
+        }
+        if (data?.twoFactorBalance !== undefined) {
+          setTwoFactorBalance(data.twoFactorBalance);
+        }
+        const isOk = Boolean(res.ok && data?.twoFactorBalance !== null && data?.twoFactorBalance !== undefined);
+        const message = isOk
+          ? `2Factor.in SMS connected. Live balance: ${data.twoFactorBalance} SMS credits.`
+          : '2Factor.in SMS verification failed. Save a valid API Key or configure TWOFACTOR_API_KEY and try again.';
+
+        setTestResult({ success: isOk, message });
+        setTestButtonState(isOk ? 'connected' : 'failed');
+      }
     } catch (err: any) {
       setTestResult({
         success: false,
-        message: err?.message || 'Network error while testing Meta WhatsApp connection.',
+        message: err?.message || 'Network error while testing gateway connection.',
       });
       setTestButtonState('failed');
+    } finally {
       testTimerRef.current = window.setTimeout(() => setTestButtonState('idle'), 2000);
     }
   };
@@ -939,10 +967,10 @@ export const SmsIntegrationPanel: React.FC<SmsIntegrationPanelProps> = ({
             )}
 
             <div className="flex items-center justify-end gap-2.5 flex-wrap">
-              {currentGateway?.provider === 'meta_whatsapp' && (
+              {currentGateway && (
                 <TestConnectionButton
                   state={testButtonState}
-                  onClick={handleTestMetaConnection}
+                  onClick={handleTestConnection}
                 />
               )}
               <SaveChangesButton state={saveButtonState} onClick={handleSaveAll} />

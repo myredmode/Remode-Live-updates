@@ -519,6 +519,13 @@ export interface WhatsAppSettings {
   reminderDelayHours?: number;
   manualFollowUpHours?: number;
   confirmationTemplateName?: string;
+  prepaidPaymentTemplateName?: string;
+  orderConfirmedTemplateName?: string;
+  cancelReasonTemplateName?: string;
+  orderCancelledTemplateName?: string;
+  orderShippedTemplateName?: string;
+  orderDeliveredTemplateName?: string;
+  cancelReasonEnabled?: boolean;
   reminderTemplateName?: string;
   templateLanguageCode?: string;
   renderWebhookUrl?: string;
@@ -564,6 +571,13 @@ export interface WhatsAppMessageLog {
   customerPhone: string;
   messageType:
     | 'order_confirmation'
+    | 'prepaid_payment'
+    | 'order_confirmed'
+    | 'cancel_reason'
+    | 'order_cancelled'
+    | 'order_shipped'
+    | 'order_delivered'
+    | 'support_reply'
     | 'reminder_23h'
     | 'confirm_ack'
     | 'cancel_ack'
@@ -579,7 +593,7 @@ export interface WhatsAppMessageLog {
   failedAt?: string;
   scheduledFor?: string;
   customerReply?: string;
-  replyAction?: 'YES' | 'CANCEL' | 'OTHER';
+  replyAction?: 'YES' | 'CANCEL' | 'CANCEL_REASON' | 'EDIT_REQUEST' | 'OTHER';
   errorCode?: string;
   errorMessage?: string;
   retryCount: number;

@@ -102,6 +102,53 @@ export const Header: React.FC<HeaderProps> = ({ onOpenLogin, onOpenSearch }) => 
     );
   }, [settings?.menuHighlights]);
 
+  const kurtiSubcategories = useMemo(() => {
+    const kurtiCat = categories.find(
+      (c) => (c.slug || '').toLowerCase() === 'kurti' || (c.name || '').toLowerCase() === 'kurti'
+    );
+    if (kurtiCat && Array.isArray(kurtiCat.subcategories) && kurtiCat.subcategories.length > 0) {
+      return kurtiCat.subcategories
+        .map((sub: any, idx: number) =>
+          typeof sub === 'string'
+            ? { id: `kurti-sub-${idx}`, name: sub, slug: sub.toLowerCase().replace(/\s+/g, '-') }
+            : {
+                id: sub.id || `kurti-sub-${idx}`,
+                name: sub.name || sub.slug || '',
+                slug: (sub.slug || sub.name || '').toLowerCase().replace(/\s+/g, '-'),
+              }
+        )
+        .filter((s) => s.name && s.slug);
+    }
+    return [
+      { id: 'sub-printed', name: 'Printed', slug: 'printed' },
+      { id: 'sub-embroidered', name: 'Embroidered', slug: 'embroidered' },
+      { id: 'sub-solids', name: 'Solids', slug: 'solids' },
+    ];
+  }, [categories]);
+
+  const trouserSubcategories = useMemo(() => {
+    const trouserCat = categories.find(
+      (c) => (c.slug || '').toLowerCase() === 'trouser' || (c.name || '').toLowerCase() === 'trouser'
+    );
+    if (trouserCat && Array.isArray(trouserCat.subcategories) && trouserCat.subcategories.length > 0) {
+      return trouserCat.subcategories
+        .map((sub: any, idx: number) =>
+          typeof sub === 'string'
+            ? { id: `trouser-sub-${idx}`, name: sub, slug: sub.toLowerCase().replace(/\s+/g, '-') }
+            : {
+                id: sub.id || `trouser-sub-${idx}`,
+                name: sub.name || sub.slug || '',
+                slug: (sub.slug || sub.name || '').toLowerCase().replace(/\s+/g, '-'),
+              }
+        )
+        .filter((s) => s.name && s.slug);
+    }
+    return [
+      { id: 'sub-straight-fit', name: 'Straight Fit', slug: 'straight-fit' },
+      { id: 'sub-regular-fit', name: 'Regular Fit', slug: 'regular-fit' },
+    ];
+  }, [categories]);
+
   const handleMenuHighlightClick = (item: MenuHighlightItem) => {
     setIsMobileMenuOpen(false);
     if (item.targetType === 'category' && item.targetValue) {
@@ -262,6 +309,19 @@ export const Header: React.FC<HeaderProps> = ({ onOpenLogin, onOpenSearch }) => 
     setSubcategoriesShowcaseCategorySlug(null);
     setSelectedProductId(null);
     setActiveView('catalogue');
+    setIsKurtiDropdownOpen(false);
+    setIsShopDropdownOpen(false);
+    setIsMobileMenuOpen(false);
+    window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
+  };
+
+  const handleAllProductsNav = () => {
+    setSelectedCategorySlug(null);
+    setSelectedSubcategorySlug(null);
+    setSubcategoriesShowcaseCategorySlug(null);
+    setSelectedProductId(null);
+    setActiveView('all-products');
+    setIsKurtiDropdownOpen(false);
     setIsShopDropdownOpen(false);
     setIsMobileMenuOpen(false);
     window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
@@ -360,9 +420,9 @@ export const Header: React.FC<HeaderProps> = ({ onOpenLogin, onOpenSearch }) => 
                 <ChevronLeft className="w-5 h-5 stroke-[1.75]" />
               </button>
 
-              {/* Desktop Categories Navigation */}
+              {/* Desktop Categories Navigation: Kurti | Kurti Sets | Trouser | Jewellery | All Products */}
               <nav className="hidden md:flex items-center gap-3 sm:gap-3.5 lg:gap-4 text-xs lg:text-[12.5px] tracking-[0.08em] uppercase text-zinc-800 whitespace-nowrap">
-                {/* 1. Kurti (with dropdown: Long kurti, Short kurti, Kurti set, All Kurtis) */}
+                {/* 1. Kurti (with dropdown: Printed, Embroidered, Solids, All Kurtis, All Products) */}
                 <div
                   ref={kurtiMenuRef}
                   className="relative py-2"
@@ -379,12 +439,11 @@ export const Header: React.FC<HeaderProps> = ({ onOpenLogin, onOpenSearch }) => 
                     }}
                     aria-expanded={isKurtiDropdownOpen}
                     aria-haspopup="true"
-                    className={`transition flex items-center gap-1 hover:text-black cursor-pointer select-none ${
+                    className={`transition flex items-center gap-1 hover:text-black cursor-pointer select-none whitespace-nowrap shrink-0 ${
                       activeView === 'catalogue' &&
                       (selectedCategorySlug === 'kurti' ||
                         selectedCategorySlug === 'long-kurti' ||
-                        selectedCategorySlug === 'short-kurti' ||
-                        selectedCategorySlug === 'kurti-set')
+                        selectedCategorySlug === 'short-kurti')
                         ? 'text-black font-bold after:absolute after:bottom-0 after:left-0 after:right-0 after:h-[2px] after:bg-black'
                         : 'text-zinc-700 font-normal'
                     }`}
@@ -397,7 +456,7 @@ export const Header: React.FC<HeaderProps> = ({ onOpenLogin, onOpenSearch }) => 
                     />
                   </button>
 
-                  {/* Submenu Dropdown */}
+                  {/* Kurti Submenu Dropdown */}
                   {isKurtiDropdownOpen && (
                     <div
                       className="absolute left-0 top-full -mt-0.5 w-52 z-50 animate-in fade-in slide-in-from-top-1 duration-150 shadow-2xl"
@@ -405,151 +464,156 @@ export const Header: React.FC<HeaderProps> = ({ onOpenLogin, onOpenSearch }) => 
                       onMouseLeave={() => setIsKurtiDropdownOpen(false)}
                     >
                       <div className="bg-white border border-zinc-200 shadow-xl rounded-none p-1.5 space-y-1">
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleCategoryNav('long-kurti');
-                          }}
-                          className={`w-full text-left px-3 py-2 text-xs uppercase tracking-wider transition cursor-pointer flex items-center justify-between ${
-                            selectedCategorySlug === 'long-kurti'
-                              ? 'font-bold text-black bg-zinc-100'
-                              : 'text-zinc-700 font-medium hover:bg-zinc-50 hover:text-black'
-                          }`}
-                        >
-                          <span>Long Kurti</span>
-                          {selectedCategorySlug === 'long-kurti' && (
-                            <span className="w-1.5 h-1.5 rounded-full bg-black" />
-                          )}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleCategoryNav('short-kurti');
-                          }}
-                          className={`w-full text-left px-3 py-2 text-xs uppercase tracking-wider transition cursor-pointer flex items-center justify-between ${
-                            selectedCategorySlug === 'short-kurti'
-                              ? 'font-bold text-black bg-zinc-100'
-                            : 'text-zinc-700 font-medium hover:bg-zinc-50 hover:text-black'
-                        }`}
-                      >
-                        <span>Short Kurti</span>
-                        {selectedCategorySlug === 'short-kurti' && (
-                          <span className="w-1.5 h-1.5 rounded-full bg-black" />
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleCategoryNav('kurti-set');
-                        }}
-                        className={`w-full text-left px-3 py-2 text-xs uppercase tracking-wider transition cursor-pointer flex items-center justify-between ${
-                          selectedCategorySlug === 'kurti-set'
-                            ? 'font-bold text-black bg-zinc-100'
-                            : 'text-zinc-700 font-medium hover:bg-zinc-50 hover:text-black'
-                        }`}
-                      >
-                        <span>Kurti Set</span>
-                        {selectedCategorySlug === 'kurti-set' && (
-                          <span className="w-1.5 h-1.5 rounded-full bg-black" />
-                        )}
-                      </button>
-                      <div className="pt-1.5 border-t border-zinc-100 mt-1">
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleCategoryNav('kurti');
-                          }}
-                          className="w-full text-left px-3 py-1.5 text-[11px] uppercase tracking-wider text-zinc-500 hover:text-black hover:bg-zinc-50 transition cursor-pointer flex items-center justify-between"
-                        >
-                          <span>All Kurtis</span>
-                          <span className="text-zinc-400">→</span>
-                        </button>
+                        {kurtiSubcategories.map((sub) => {
+                          const isSubActive =
+                            activeView === 'catalogue' &&
+                            selectedCategorySlug === 'kurti' &&
+                            selectedSubcategorySlug?.toLowerCase() === sub.slug.toLowerCase();
+                          return (
+                            <button
+                              key={sub.id}
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleShopNavigation('kurti', sub.slug);
+                              }}
+                              className={`w-full text-left px-3 py-2 text-xs uppercase tracking-wider transition cursor-pointer flex items-center justify-between ${
+                                isSubActive
+                                  ? 'font-bold text-black bg-zinc-100'
+                                  : 'text-zinc-700 font-medium hover:bg-zinc-50 hover:text-black'
+                              }`}
+                            >
+                              <span>{sub.name}</span>
+                            </button>
+                          );
+                        })}
+
+                        <div className="pt-1.5 border-t border-zinc-100 mt-1 space-y-0.5">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleCategoryNav('kurti');
+                            }}
+                            className={`w-full text-left px-3 py-1.5 text-[11px] uppercase tracking-wider transition cursor-pointer flex items-center justify-between ${
+                              activeView === 'catalogue' &&
+                              selectedCategorySlug === 'kurti' &&
+                              !selectedSubcategorySlug
+                                ? 'font-bold text-black bg-zinc-100'
+                                : 'text-zinc-600 hover:text-black hover:bg-zinc-50'
+                            }`}
+                          >
+                            <span>All Kurtis</span>
+                            <span className="text-zinc-400">→</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleAllProductsNav();
+                            }}
+                            className="w-full text-left px-3 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-900 hover:bg-zinc-50 transition cursor-pointer flex items-center justify-between"
+                          >
+                            <span>All Products</span>
+                            <span className="text-zinc-400">→</span>
+                          </button>
+                        </div>
                       </div>
                     </div>
-                  </div>
-                )}
-              </div>
+                  )}
+                </div>
 
-              {/* 2. Embroidery */}
-              <button
-                type="button"
-                id="header-nav-embroidery"
-                onClick={() => handleCategoryNav('embroidered-kurti')}
-                className={`py-2 transition relative hover:text-black cursor-pointer ${
-                  activeView === 'catalogue' &&
-                  (selectedCategorySlug === 'embroidered-kurti' || selectedCategorySlug === 'embroidery')
-                    ? 'text-black font-bold after:absolute after:bottom-0 after:left-0 after:right-0 after:h-[2px] after:bg-black'
-                    : 'text-zinc-700 font-normal'
-                }`}
-              >
-                Embroidery
-              </button>
+                {/* 2. Kurti Sets */}
+                <button
+                  type="button"
+                  id="header-nav-kurti-sets"
+                  onClick={() => handleCategoryNav('kurti-set')}
+                  className={`py-2 transition relative hover:text-black cursor-pointer whitespace-nowrap shrink-0 ${
+                    activeView === 'catalogue' &&
+                    (selectedCategorySlug === 'kurti-set' || selectedCategorySlug === 'kurti-sets')
+                      ? 'text-black font-bold after:absolute after:bottom-0 after:left-0 after:right-0 after:h-[2px] after:bg-black'
+                      : 'text-zinc-700 font-normal'
+                  }`}
+                >
+                  Kurti Sets
+                </button>
 
-              {/* 3. Trousers */}
-              <button
-                type="button"
-                id="header-nav-trousers"
-                onClick={() => handleCategoryNav('trouser')}
-                className={`py-2 transition relative hover:text-black cursor-pointer ${
-                  activeView === 'catalogue' &&
-                  (selectedCategorySlug === 'trouser' || selectedCategorySlug === 'bottom')
-                    ? 'text-black font-bold after:absolute after:bottom-0 after:left-0 after:right-0 after:h-[2px] after:bg-black'
-                    : 'text-zinc-700 font-normal'
-                }`}
-              >
-                Trousers
-              </button>
+                {/* 3. Trouser */}
+                <button
+                  type="button"
+                  id="header-nav-trousers"
+                  onClick={() => handleCategoryNav('trouser')}
+                  className={`py-2 transition relative hover:text-black cursor-pointer whitespace-nowrap shrink-0 ${
+                    activeView === 'catalogue' &&
+                    (selectedCategorySlug === 'trouser' ||
+                      selectedCategorySlug === 'trousers' ||
+                      selectedCategorySlug === 'bottom')
+                      ? 'text-black font-bold after:absolute after:bottom-0 after:left-0 after:right-0 after:h-[2px] after:bg-black'
+                      : 'text-zinc-700 font-normal'
+                  }`}
+                >
+                  Trouser
+                </button>
 
-              {/* 4. Jewellery */}
-              <button
-                type="button"
-                id="header-nav-jewellery"
-                onClick={() => {
-                  handleCategoryNav('jewellery');
-                  setIsKurtiDropdownOpen(false);
-                  setIsMobileMenuOpen(false);
-                }}
-                className={`py-2 transition relative hover:text-black cursor-pointer ${
-                  activeView === 'catalogue' &&
-                  (selectedCategorySlug === 'jewellery' || selectedCategorySlug === 'jewelry')
-                    ? 'text-black font-bold after:absolute after:bottom-0 after:left-0 after:right-0 after:h-[2px] after:bg-black'
-                    : 'text-zinc-700 font-normal'
-                }`}
-              >
-                Jewellery
-              </button>
+                {/* 4. Jewellery */}
+                <button
+                  type="button"
+                  id="header-nav-jewellery"
+                  onClick={() => {
+                    handleCategoryNav('jewellery');
+                    setIsKurtiDropdownOpen(false);
+                    setIsMobileMenuOpen(false);
+                  }}
+                  className={`py-2 transition relative hover:text-black cursor-pointer whitespace-nowrap shrink-0 ${
+                    activeView === 'catalogue' &&
+                    (selectedCategorySlug === 'jewellery' || selectedCategorySlug === 'jewelry')
+                      ? 'text-black font-bold after:absolute after:bottom-0 after:left-0 after:right-0 after:h-[2px] after:bg-black'
+                      : 'text-zinc-700 font-normal'
+                  }`}
+                >
+                  Jewellery
+                </button>
 
-              {/* Dynamic Additional Categories from Admin Panel */}
-              {categories
-                .filter(
-                  (c) =>
-                    !['kurti', 'kurti-sets', 'kurti-set', 'trouser', 'bottom', 'jewellery', 'jewelry'].includes(
-                      (c.slug || '').toLowerCase()
-                    )
-                )
-                .map((cat) => (
-                  <button
-                    key={cat.id}
-                    type="button"
-                    onClick={() => {
-                      handleCategoryNav(cat.slug);
-                      setIsKurtiDropdownOpen(false);
-                      setIsMobileMenuOpen(false);
-                    }}
-                    className={`py-2 transition relative hover:text-black cursor-pointer ${
-                      activeView === 'catalogue' && selectedCategorySlug === cat.slug
-                        ? 'text-black font-bold after:absolute after:bottom-0 after:left-0 after:right-0 after:h-[2px] after:bg-black'
-                        : 'text-zinc-700 font-normal'
-                    }`}
-                  >
-                    {cat.name}
-                  </button>
-                ))}
+                {/* 5. All Products (Dedicated Page) */}
+                <button
+                  type="button"
+                  id="header-nav-all-products"
+                  onClick={handleAllProductsNav}
+                  className={`py-2 transition relative hover:text-black cursor-pointer whitespace-nowrap shrink-0 ${
+                    activeView === 'all-products'
+                      ? 'text-black font-bold after:absolute after:bottom-0 after:left-0 after:right-0 after:h-[2px] after:bg-black'
+                      : 'text-zinc-700 font-normal'
+                  }`}
+                >
+                  All Products
+                </button>
 
+                {/* Dynamic Additional Categories from Admin Panel */}
+                {categories
+                  .filter(
+                    (c) =>
+                      !['kurti', 'kurti-sets', 'kurti-set', 'trouser', 'trousers', 'bottom', 'jewellery', 'jewelry', 'all-products'].includes(
+                        (c.slug || '').toLowerCase()
+                      )
+                  )
+                  .map((cat) => (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      onClick={() => {
+                        handleCategoryNav(cat.slug);
+                        setIsKurtiDropdownOpen(false);
+                        setIsMobileMenuOpen(false);
+                      }}
+                      className={`py-2 transition relative hover:text-black cursor-pointer whitespace-nowrap shrink-0 ${
+                        activeView === 'catalogue' && selectedCategorySlug === cat.slug
+                          ? 'text-black font-bold after:absolute after:bottom-0 after:left-0 after:right-0 after:h-[2px] after:bg-black'
+                          : 'text-zinc-700 font-normal'
+                      }`}
+                    >
+                      {cat.name}
+                    </button>
+                  ))}
               </nav>
           </div>
 
@@ -730,13 +794,34 @@ export const Header: React.FC<HeaderProps> = ({ onOpenLogin, onOpenSearch }) => 
                 </div>
               )}
 
-              {/* Main Shopping Categories (NON-EXPANDABLE, Subsections always shown underneath) */}
+              {/* Main Shopping Categories (Matching Top Bar: All Products, Kurti, Kurti Sets, Trouser, Jewellery) */}
               <div className="space-y-6">
                 <div className="text-[10px] font-bold uppercase tracking-[0.2em] text-zinc-400">
                   SHOP BY CATEGORY
                 </div>
 
-                {/* 1. KURTIS */}
+                {/* 0. ALL PRODUCTS (Dedicated Page) */}
+                <div className="pb-3 border-b border-zinc-200">
+                  <button
+                    type="button"
+                    id="mobile-nav-all-products"
+                    onClick={handleAllProductsNav}
+                    className="w-full text-left group cursor-pointer flex items-center justify-between py-1"
+                  >
+                    <span
+                      className={`text-xs sm:text-sm font-bold uppercase tracking-[0.16em] transition ${
+                        activeView === 'all-products'
+                          ? 'text-[#E52229]'
+                          : 'text-zinc-950 group-hover:text-[#E52229]'
+                      }`}
+                    >
+                      ALL PRODUCTS
+                    </span>
+                    <span className="text-xs text-zinc-400 group-hover:text-black">→</span>
+                  </button>
+                </div>
+
+                {/* 1. KURTI */}
                 <div className="space-y-2">
                   <button
                     type="button"
@@ -744,44 +829,47 @@ export const Header: React.FC<HeaderProps> = ({ onOpenLogin, onOpenSearch }) => 
                     className="w-full text-left group cursor-pointer"
                   >
                     <span className="text-xs sm:text-sm font-bold uppercase tracking-[0.16em] text-zinc-950 group-hover:text-[#E52229] transition">
-                      KURTIS
+                      KURTI
                     </span>
                   </button>
 
                   {/* Subsections permanently visible underneath */}
                   <div className="space-y-1.5 pt-0.5">
+                    {kurtiSubcategories.map((sub) => (
+                      <button
+                        key={`mobile-kurti-${sub.id}`}
+                        type="button"
+                        onClick={() => handleShopNavigation('kurti', sub.slug)}
+                        className="block w-full text-left py-1 text-xs text-zinc-600 hover:text-black hover:translate-x-1 font-medium tracking-[0.08em] transition cursor-pointer"
+                      >
+                        {sub.name}
+                      </button>
+                    ))}
                     <button
                       type="button"
-                      onClick={() => handleShopNavigation('kurti', 'sub-printed')}
-                      className="block w-full text-left py-1 text-xs text-zinc-600 hover:text-black hover:translate-x-1 font-medium tracking-[0.08em] transition cursor-pointer"
+                      onClick={() => handleCategoryNav('kurti')}
+                      className="block w-full text-left py-1 text-xs text-zinc-900 hover:text-[#E52229] font-semibold tracking-[0.08em] transition cursor-pointer"
                     >
-                      Printed Kurtis (Jaipur Block)
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleShopNavigation('kurti', 'sub-embroidered')}
-                      className="block w-full text-left py-1 text-xs text-zinc-600 hover:text-black hover:translate-x-1 font-medium tracking-[0.08em] transition cursor-pointer"
-                    >
-                      Embroidered Kurtis (Zari Work)
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleShopNavigation('kurti', 'sub-solids')}
-                      className="block w-full text-left py-1 text-xs text-zinc-600 hover:text-black hover:translate-x-1 font-medium tracking-[0.08em] transition cursor-pointer"
-                    >
-                      Solids &amp; Mulmul Daily Wear
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleShopNavigation('kurti', 'anarkali')}
-                      className="block w-full text-left py-1 text-xs text-zinc-600 hover:text-black hover:translate-x-1 font-medium tracking-[0.08em] transition cursor-pointer"
-                    >
-                      Anarkali &amp; Flared Silhouettes
+                      All Kurtis →
                     </button>
                   </div>
                 </div>
 
-                {/* 2. TROUSERS & BOTTOMS */}
+                {/* 2. KURTI SETS */}
+                <div className="space-y-2 pt-2 border-t border-zinc-100">
+                  <button
+                    type="button"
+                    onClick={() => handleCategoryNav('kurti-set')}
+                    className="w-full text-left group cursor-pointer flex items-center justify-between"
+                  >
+                    <span className="text-xs sm:text-sm font-bold uppercase tracking-[0.16em] text-zinc-950 group-hover:text-[#E52229] transition">
+                      KURTI SETS
+                    </span>
+                    <span className="text-xs text-zinc-400">→</span>
+                  </button>
+                </div>
+
+                {/* 3. TROUSER */}
                 <div className="space-y-2 pt-2 border-t border-zinc-100">
                   <button
                     type="button"
@@ -789,63 +877,28 @@ export const Header: React.FC<HeaderProps> = ({ onOpenLogin, onOpenSearch }) => 
                     className="w-full text-left group cursor-pointer"
                   >
                     <span className="text-xs sm:text-sm font-bold uppercase tracking-[0.16em] text-zinc-950 group-hover:text-[#E52229] transition">
-                      TROUSERS &amp; BOTTOMS
+                      TROUSER
                     </span>
                   </button>
 
                   {/* Subsections permanently visible underneath */}
                   <div className="space-y-1.5 pt-0.5">
+                    {trouserSubcategories.map((sub) => (
+                      <button
+                        key={`mobile-trouser-${sub.id}`}
+                        type="button"
+                        onClick={() => handleShopNavigation('trouser', sub.slug)}
+                        className="block w-full text-left py-1 text-xs text-zinc-600 hover:text-black hover:translate-x-1 font-medium tracking-[0.08em] transition cursor-pointer"
+                      >
+                        {sub.name}
+                      </button>
+                    ))}
                     <button
                       type="button"
-                      onClick={() => handleShopNavigation('trouser', 'sub-straight-fit')}
-                      className="block w-full text-left py-1 text-xs text-zinc-600 hover:text-black hover:translate-x-1 font-medium tracking-[0.08em] transition cursor-pointer"
+                      onClick={() => handleCategoryNav('trouser')}
+                      className="block w-full text-left py-1 text-xs text-zinc-900 hover:text-[#E52229] font-semibold tracking-[0.08em] transition cursor-pointer"
                     >
-                      Straight Fit Cigarette Pants
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleShopNavigation('trouser', 'sub-regular-fit')}
-                      className="block w-full text-left py-1 text-xs text-zinc-600 hover:text-black hover:translate-x-1 font-medium tracking-[0.08em] transition cursor-pointer"
-                    >
-                      Flared High-Waist Palazzos
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleShopNavigation('trouser', 'cotton-pants')}
-                      className="block w-full text-left py-1 text-xs text-zinc-600 hover:text-black hover:translate-x-1 font-medium tracking-[0.08em] transition cursor-pointer"
-                    >
-                      Cotton Stretch Trousers
-                    </button>
-                  </div>
-                </div>
-
-                {/* 3. KURTI SETS */}
-                <div className="space-y-2 pt-2 border-t border-zinc-100">
-                  <button
-                    type="button"
-                    onClick={() => handleCategoryNav('kurti-set')}
-                    className="w-full text-left group cursor-pointer"
-                  >
-                    <span className="text-xs sm:text-sm font-bold uppercase tracking-[0.16em] text-zinc-950 group-hover:text-[#E52229] transition">
-                      KURTI SETS
-                    </span>
-                  </button>
-
-                  {/* Subsections permanently visible underneath */}
-                  <div className="space-y-1.5 pt-0.5">
-                    <button
-                      type="button"
-                      onClick={() => handleShopNavigation('kurti-set', 'daily-sets')}
-                      className="block w-full text-left py-1 text-xs text-zinc-600 hover:text-black hover:translate-x-1 font-medium tracking-[0.08em] transition cursor-pointer"
-                    >
-                      2-Piece Everyday Kurti Pant Sets
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleShopNavigation('kurti-set', 'festive-sets')}
-                      className="block w-full text-left py-1 text-xs text-zinc-600 hover:text-black hover:translate-x-1 font-medium tracking-[0.08em] transition cursor-pointer"
-                    >
-                      3-Piece Festive Velvet &amp; Silk Sets (with Dupatta)
+                      All Trousers →
                     </button>
                   </div>
                 </div>
@@ -855,37 +908,13 @@ export const Header: React.FC<HeaderProps> = ({ onOpenLogin, onOpenSearch }) => 
                   <button
                     type="button"
                     onClick={() => handleCategoryNav('jewellery')}
-                    className="w-full text-left group cursor-pointer"
+                    className="w-full text-left group cursor-pointer flex items-center justify-between"
                   >
                     <span className="text-xs sm:text-sm font-bold uppercase tracking-[0.16em] text-zinc-950 group-hover:text-[#E52229] transition">
                       JEWELLERY
                     </span>
+                    <span className="text-xs text-zinc-400">→</span>
                   </button>
-
-                  {/* Subsections permanently visible underneath */}
-                  <div className="space-y-1.5 pt-0.5">
-                    <button
-                      type="button"
-                      onClick={() => handleShopNavigation('jewellery', 'kundan')}
-                      className="block w-full text-left py-1 text-xs text-zinc-600 hover:text-black hover:translate-x-1 font-medium tracking-[0.08em] transition cursor-pointer"
-                    >
-                      Kundan &amp; Pearl Choker Sets
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleShopNavigation('jewellery', 'jhumkas')}
-                      className="block w-full text-left py-1 text-xs text-zinc-600 hover:text-black hover:translate-x-1 font-medium tracking-[0.08em] transition cursor-pointer"
-                    >
-                      Oxidised Silver Jhumkas
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleShopNavigation('jewellery', 'earrings')}
-                      className="block w-full text-left py-1 text-xs text-zinc-600 hover:text-black hover:translate-x-1 font-medium tracking-[0.08em] transition cursor-pointer"
-                    >
-                      Traditional Statement Earrings
-                    </button>
-                  </div>
                 </div>
 
                 {/* Dynamic Additional Categories from Admin Panel */}

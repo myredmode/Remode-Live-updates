@@ -90,7 +90,10 @@ const sanitizeWhatsAppSettings = (
     sendingWindowEndHour: raw?.sendingWindowEndHour ?? 21,
     reminderDelayHours: raw?.reminderDelayHours ?? 23,
     manualFollowUpHours: raw?.manualFollowUpHours ?? 26,
-    confirmationTemplateName: raw?.confirmationTemplateName || 'redmode_order_confirmation',
+    confirmationTemplateName:
+      !raw?.confirmationTemplateName || raw.confirmationTemplateName === 'redmode_order_confirmation'
+        ? 'redmode_cod_confirmation'
+        : raw.confirmationTemplateName,
     reminderTemplateName: raw?.reminderTemplateName || 'redmode_order_reminder_23h',
     templateLanguageCode: raw?.templateLanguageCode || 'en',
     renderWebhookUrl: raw?.renderWebhookUrl || '',
@@ -300,6 +303,7 @@ export const WhatsAppIntegrationPanel: React.FC<WhatsAppIntegrationPanelProps> =
   const webhookUrl = formData.renderWebhookUrl || `${directWebhookOrigin}/api/whatsapp/webhook`;
 
   const handleFieldChange = (field: keyof WhatsAppSettings, value: any) => {
+    if (saveButtonState === 'error') setSaveButtonState('idle');
     setFormData((prev) => ({ ...prev, [field]: value }));
   };
 
@@ -348,6 +352,7 @@ export const WhatsAppIntegrationPanel: React.FC<WhatsAppIntegrationPanelProps> =
   };
 
   const handleSaveChanges = async () => {
+    if (saveButtonState === 'saving') return;
     if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
     setSaveButtonState('saving');
     setSaveError(null);
@@ -365,16 +370,27 @@ export const WhatsAppIntegrationPanel: React.FC<WhatsAppIntegrationPanelProps> =
     };
     setFormData(cleanedData);
 
-    const result = await updateWhatsAppSettings(cleanedData);
-    if (result?.success !== false) {
-      setSaveButtonState('saved');
+    try {
+      const result = await updateWhatsAppSettings(cleanedData);
+      if (result?.success !== false) {
+        setSaveButtonState('saved');
+        saveTimerRef.current = window.setTimeout(() => {
+          setSaveButtonState('idle');
+        }, 2000);
+        setTimeout(() => void fetchWhatsAppHealth(true), 350);
+      } else {
+        setSaveButtonState('error');
+        setSaveError(result?.error || 'Failed to save Meta WhatsApp settings. Please try again.');
+        saveTimerRef.current = window.setTimeout(() => {
+          setSaveButtonState('idle');
+        }, 2500);
+      }
+    } catch (err: any) {
+      setSaveButtonState('error');
+      setSaveError(err?.message || 'Failed to save Meta WhatsApp settings. Please try again.');
       saveTimerRef.current = window.setTimeout(() => {
         setSaveButtonState('idle');
-      }, 2000);
-      setTimeout(() => void fetchWhatsAppHealth(true), 350);
-    } else {
-      setSaveButtonState('error');
-      setSaveError(result?.error || 'Failed to save Meta WhatsApp settings. Please try again.');
+      }, 2500);
     }
   };
 
@@ -389,6 +405,7 @@ export const WhatsAppIntegrationPanel: React.FC<WhatsAppIntegrationPanelProps> =
   };
 
   const handleTestConnection = async () => {
+    if (testButtonState === 'testing') return;
     if (testTimerRef.current) window.clearTimeout(testTimerRef.current);
     setIsTestingConnection(true);
     setTestButtonState('testing');
@@ -791,7 +808,7 @@ export const WhatsAppIntegrationPanel: React.FC<WhatsAppIntegrationPanelProps> =
                 </label>
                 <input
                   type="text"
-                  value={formData.confirmationTemplateName || 'redmode_order_confirmation'}
+                  value={formData.confirmationTemplateName || 'redmode_cod_confirmation'}
                   onChange={(e) => handleFieldChange('confirmationTemplateName', e.target.value)}
                   className="w-full h-9 px-3 bg-white border border-slate-300 rounded-lg text-xs font-mono text-slate-900 focus:outline-none focus:border-slate-900 focus:ring-1 focus:ring-slate-900/10 transition"
                 />

@@ -185,12 +185,12 @@ export const SaveChangesButton: React.FC<SaveChangesButtonProps> = ({
         </>
       ) : state === 'saved' ? (
         <>
-          <Check className="w-3.5 h-3.5 shrink-0" />
+          <Check className="w-3.5 h-3.5 shrink-0 animate-in zoom-in-75 duration-150" />
           <span>Saved!</span>
         </>
       ) : state === 'error' ? (
         <>
-          <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+          <AlertCircle className="w-3.5 h-3.5 shrink-0 animate-in zoom-in-75 duration-150" />
           <span>Save Failed</span>
         </>
       ) : (
@@ -240,12 +240,12 @@ export const TestConnectionButton: React.FC<TestConnectionButtonProps> = ({
         </>
       ) : state === 'connected' ? (
         <>
-          <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+          <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0 animate-in zoom-in-75 duration-150" />
           <span>Connected</span>
         </>
       ) : state === 'failed' ? (
         <>
-          <AlertCircle className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+          <AlertCircle className="w-3.5 h-3.5 text-rose-600 shrink-0 animate-in zoom-in-75 duration-150" />
           <span>Connection Failed</span>
         </>
       ) : (
