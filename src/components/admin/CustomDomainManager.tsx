@@ -10,7 +10,6 @@ import {
   ArrowRight,
   Lock,
   Sliders,
-  Download,
   ExternalLink,
   AlertTriangle,
   Zap,
@@ -217,14 +216,10 @@ export const CustomDomainManager: React.FC<CustomDomainManagerProps> = ({
             </p>
           </div>
 
-          <a
-            href="/redmode-build.zip"
-            download="redmode-build.zip"
-            className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-bold transition shadow-sm cursor-pointer shrink-0"
-          >
-            <Download className="w-4 h-4" />
-            <span>Download Latest Production Build ZIP</span>
-          </a>
+          <div className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-emerald-500/15 border border-emerald-400/30 text-emerald-200 text-xs font-semibold shrink-0">
+            <ShieldCheck className="w-4 h-4 text-emerald-400" />
+            <span>Production Build Protected</span>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
@@ -246,12 +241,12 @@ export const CustomDomainManager: React.FC<CustomDomainManagerProps> = ({
           <div className="p-4 rounded-xl bg-slate-800/80 border border-slate-700/80 space-y-2.5">
             <div className="flex items-center gap-2 text-blue-400 font-bold">
               <span className="w-5 h-5 rounded-full bg-blue-500/20 flex items-center justify-center text-[11px]">2</span>
-              <span>1-Click Vercel / Netlify Deploy</span>
+              <span>Google Cloud Run / GitHub Deploy</span>
             </div>
             <p className="text-slate-300 text-[11px] leading-relaxed">
-              1. Click the button above to download <strong>redmode-build.zip</strong> (or export to GitHub in AI Studio).<br />
-              2. Upload/Push to Vercel or Netlify.<br />
-              3. In Domain Settings, add <strong>redmode.in</strong>. Free SSL is issued automatically!
+              1. Deploy directly to <strong>Google Cloud Run</strong> or push your repository to GitHub.<br />
+              2. Connect your custom domain in Cloud Run Domain Mappings or your hosting provider.<br />
+              3. Add <strong>redmode.in</strong> — managed HTTPS SSL is issued automatically!
             </p>
           </div>
 

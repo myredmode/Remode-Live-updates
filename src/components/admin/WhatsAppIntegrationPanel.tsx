@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { getAdminAuthHeaders as buildAdminAuthHeaders } from '../../utils/authSession';
 import {
   MessageSquare,
   Check,
@@ -172,11 +173,7 @@ export const WhatsAppIntegrationPanel: React.FC<WhatsAppIntegrationPanelProps> =
   const [schedulerFeedback, setSchedulerFeedback] = useState<string | null>(null);
 
   const getAdminAuthHeaders = (): Record<string, string> => {
-    const token =
-      sessionStorage.getItem('redmode_admin_token') ||
-      localStorage.getItem('redmode_admin_token') ||
-      '';
-    return token ? { Authorization: `Bearer ${token}` } : {};
+    return buildAdminAuthHeaders(false);
   };
 
   const fetchWhatsAppLogs = useCallback(async (silent = false) => {
@@ -412,16 +409,9 @@ export const WhatsAppIntegrationPanel: React.FC<WhatsAppIntegrationPanelProps> =
     setTestConnectionResult(null);
 
     try {
-      const adminToken =
-        sessionStorage.getItem('redmode_admin_token') ||
-        localStorage.getItem('redmode_admin_token') ||
-        '';
       const res = await fetch('/api/whatsapp/test', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
-        },
+        headers: buildAdminAuthHeaders(true),
         credentials: 'include',
         body: JSON.stringify({
           accessToken: (formData.accessToken || '').trim(),
@@ -478,16 +468,9 @@ export const WhatsAppIntegrationPanel: React.FC<WhatsAppIntegrationPanelProps> =
     };
 
     try {
-      const adminToken =
-        sessionStorage.getItem('redmode_admin_token') ||
-        localStorage.getItem('redmode_admin_token') ||
-        '';
       const res = await fetch('/api/whatsapp/send', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
-        },
+        headers: buildAdminAuthHeaders(true),
         credentials: 'include',
         body: JSON.stringify({
           to: clean,

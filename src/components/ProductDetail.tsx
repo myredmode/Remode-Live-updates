@@ -120,7 +120,6 @@ export const ProductDetail: React.FC = () => {
     settings,
     goBack,
     formatPrice,
-    submitStockNotification,
   } = useStore();
 
   const product =
@@ -268,8 +267,7 @@ export const ProductDetail: React.FC = () => {
     : false;
   const isCurrentlyOutOfStock = isEntireProductOutOfStock || isSelectedSizeOutOfStock;
 
-  const [notifyContactInput, setNotifyContactInput] = useState<string>(userProfile.mobileOrEmail || '');
-  const [showNotifyForm, setShowNotifyForm] = useState<boolean>(false);
+  const [isAnimatingNotify, setIsAnimatingNotify] = useState<boolean>(false);
   const [notifiedSizes, setNotifiedSizes] = useState<string[]>(() => {
     try {
       const saved = localStorage.getItem('redmode_notify_me_list');
@@ -288,24 +286,32 @@ export const ProductDetail: React.FC = () => {
   const isCurrentSelectionNotified =
     notifiedSizes.includes('ALL') || (selectedSize ? notifiedSizes.includes(selectedSize) : false);
 
-  const handleSubscribeRestock = (targetSize?: string, contactOverride?: string) => {
+  const handleSubscribeRestock = (targetSize?: string) => {
     if (!product) return;
     const sizeKey = targetSize || selectedSize || 'ALL';
-    const contactVal = (contactOverride ?? notifyContactInput ?? userProfile.mobileOrEmail ?? '').trim();
-    if (!contactVal && !userProfile.isLoggedIn) {
-      setShowNotifyForm(true);
-      return;
-    }
-    const resolvedContact = contactVal || userProfile.mobileOrEmail || 'Customer';
-    submitStockNotification(
-      product.id,
-      product.name,
-      sizeKey,
-      selectedColor || '',
-      resolvedContact
-    ).catch(() => {});
-    setNotifiedSizes((prev) => Array.from(new Set([...prev, sizeKey])));
-    setShowNotifyForm(false);
+    const alreadyNotified =
+      notifiedSizes.includes(sizeKey) || (sizeKey === 'ALL' && notifiedSizes.includes('ALL'));
+    setIsAnimatingNotify(true);
+    setTimeout(() => setIsAnimatingNotify(false), 380);
+
+    setNotifiedSizes((prev) => {
+      const next = alreadyNotified
+        ? prev.filter((s) => s !== sizeKey && s !== 'ALL')
+        : Array.from(new Set([...prev, sizeKey]));
+      try {
+        const saved = localStorage.getItem('redmode_notify_me_list');
+        const parsed = saved ? JSON.parse(saved) : [];
+        const list = Array.isArray(parsed) ? parsed : [];
+        const others = list.filter((item: any) => item.productId !== product.id);
+        const updatedForProduct = next.map((sz) => ({
+          productId: product.id,
+          size: sz,
+          createdAt: new Date().toISOString(),
+        }));
+        localStorage.setItem('redmode_notify_me_list', JSON.stringify([...updatedForProduct, ...others]));
+      } catch {}
+      return next;
+    });
   };
 
   // Enlarged photo modal handlers
@@ -1119,53 +1125,29 @@ export const ProductDetail: React.FC = () => {
                   <span className="text-[11px] uppercase tracking-wider font-bold">Restocking Soon</span>
                 </div>
 
-                {showNotifyForm && !isCurrentSelectionNotified ? (
-                  <form
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      if (!notifyContactInput.trim()) return;
-                      handleSubscribeRestock(selectedSize || 'ALL', notifyContactInput);
-                    }}
-                    className="flex gap-2"
-                  >
-                    <input
-                      type="text"
-                      required
-                      placeholder="Enter your Mobile Number or Email..."
-                      value={notifyContactInput}
-                      onChange={(e) => setNotifyContactInput(e.target.value)}
-                      className="flex-1 px-3.5 py-3 text-xs border border-zinc-300 focus:border-zinc-950 outline-none"
-                    />
-                    <button
-                      type="submit"
-                      className="px-6 py-3 bg-zinc-950 hover:bg-zinc-800 text-white text-xs font-bold tracking-widest uppercase transition cursor-pointer shrink-0"
-                    >
-                      NOTIFY ME
-                    </button>
-                  </form>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => handleSubscribeRestock(selectedSize || 'ALL')}
-                    className={`w-full py-3.5 text-xs font-bold tracking-widest uppercase transition flex items-center justify-center gap-2 cursor-pointer ${
-                      isCurrentSelectionNotified
-                        ? 'bg-emerald-600 text-white'
-                        : 'bg-zinc-950 hover:bg-zinc-800 text-white'
-                    }`}
-                  >
-                    {isCurrentSelectionNotified ? (
-                      <>
-                        <Check className="w-4 h-4" />
-                        <span>YOU WILL BE NOTIFIED WHEN IN STOCK</span>
-                      </>
-                    ) : (
-                      <>
-                        <Bell className="w-4 h-4" />
-                        <span>NOTIFY ME WHEN AVAILABLE</span>
-                      </>
-                    )}
-                  </button>
-                )}
+                <button
+                  type="button"
+                  onClick={() => handleSubscribeRestock(selectedSize || 'ALL')}
+                  className={`w-full py-3.5 text-xs font-bold tracking-widest uppercase transition-all duration-300 ease-out active:scale-[0.99] flex items-center justify-center gap-2 cursor-pointer ${
+                    isAnimatingNotify ? 'scale-[1.01]' : 'scale-100'
+                  } ${
+                    isCurrentSelectionNotified
+                      ? 'bg-emerald-600 text-white'
+                      : 'bg-zinc-950 hover:bg-zinc-800 text-white'
+                  }`}
+                >
+                  {isCurrentSelectionNotified ? (
+                    <>
+                      <Check className="w-4 h-4 animate-in zoom-in-75 duration-200" />
+                      <span>NOTIFIED</span>
+                    </>
+                  ) : (
+                    <>
+                      <Bell className="w-4 h-4" />
+                      <span>NOTIFY ME WHEN AVAILABLE</span>
+                    </>
+                  )}
+                </button>
               </div>
             ) : (
               <div className="hidden sm:grid sm:grid-cols-2 gap-3 pt-2">
@@ -1519,7 +1501,9 @@ export const ProductDetail: React.FC = () => {
             <button
               type="button"
               onClick={() => handleSubscribeRestock(selectedSize || 'ALL')}
-              className={`w-full py-3 text-[11px] font-bold tracking-wider uppercase transition flex items-center justify-center gap-1.5 cursor-pointer shadow ${
+              className={`w-full py-3 text-[11px] font-bold tracking-wider uppercase transition-all duration-300 ease-out active:scale-95 flex items-center justify-center gap-1.5 cursor-pointer shadow ${
+                isAnimatingNotify ? 'scale-[1.02]' : 'scale-100'
+              } ${
                 isCurrentSelectionNotified
                   ? 'bg-emerald-600 text-white'
                   : 'bg-zinc-950 text-white'
@@ -1527,7 +1511,7 @@ export const ProductDetail: React.FC = () => {
             >
               {isCurrentSelectionNotified ? (
                 <>
-                  <Check className="w-3.5 h-3.5" />
+                  <Check className="w-3.5 h-3.5 animate-in zoom-in-75 duration-200" />
                   <span>NOTIFIED</span>
                 </>
               ) : (

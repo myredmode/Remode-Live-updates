@@ -117,7 +117,7 @@ export const Header: React.FC<HeaderProps> = ({ onOpenLogin, onOpenSearch }) => 
                 slug: (sub.slug || sub.name || '').toLowerCase().replace(/\s+/g, '-'),
               }
         )
-        .filter((s) => s.name && s.slug);
+        .filter((s) => s.name && s.slug && s.slug !== 'kurti-set' && s.slug !== 'kurti-sets');
     }
     return [
       { id: 'sub-printed', name: 'Printed', slug: 'printed' },
@@ -420,12 +420,15 @@ export const Header: React.FC<HeaderProps> = ({ onOpenLogin, onOpenSearch }) => 
                 <ChevronLeft className="w-5 h-5 stroke-[1.75]" />
               </button>
 
-              {/* Desktop Categories Navigation: Kurti | Kurti Sets | Trouser | Jewellery | All Products */}
-              <nav className="hidden md:flex items-center gap-3 sm:gap-3.5 lg:gap-4 text-xs lg:text-[12.5px] tracking-[0.08em] uppercase text-zinc-800 whitespace-nowrap">
-                {/* 1. Kurti (with dropdown: Printed, Embroidered, Solids, All Kurtis, All Products) */}
+              {/* Desktop Categories Navigation: Kurti (with Kurti Sets) | Trouser | Jewellery | All Products */}
+              <nav
+                aria-label="Primary Navigation"
+                className="hidden md:flex items-center gap-3 sm:gap-3.5 lg:gap-4 text-xs lg:text-[12.5px] tracking-[0.08em] uppercase text-zinc-800 whitespace-nowrap"
+              >
+                {/* 1. Kurti (dropdown includes Printed, Embroidered, Solids, Kurti Sets, All Kurtis, All Products) */}
                 <div
                   ref={kurtiMenuRef}
-                  className="relative py-2"
+                  className="relative"
                   onMouseEnter={() => setIsKurtiDropdownOpen(true)}
                   onMouseLeave={() => setIsKurtiDropdownOpen(false)}
                 >
@@ -439,9 +442,11 @@ export const Header: React.FC<HeaderProps> = ({ onOpenLogin, onOpenSearch }) => 
                     }}
                     aria-expanded={isKurtiDropdownOpen}
                     aria-haspopup="true"
-                    className={`transition flex items-center gap-1 hover:text-black cursor-pointer select-none whitespace-nowrap shrink-0 ${
+                    className={`py-2 relative transition flex items-center gap-1 hover:text-black cursor-pointer select-none whitespace-nowrap shrink-0 ${
                       activeView === 'catalogue' &&
                       (selectedCategorySlug === 'kurti' ||
+                        selectedCategorySlug === 'kurti-set' ||
+                        selectedCategorySlug === 'kurti-sets' ||
                         selectedCategorySlug === 'long-kurti' ||
                         selectedCategorySlug === 'short-kurti')
                         ? 'text-black font-bold after:absolute after:bottom-0 after:left-0 after:right-0 after:h-[2px] after:bg-black'
@@ -488,6 +493,23 @@ export const Header: React.FC<HeaderProps> = ({ onOpenLogin, onOpenSearch }) => 
                           );
                         })}
 
+                        <button
+                          type="button"
+                          id="header-nav-kurti-sets"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleCategoryNav('kurti-set');
+                          }}
+                          className={`w-full text-left px-3 py-2 text-xs uppercase tracking-wider transition cursor-pointer flex items-center justify-between ${
+                            activeView === 'catalogue' &&
+                            (selectedCategorySlug === 'kurti-set' || selectedCategorySlug === 'kurti-sets')
+                              ? 'font-bold text-black bg-zinc-100'
+                              : 'text-zinc-700 font-medium hover:bg-zinc-50 hover:text-black'
+                          }`}
+                        >
+                          <span>Kurti Sets</span>
+                        </button>
+
                         <div className="pt-1.5 border-t border-zinc-100 mt-1 space-y-0.5">
                           <button
                             type="button"
@@ -523,22 +545,7 @@ export const Header: React.FC<HeaderProps> = ({ onOpenLogin, onOpenSearch }) => 
                   )}
                 </div>
 
-                {/* 2. Kurti Sets */}
-                <button
-                  type="button"
-                  id="header-nav-kurti-sets"
-                  onClick={() => handleCategoryNav('kurti-set')}
-                  className={`py-2 transition relative hover:text-black cursor-pointer whitespace-nowrap shrink-0 ${
-                    activeView === 'catalogue' &&
-                    (selectedCategorySlug === 'kurti-set' || selectedCategorySlug === 'kurti-sets')
-                      ? 'text-black font-bold after:absolute after:bottom-0 after:left-0 after:right-0 after:h-[2px] after:bg-black'
-                      : 'text-zinc-700 font-normal'
-                  }`}
-                >
-                  Kurti Sets
-                </button>
-
-                {/* 3. Trouser */}
+                {/* 2. Trouser */}
                 <button
                   type="button"
                   id="header-nav-trousers"
@@ -555,7 +562,7 @@ export const Header: React.FC<HeaderProps> = ({ onOpenLogin, onOpenSearch }) => 
                   Trouser
                 </button>
 
-                {/* 4. Jewellery */}
+                {/* 3. Jewellery */}
                 <button
                   type="button"
                   id="header-nav-jewellery"
@@ -574,7 +581,7 @@ export const Header: React.FC<HeaderProps> = ({ onOpenLogin, onOpenSearch }) => 
                   Jewellery
                 </button>
 
-                {/* 5. All Products (Dedicated Page) */}
+                {/* 4. All Products (Dedicated Page) */}
                 <button
                   type="button"
                   id="header-nav-all-products"
@@ -590,12 +597,36 @@ export const Header: React.FC<HeaderProps> = ({ onOpenLogin, onOpenSearch }) => 
 
                 {/* Dynamic Additional Categories from Admin Panel */}
                 {categories
-                  .filter(
-                    (c) =>
-                      !['kurti', 'kurti-sets', 'kurti-set', 'trouser', 'trousers', 'bottom', 'jewellery', 'jewelry', 'all-products'].includes(
-                        (c.slug || '').toLowerCase()
-                      )
-                  )
+                  .filter((c) => {
+                    const sl = (c.slug || '').toLowerCase().trim();
+                    const nm = (c.name || '').toLowerCase().trim();
+                    const coreSlugs = new Set([
+                      'kurti',
+                      'kurtis',
+                      'kurti-sets',
+                      'kurti-set',
+                      'sets',
+                      'trouser',
+                      'trousers',
+                      'bottom',
+                      'bottom-wear',
+                      'jewellery',
+                      'jewelry',
+                      'all-products',
+                    ]);
+                    const coreNames = new Set([
+                      'kurti',
+                      'kurtis',
+                      'kurti set',
+                      'kurti sets',
+                      'trouser',
+                      'trousers',
+                      'jewellery',
+                      'jewelry',
+                      'all products',
+                    ]);
+                    return !coreSlugs.has(sl) && !coreNames.has(nm);
+                  })
                   .map((cat) => (
                     <button
                       key={cat.id}
@@ -794,7 +825,7 @@ export const Header: React.FC<HeaderProps> = ({ onOpenLogin, onOpenSearch }) => 
                 </div>
               )}
 
-              {/* Main Shopping Categories (Matching Top Bar: All Products, Kurti, Kurti Sets, Trouser, Jewellery) */}
+              {/* Main Shopping Categories (Matching Top Bar: All Products, Kurti [with Kurti Sets], Trouser, Jewellery) */}
               <div className="space-y-6">
                 <div className="text-[10px] font-bold uppercase tracking-[0.2em] text-zinc-400">
                   SHOP BY CATEGORY
@@ -821,7 +852,7 @@ export const Header: React.FC<HeaderProps> = ({ onOpenLogin, onOpenSearch }) => 
                   </button>
                 </div>
 
-                {/* 1. KURTI */}
+                {/* 1. KURTI (includes Kurti Sets) */}
                 <div className="space-y-2">
                   <button
                     type="button"
@@ -847,6 +878,19 @@ export const Header: React.FC<HeaderProps> = ({ onOpenLogin, onOpenSearch }) => 
                     ))}
                     <button
                       type="button"
+                      id="mobile-nav-kurti-sets"
+                      onClick={() => handleCategoryNav('kurti-set')}
+                      className={`block w-full text-left py-1 text-xs hover:text-black hover:translate-x-1 tracking-[0.08em] transition cursor-pointer ${
+                        activeView === 'catalogue' &&
+                        (selectedCategorySlug === 'kurti-set' || selectedCategorySlug === 'kurti-sets')
+                          ? 'text-[#E52229] font-bold'
+                          : 'text-zinc-600 font-medium'
+                      }`}
+                    >
+                      Kurti Sets
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => handleCategoryNav('kurti')}
                       className="block w-full text-left py-1 text-xs text-zinc-900 hover:text-[#E52229] font-semibold tracking-[0.08em] transition cursor-pointer"
                     >
@@ -855,21 +899,7 @@ export const Header: React.FC<HeaderProps> = ({ onOpenLogin, onOpenSearch }) => 
                   </div>
                 </div>
 
-                {/* 2. KURTI SETS */}
-                <div className="space-y-2 pt-2 border-t border-zinc-100">
-                  <button
-                    type="button"
-                    onClick={() => handleCategoryNav('kurti-set')}
-                    className="w-full text-left group cursor-pointer flex items-center justify-between"
-                  >
-                    <span className="text-xs sm:text-sm font-bold uppercase tracking-[0.16em] text-zinc-950 group-hover:text-[#E52229] transition">
-                      KURTI SETS
-                    </span>
-                    <span className="text-xs text-zinc-400">→</span>
-                  </button>
-                </div>
-
-                {/* 3. TROUSER */}
+                {/* 2. TROUSER */}
                 <div className="space-y-2 pt-2 border-t border-zinc-100">
                   <button
                     type="button"
@@ -903,7 +933,7 @@ export const Header: React.FC<HeaderProps> = ({ onOpenLogin, onOpenSearch }) => 
                   </div>
                 </div>
 
-                {/* 4. JEWELLERY */}
+                {/* 3. JEWELLERY */}
                 <div className="space-y-2 pt-2 border-t border-zinc-100">
                   <button
                     type="button"
@@ -919,12 +949,36 @@ export const Header: React.FC<HeaderProps> = ({ onOpenLogin, onOpenSearch }) => 
 
                 {/* Dynamic Additional Categories from Admin Panel */}
                 {categories
-                  .filter(
-                    (c) =>
-                      !['kurti', 'kurti-sets', 'kurti-set', 'trouser', 'bottom', 'jewellery', 'jewelry'].includes(
-                        (c.slug || '').toLowerCase()
-                      )
-                  )
+                  .filter((c) => {
+                    const sl = (c.slug || '').toLowerCase().trim();
+                    const nm = (c.name || '').toLowerCase().trim();
+                    const coreSlugs = new Set([
+                      'kurti',
+                      'kurtis',
+                      'kurti-sets',
+                      'kurti-set',
+                      'sets',
+                      'trouser',
+                      'trousers',
+                      'bottom',
+                      'bottom-wear',
+                      'jewellery',
+                      'jewelry',
+                      'all-products',
+                    ]);
+                    const coreNames = new Set([
+                      'kurti',
+                      'kurtis',
+                      'kurti set',
+                      'kurti sets',
+                      'trouser',
+                      'trousers',
+                      'jewellery',
+                      'jewelry',
+                      'all products',
+                    ]);
+                    return !coreSlugs.has(sl) && !coreNames.has(nm);
+                  })
                   .map((cat) => (
                     <div key={cat.id} className="py-4 border-b border-zinc-200/80">
                       <div className="w-full flex items-center justify-between py-1 text-left">

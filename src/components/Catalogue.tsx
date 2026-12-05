@@ -56,16 +56,24 @@ export const Catalogue: React.FC = () => {
     );
   }, [categories, selectedCategorySlug]);
 
-  // Subcategories for active category (manageable dynamically from Admin Panel)
-  // If category has no subcategories (e.g. Kurti Sets), returns [] so customer goes directly to products!
-  const activeSubcategories = useMemo(() => {
-    if (!currentCategory) return [];
+  const isKurtiSection = useMemo(() => {
+    const s = (selectedCategorySlug || '').toLowerCase();
+    return s === 'kurti' || s === 'kurti-set' || s === 'kurti-sets';
+  }, [selectedCategorySlug]);
 
-    if (!Array.isArray(currentCategory.subcategories) || currentCategory.subcategories.length === 0) {
+  // Subcategories for active category (manageable dynamically from Admin Panel)
+  // When in Kurti or Kurti Sets, surface Kurti subcategories so Kurti Sets lives seamlessly inside the Kurti section.
+  const activeSubcategories = useMemo(() => {
+    const sourceCategory = isKurtiSection
+      ? categories.find((c) => c.slug.toLowerCase() === 'kurti' || c.name.toLowerCase() === 'kurti') || currentCategory
+      : currentCategory;
+    if (!sourceCategory) return [];
+
+    if (!Array.isArray(sourceCategory.subcategories) || sourceCategory.subcategories.length === 0) {
       return [];
     }
 
-    return currentCategory.subcategories
+    return sourceCategory.subcategories
       .map((s: any, idx: number) => {
         if (typeof s === 'string') {
           return {
@@ -86,8 +94,8 @@ export const Catalogue: React.FC = () => {
           description: s.description || '',
         };
       })
-      .filter((s) => s.name && s.slug);
-  }, [currentCategory]);
+      .filter((s) => s.name && s.slug && s.slug !== 'kurti-set' && s.slug !== 'kurti-sets');
+  }, [categories, currentCategory, isKurtiSection]);
 
   const currentSubcategory = useMemo(() => {
     if (!selectedSubcategorySlug) return undefined;
@@ -478,7 +486,22 @@ export const Catalogue: React.FC = () => {
               <span className="text-[11px] sm:text-xs font-semibold uppercase tracking-[0.18em] text-zinc-900 truncate">
                 {currentCategory?.name || 'Collection'}
               </span>
-              <div className="flex items-center gap-2 shrink-0">
+              <div className="flex items-center gap-2 shrink-0 overflow-x-auto no-scrollbar">
+                {currentCategory?.slug.toLowerCase() === 'kurti' && (
+                  <button
+                    type="button"
+                    id="showcase-view-kurti-sets"
+                    onClick={() => {
+                      setSelectedCategorySlug('kurti-set');
+                      setSelectedSubcategorySlug(null);
+                      setSubcategoriesShowcaseCategorySlug(null);
+                      window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
+                    }}
+                    className="px-3 py-1.5 text-[11px] font-semibold uppercase tracking-[0.14em] border border-zinc-300 text-zinc-800 hover:border-zinc-950 hover:text-black transition whitespace-nowrap cursor-pointer"
+                  >
+                    Kurti Sets
+                  </button>
+                )}
                 <button
                   type="button"
                   id="showcase-view-all-category"
@@ -765,32 +788,43 @@ export const Catalogue: React.FC = () => {
                 All Products
               </button>
 
-              {activeSubcategories.length > 0 && (
+              {(activeSubcategories.length > 0 || isKurtiSection) && (
                 <>
                   <span className="text-zinc-300 select-none shrink-0" aria-hidden="true">|</span>
                   <button
                     type="button"
                     id="subcat-chip-all"
                     onClick={() => {
+                      if (isKurtiSection) {
+                        setSelectedCategorySlug('kurti');
+                      }
                       setSelectedSubcategorySlug(null);
                       setSelectedSubSubcategorySlug(null);
                     }}
                     className={`px-3.5 py-1.5 text-[11px] font-semibold uppercase tracking-[0.14em] transition whitespace-nowrap shrink-0 cursor-pointer border ${
-                      !selectedSubcategorySlug
+                      !selectedSubcategorySlug &&
+                      selectedCategorySlug?.toLowerCase() !== 'kurti-set' &&
+                      selectedCategorySlug?.toLowerCase() !== 'kurti-sets'
                         ? 'bg-zinc-950 text-white border-zinc-950'
                         : 'bg-white text-zinc-700 border-zinc-200 hover:border-zinc-900 hover:text-black'
                     }`}
                   >
-                    All {currentCategory?.name || 'Styles'}
+                    All {isKurtiSection ? 'Kurti' : currentCategory?.name || 'Styles'}
                   </button>
                   {activeSubcategories.map((sub) => {
-                    const isSelected = selectedSubcategorySlug?.toLowerCase() === sub.slug.toLowerCase();
+                    const isSelected =
+                      selectedCategorySlug?.toLowerCase() !== 'kurti-set' &&
+                      selectedCategorySlug?.toLowerCase() !== 'kurti-sets' &&
+                      selectedSubcategorySlug?.toLowerCase() === sub.slug.toLowerCase();
                     return (
                       <button
                         key={sub.id}
                         type="button"
                         id={`subcat-chip-${sub.slug}`}
                         onClick={() => {
+                          if (isKurtiSection) {
+                            setSelectedCategorySlug('kurti');
+                          }
                           setSelectedSubcategorySlug(isSelected ? null : sub.slug);
                           setSelectedSubSubcategorySlug(null);
                         }}
@@ -804,6 +838,32 @@ export const Catalogue: React.FC = () => {
                       </button>
                     );
                   })}
+                  {isKurtiSection && (
+                    <button
+                      type="button"
+                      id="subcat-chip-kurti-set"
+                      onClick={() => {
+                        const isKurtiSetActive =
+                          selectedCategorySlug?.toLowerCase() === 'kurti-set' ||
+                          selectedCategorySlug?.toLowerCase() === 'kurti-sets';
+                        if (isKurtiSetActive) {
+                          setSelectedCategorySlug('kurti');
+                        } else {
+                          setSelectedCategorySlug('kurti-set');
+                        }
+                        setSelectedSubcategorySlug(null);
+                        setSelectedSubSubcategorySlug(null);
+                      }}
+                      className={`px-3.5 py-1.5 text-[11px] font-semibold uppercase tracking-[0.14em] transition whitespace-nowrap shrink-0 cursor-pointer border ${
+                        selectedCategorySlug?.toLowerCase() === 'kurti-set' ||
+                        selectedCategorySlug?.toLowerCase() === 'kurti-sets'
+                          ? 'bg-zinc-950 text-white border-zinc-950'
+                          : 'bg-white text-zinc-700 border-zinc-200 hover:border-zinc-900 hover:text-black'
+                      }`}
+                    >
+                      Kurti Sets
+                    </button>
+                  )}
                 </>
               )}
             </div>
@@ -990,17 +1050,27 @@ export const Catalogue: React.FC = () => {
                   </button>
 
                   {[...categories]
+                    .filter((c) => {
+                      const sl = (c.slug || '').toLowerCase();
+                      return sl !== 'kurti-set' && sl !== 'kurti-sets';
+                    })
                     .sort((a, b) => (a.order || 0) - (b.order || 0))
                     .map((cat) => {
-                    const isSelected = selectedCategorySlug === cat.slug;
+                    const isKurtiCat = (cat.slug || '').toLowerCase() === 'kurti';
+                    const isKurtiSetActive =
+                      selectedCategorySlug?.toLowerCase() === 'kurti-set' ||
+                      selectedCategorySlug?.toLowerCase() === 'kurti-sets';
+                    const isSelected =
+                      selectedCategorySlug === cat.slug || (isKurtiCat && isKurtiSetActive);
                     return (
                       <div key={cat.id}>
                         <button
+                          type="button"
                           onClick={() => {
                             setSelectedCategorySlug(cat.slug);
                             setSelectedSubcategorySlug(null);
                           }}
-                          className={`w-full text-left py-1.5 px-2 flex items-center justify-between transition ${
+                          className={`w-full text-left py-1.5 px-2 flex items-center justify-between transition cursor-pointer ${
                             isSelected
                               ? 'text-black font-bold bg-zinc-100'
                               : 'text-zinc-700 hover:text-black'
@@ -1009,25 +1079,47 @@ export const Catalogue: React.FC = () => {
                           <span>{cat.name}</span>
                         </button>
 
-                        {/* Subcategories */}
-                        {isSelected && cat.subcategories && cat.subcategories.length > 0 && (
+                        {/* Subcategories (with Kurti Sets nested under Kurti) */}
+                        {isSelected && ((cat.subcategories && cat.subcategories.length > 0) || isKurtiCat) && (
                           <div className="pl-4 py-1 space-y-1">
-                            {cat.subcategories.map((sub) => {
-                              const isSubSelected = selectedSubcategorySlug === sub.slug;
-                              return (
-                                <button
-                                  key={sub.id}
-                                  onClick={() => setSelectedSubcategorySlug(sub.slug)}
-                                  className={`w-full text-left py-1 px-2 text-[11px] transition ${
-                                    isSubSelected
-                                      ? 'text-black font-bold'
-                                      : 'text-zinc-500 hover:text-zinc-900'
-                                  }`}
-                                >
-                                  {sub.name}
-                                </button>
-                              );
-                            })}
+                            {(cat.subcategories || [])
+                              .filter((sub) => sub.slug !== 'kurti-set' && sub.slug !== 'kurti-sets')
+                              .map((sub) => {
+                                const isSubSelected = !isKurtiSetActive && selectedSubcategorySlug === sub.slug;
+                                return (
+                                  <button
+                                    key={sub.id}
+                                    type="button"
+                                    onClick={() => {
+                                      setSelectedCategorySlug(cat.slug);
+                                      setSelectedSubcategorySlug(sub.slug);
+                                    }}
+                                    className={`w-full text-left py-1 px-2 text-[11px] transition cursor-pointer ${
+                                      isSubSelected
+                                        ? 'text-black font-bold'
+                                        : 'text-zinc-500 hover:text-zinc-900'
+                                    }`}
+                                  >
+                                    {sub.name}
+                                  </button>
+                                );
+                              })}
+                            {isKurtiCat && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedCategorySlug('kurti-set');
+                                  setSelectedSubcategorySlug(null);
+                                }}
+                                className={`w-full text-left py-1 px-2 text-[11px] transition cursor-pointer ${
+                                  isKurtiSetActive
+                                    ? 'text-black font-bold'
+                                    : 'text-zinc-500 hover:text-zinc-900'
+                                }`}
+                              >
+                                Kurti Sets
+                              </button>
+                            )}
                           </div>
                         )}
                       </div>

@@ -70,7 +70,11 @@ export const OrderActivityLog: React.FC<OrderActivityLogProps> = ({ order }) => 
     // 1. Existing explicitly stored activity logs on the order
     if (order.activityLog && Array.isArray(order.activityLog)) {
       order.activityLog.forEach((item) => {
-        addEvent(item.id, item.timestamp, item.title, item.description, item.source);
+        const key = `${item.title.toLowerCase()}-${(item.timestamp || '').slice(0, 16)}`;
+        if (item.timestamp && !addedKeys.has(key)) {
+          addedKeys.add(key);
+          list.push(item);
+        }
       });
     }
 
@@ -104,27 +108,46 @@ export const OrderActivityLog: React.FC<OrderActivityLogProps> = ({ order }) => 
 
     // (A) Order Placement Event
     if (order.createdAt) {
-      const cleanPhone = (order.customer?.phone || order.customer?.mobile || '').replace(/\D/g, '');
       const payLabel = order.paymentMode === 'COD' ? 'Cash on Delivery (COD)' : 'Prepaid Payment';
+      const discountNote =
+        order.prepaidDiscount && order.prepaidDiscount > 0
+          ? ` (includes ₹${order.prepaidDiscount} Prepaid instant discount)`
+          : '';
       addEvent(
         `evt-create-${order.id}`,
         order.createdAt,
         'Order Placed',
-        `Customer placed order for ₹${order.total.toLocaleString('en-IN')} via ${payLabel}. Delivery address: ${order.customer?.city || ''}, ${order.customer?.state || ''} (${order.customer?.pincode || ''}). Initial queue: Upcoming.`,
+        `Customer placed order for ₹${order.total.toLocaleString('en-IN')} via ${payLabel}${discountNote}. Delivery: ${order.customer?.city || ''}, ${order.customer?.state || ''} (${order.customer?.pincode || ''}). Initial section: Upcoming.`,
         'customer'
+      );
+    }
+
+    // (A2) Payment Verification Event (Prepaid)
+    if (order.paymentMode === 'Prepaid' && (order.paymentVerified || order.paymentStatus === 'Paid')) {
+      const verifiedTime = order.paymentVerifiedAt || order.createdAt;
+      addEvent(
+        `evt-pay-verified-${order.id}`,
+        verifiedTime,
+        'Payment Verified',
+        `Server-side payment verified via ${order.paymentGateway || 'Online Gateway'}${order.paymentReferenceId ? ` (Ref: ${order.paymentReferenceId})` : ''}. Eligible for daily 8:00 AM IST auto-confirmation.`,
+        'payment'
       );
     }
 
     // (B) Automated WhatsApp Confirmation Dispatched
     const waSentTime = order.confirmationSentAt || order.whatsappSentAt;
-    if (waSentTime || order.whatsappStatus) {
+    if (waSentTime || (order.whatsappStatus && order.whatsappStatus !== 'Pending')) {
       const time = waSentTime || order.createdAt;
       const cleanPhone = (order.customer?.phone || order.customer?.mobile || '').replace(/\D/g, '');
       addEvent(
         `evt-wa-sent-${order.id}`,
         time,
-        'Automated WhatsApp Confirmation Sent',
-        `Automated order confirmation message dispatched to customer (+91 ${cleanPhone}) via Meta WhatsApp Cloud API from official business line (+91 73027 97464).`,
+        order.whatsappStatus === 'Failed'
+          ? 'WhatsApp Confirmation Failed'
+          : 'WhatsApp Confirmation Sent',
+        order.whatsappStatus === 'Failed'
+          ? `WhatsApp Cloud API message failed (${order.whatsappError || 'API unavailable'}). Order retained in Upcoming for manual confirmation.`
+          : `Automated order confirmation dispatched to (+91 ${cleanPhone}) via Meta WhatsApp Cloud API.`,
         'whatsapp'
       );
     }
@@ -135,63 +158,91 @@ export const OrderActivityLog: React.FC<OrderActivityLogProps> = ({ order }) => 
         `evt-wa-remind-${order.id}`,
         order.reminder23hSentAt,
         'WhatsApp Reminder Sent',
-        '23-hour automated follow-up reminder sent via WhatsApp Cloud API awaiting customer confirmation.',
+        'Automated follow-up reminder sent via WhatsApp Cloud API before 48-hour confirmation deadline.',
         'whatsapp'
       );
     }
 
-    // (D) Customer Confirmation Event (via WhatsApp or Phone/Desk)
+    // (D) Order Confirmation Event (WhatsApp, Manual, or Auto-8AM-Prepaid)
     if (order.customerConfirmed || order.customerConfirmedAt || order.whatsappReplyAt) {
       const confirmTime = order.customerConfirmedAt || order.whatsappReplyAt || order.createdAt;
-      const method = order.codVerifiedBy || 'WhatsApp Reply';
-      const replyText = order.whatsappReply || 'YES';
+      if (order.confirmationMethod === 'Auto-8AM-Prepaid') {
+        addEvent(
+          `evt-confirmed-${order.id}`,
+          confirmTime,
+          'Automatic Confirmation (8:00 AM IST Prepaid)',
+          'Verified Prepaid order automatically confirmed by daily 8:00 AM IST scheduler and moved to Confirmed.',
+          'system'
+        );
+      } else if (order.confirmationMethod === 'Manual') {
+        addEvent(
+          `evt-confirmed-${order.id}`,
+          confirmTime,
+          'Manual Confirmation by Admin',
+          `Confirmed manually via ${order.confirmationSource || order.codVerifiedBy || 'Phone Call'}${order.confirmedByAdminName ? ` by ${order.confirmedByAdminName}` : ''}. Moved to Confirmed.`,
+          'admin'
+        );
+      } else {
+        const replyText = order.whatsappReply || 'YES';
+        addEvent(
+          `evt-confirmed-${order.id}`,
+          confirmTime,
+          'WhatsApp Confirmation Received',
+          `Customer replied "${replyText}" via WhatsApp Cloud API. Moved to Confirmed.`,
+          'whatsapp'
+        );
+      }
+    }
+
+    // (E) Delhivery Logistics Waybill & Courier Generation
+    if (order.awb_number) {
+      const awbTime = order.labelGeneratedAt || order.rtdAt || order.acceptedAt || order.createdAt;
+      const courierName = order.selected_courier_name || 'Delhivery Surface Logistics';
       addEvent(
-        `evt-confirmed-${order.id}`,
-        confirmTime,
-        'Customer Confirmed Order',
-        `Customer verified the order (Reply: "${replyText}") via ${method}. Status automatically advanced to Confirmed.`,
-        'whatsapp'
+        `evt-delhivery-awb-${order.id}`,
+        awbTime,
+        'AWB Assigned',
+        `Waybill #${order.awb_number} assigned via ${courierName}. Pickup hub: REDMODE B2C, Meerut (250002).`,
+        'delhivery'
       );
     }
 
-    // (E) Ready to Dispatch (RTD) / Acceptance
+    // (F) Shipping Label Generated
+    if (order.labelGenerated || order.labelDownloaded || order.labelDownloadedAt || order.labelGeneratedAt) {
+      const labelTime = order.labelGeneratedAt || order.labelDownloadedAt || order.rtdAt || order.createdAt;
+      addEvent(
+        `evt-label-${order.id}`,
+        labelTime,
+        'Shipping Label Generated',
+        `Shipping label generated${order.awb_number ? ` for AWB #${order.awb_number}` : ''} and saved for dispatch.`,
+        'admin'
+      );
+    }
+
+    // (G) Ready to Dispatch (RTD) Transfer
     if (order.rtdAt || order.acceptedAt || order.orderStatus === 'RTD') {
       const rtdTime = order.rtdAt || order.acceptedAt || order.customerConfirmedAt || order.createdAt;
       addEvent(
         `evt-rtd-${order.id}`,
         rtdTime,
-        'Moved to Ready to Dispatch (RTD)',
-        'Order accepted for fulfillment. Items assigned for packing and courier pickup preparation.',
+        'Transferred to RTD (Ready To Dispatch)',
+        'Order moved to RTD after successful shipping label generation. Awaiting packing & physical courier handover.',
         'system'
       );
     }
 
-    // (F) Delhivery Logistics Waybill & Courier Generation
-    if (order.awb_number) {
-      const awbTime = order.rtdAt || order.acceptedAt || order.createdAt;
-      const courierName = order.selected_courier_name || 'Delhivery Surface Logistics';
+    // (G2) Packed Status
+    if (order.packingStatus === 'Packed' && order.packedAt) {
       addEvent(
-        `evt-delhivery-awb-${order.id}`,
-        awbTime,
-        'Delhivery Waybill Generated',
-        `Official Waybill #${order.awb_number} generated via Delhivery One Logistics API. Pickup hub assigned: REDMODE B2C, Meerut (250002). Service: ${courierName}.`,
-        'delhivery'
+        `evt-packed-${order.id}`,
+        order.packedAt,
+        'Parcel Packed',
+        `Order packed and verified for dispatch${order.packedBy ? ` by ${order.packedBy}` : ''}.`,
+        'admin'
       );
     }
 
-    // (G) Shipping Label & Packing Slip Prepared
-    if (order.labelDownloaded || order.labelDownloadedAt) {
-      const labelTime = order.labelDownloadedAt || order.rtdAt || order.createdAt;
-      addEvent(
-        `evt-label-${order.id}`,
-        labelTime,
-        'Shipping Label Generated',
-        'Thermal shipping label with barcode & Delhivery routing slip prepared for manifest.',
-        'system'
-      );
-    }
-
-    // (H) In Transit / Dispatched
+    // (H) In Transit / Courier Handover
     if (
       order.orderStatus === 'In Transit' ||
       order.orderStatus === 'Shipped' ||
@@ -202,8 +253,8 @@ export const OrderActivityLog: React.FC<OrderActivityLogProps> = ({ order }) => 
       addEvent(
         `evt-transit-${order.id}`,
         transitTime,
-        'Package Handed Over & In Transit',
-        `Shipment dispatched with Delhivery logistics network. Package is in transit to destination pin ${order.customer?.pincode || ''}.`,
+        'Courier Handover & In Transit',
+        `Shipment handed over to ${order.selected_courier_name || 'Delhivery'}${order.trackingSubStatus ? ` • Current tracking: ${order.trackingSubStatus}` : ''}. Destination PIN: ${order.customer?.pincode || ''}.`,
         'delhivery'
       );
     }
@@ -213,8 +264,8 @@ export const OrderActivityLog: React.FC<OrderActivityLogProps> = ({ order }) => 
       addEvent(
         `evt-track-sent-${order.id}`,
         order.trackingSentAt,
-        'Delhivery Tracking Sent to Customer',
-        `Live tracking URL (https://www.delhivery.com/track/package/${order.awb_number || ''}) dispatched to customer's WhatsApp.`,
+        'Tracking Sent to Customer',
+        `Live tracking link for AWB #${order.awb_number || ''} dispatched to customer via WhatsApp.`,
         'whatsapp'
       );
     }
@@ -224,8 +275,8 @@ export const OrderActivityLog: React.FC<OrderActivityLogProps> = ({ order }) => 
       addEvent(
         `evt-ndr-${order.id}`,
         order.ndrInfo.timestamp || order.createdAt,
-        'Delivery Issue Logged (NDR)',
-        `Delhivery courier logged delivery exception: ${order.ndrInfo.reason || 'Customer not available'} (Attempt #${order.ndrInfo.attemptCount || 1}). Action: ${order.ndrInfo.action || 'Re-attempt scheduled'}.`,
+        'Delivery Attempted / Exception (NDR)',
+        `Courier logged delivery exception: ${order.ndrInfo.reason || 'Customer not available'} (Attempt #${order.ndrInfo.attemptCount || 1}).`,
         'delhivery'
       );
     }
@@ -235,8 +286,8 @@ export const OrderActivityLog: React.FC<OrderActivityLogProps> = ({ order }) => 
       addEvent(
         `evt-rto-${order.id}`,
         order.rtoInfo.markedAt || order.createdAt,
-        'Return to Origin (RTO) Logged',
-        `Shipment marked as genuine RTO: ${order.rtoInfo.reason}${order.rtoInfo.courierRemarks ? ` (Courier remarks: "${order.rtoInfo.courierRemarks}")` : ''}. COD privileges restricted.`,
+        'Return to Origin (RTO)',
+        `Shipment marked as RTO: ${order.rtoInfo.reason}${order.rtoInfo.courierRemarks ? ` (${order.rtoInfo.courierRemarks})` : ''}.`,
         'delhivery'
       );
     }
@@ -245,9 +296,9 @@ export const OrderActivityLog: React.FC<OrderActivityLogProps> = ({ order }) => 
     if (order.orderStatus === 'Delivered' || order.orderStatus === 'Completed') {
       addEvent(
         `evt-delivered-${order.id}`,
-        order.reviewRequestSentAt || order.createdAt,
-        'Order Delivered Successfully',
-        'Customer received package. Delivery proof confirmed by courier network.',
+        order.lastTrackingSyncAt || order.reviewRequestSentAt || order.createdAt,
+        'Order Delivered & Completed',
+        'Courier confirmed successful delivery to customer. Moved to Completed.',
         'delhivery'
       );
     }
@@ -259,12 +310,19 @@ export const OrderActivityLog: React.FC<OrderActivityLogProps> = ({ order }) => 
       order.orderStatus === 'Expired' ||
       order.isExpired
     ) {
+      const cancelDesc =
+        order.cancellationReason ||
+        (order.cancellationSource === 'system_48h_timeout'
+          ? 'Auto-cancelled – No customer confirmation within 48 hours.'
+          : 'Order cancelled and stock restored atomically.');
       addEvent(
         `evt-cancelled-${order.id}`,
-        order.expiredAt || order.createdAt,
-        'Order Cancelled',
-        'Order cancelled. Customer confirmation window timed out or order was cancelled at admin desk.',
-        'system'
+        order.cancelledAt || order.expiredAt || order.createdAt,
+        order.cancellationSource === 'system_48h_timeout'
+          ? 'Auto-Cancelled (48-Hour Timeout)'
+          : 'Order Cancelled',
+        cancelDesc,
+        order.cancellationSource === 'admin' ? 'admin' : order.cancellationSource === 'whatsapp_customer' ? 'whatsapp' : 'system'
       );
     }
 
@@ -373,6 +431,12 @@ export const OrderActivityLog: React.FC<OrderActivityLogProps> = ({ order }) => 
                     <p className="text-xs text-slate-600 mt-1 leading-relaxed">
                       {item.description}
                     </p>
+                    {(item.source || item.actorName) && (
+                      <div className="text-[10px] text-slate-400 mt-1 flex items-center gap-2 uppercase tracking-wider font-medium">
+                        {item.source && <span>Source: {item.source}</span>}
+                        {item.actorName && <span>• By: {item.actorName}</span>}
+                      </div>
+                    )}
                   </div>
                 </div>
               );

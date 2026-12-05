@@ -15,12 +15,16 @@ import {
   RefreshCw,
   Package,
   PhoneCall,
+  Edit3,
 } from 'lucide-react';
+import { CustomerEditOrderModal } from './CustomerEditOrderModal';
+import { isOrderModifiableBeforeDispatch, normalizeIndianPhone } from '../utils/orderModification';
 
 export const TrackOrder: React.FC = () => {
-  const { trackOrder, updateOrderStatus, updateCodVerificationStatus } = useStore();
+  const { trackOrder, updateOrderStatus, updateCodVerificationStatus, userProfile, setIsLoginOpen } = useStore();
   const [orderInput, setOrderInput] = useState('');
   const [searchedOrder, setSearchedOrder] = useState<Order | null>(null);
+  const [showEditOrderModal, setShowEditOrderModal] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [showCancelModal, setShowCancelModal] = useState(false);
   const [cancelReason, setCancelReason] = useState('Customer changed mind / Ordered by mistake');
@@ -276,6 +280,32 @@ export const TrackOrder: React.FC = () => {
                   </button>
                 )}
 
+                {/* Pre-Dispatch Customer Edit Option (Address / Size / Color) */}
+                {isOrderModifiableBeforeDispatch(searchedOrder, Boolean(liveDelhiveryData?.isPickedUp)) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const loggedPhone = normalizeIndianPhone(userProfile.mobileOrEmail || userProfile.mobile || '');
+                      const orderPhone = normalizeIndianPhone(
+                        searchedOrder.accountMobile || searchedOrder.customer?.mobile || searchedOrder.customer?.phone || ''
+                      );
+                      if (!userProfile.isLoggedIn || (orderPhone && loggedPhone !== orderPhone)) {
+                        setErrorMessage(
+                          'Please sign in with the mobile number used for this order to update delivery address, size, or color.'
+                        );
+                        setIsLoginOpen(true);
+                        return;
+                      }
+                      setErrorMessage(null);
+                      setShowEditOrderModal(true);
+                    }}
+                    className="px-3 py-1.5 bg-zinc-950 hover:bg-zinc-800 text-white text-xs font-semibold rounded-xl cursor-pointer flex items-center gap-1.5"
+                  >
+                    <Edit3 className="w-3.5 h-3.5" />
+                    <span>Edit Order</span>
+                  </button>
+                )}
+
                 {/* Customer Cancel Option */}
                 {!['Cancelled', 'Delivered', 'Shipped', 'In Transit'].includes(
                   searchedOrder.orderStatus
@@ -445,7 +475,12 @@ export const TrackOrder: React.FC = () => {
                             <em className="font-normal text-zinc-700">Free size</em>
                           ) : (
                             <strong className="text-zinc-800">{it.size}</strong>
-                          )}{' '}
+                          )}
+                          {it.color ? (
+                            <>
+                              {' '}• Color: <strong className="text-zinc-800">{it.color}</strong>
+                            </>
+                          ) : null}{' '}
                           • Qty: <strong className="text-zinc-800">{it.quantity}</strong>
                         </p>
                         <p className="text-zinc-700 font-bold mt-0.5">₹{it.price}</p>
@@ -556,6 +591,19 @@ export const TrackOrder: React.FC = () => {
               </div>
             </div>
           </div>
+        )}
+        {/* Pre-Dispatch Edit Order Modal */}
+        {showEditOrderModal && searchedOrder && (
+          <CustomerEditOrderModal
+            order={searchedOrder}
+            isOpen={showEditOrderModal}
+            requesterMobile={normalizeIndianPhone(userProfile.mobileOrEmail || userProfile.mobile || '')}
+            onClose={() => setShowEditOrderModal(false)}
+            onSuccess={(updatedOrder, msg) => {
+              setSearchedOrder(updatedOrder);
+              setCancelSuccessMsg(msg);
+            }}
+          />
         )}
       </div>
     </div>

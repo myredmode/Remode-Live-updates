@@ -212,7 +212,7 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
   const [urlSlug, setUrlSlug] = useState(initialProduct?.slug || '');
 
   // Advanced Details (Collapsible — Women Dresses dropdowns)
-  const [isAdvancedOpen, setIsAdvancedOpen] = useState(true);
+  const [isAdvancedOpen, setIsAdvancedOpen] = useState(false);
   const [material, setMaterial] = useState(initialProduct?.material || '');
   const [fit, setFit] = useState(initialProduct?.fit || '');
   const [barcode, setBarcode] = useState((initialProduct as any)?.barcode || '');
@@ -1410,12 +1410,12 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
   }, [activeCategoryObj, subcategory]);
 
   return (
-    <div className="min-h-screen bg-[#f8fafc] text-slate-800 font-sans pb-24">
+    <div className="min-h-screen bg-[#F7F8FA] text-zinc-900 font-sans pb-20">
       {/* Toast Notification */}
       {toastMessage && (
-        <div className="fixed bottom-6 right-6 z-50 bg-slate-900 text-white px-4 py-3 rounded-xl shadow-lg flex items-center gap-2 text-xs font-medium border border-slate-700 animate-in fade-in slide-in-from-bottom-3 duration-200">
-          <CheckCircle className="w-4 h-4 text-emerald-400" />
-          {toastMessage}
+        <div className="fixed bottom-6 right-6 z-50 bg-zinc-900 text-white px-4 py-2.5 rounded-lg shadow-lg flex items-center gap-2 text-xs font-medium border border-zinc-800 animate-in fade-in slide-in-from-bottom-3 duration-200">
+          <CheckCircle className="w-3.5 h-3.5 text-zinc-300 shrink-0" />
+          <span>{toastMessage}</span>
         </div>
       )}
 
@@ -1430,43 +1430,43 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
       />
 
       {/* STICKY TOP PAGE HEADER */}
-      <header className="sticky top-0 z-30 bg-white/90 backdrop-blur-md border-b border-slate-200/80 px-4 sm:px-8 py-3.5 shadow-2xs">
+      <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-sm border-b border-zinc-200 px-4 sm:px-6 py-3">
         <div className="max-w-7xl mx-auto flex items-center justify-between gap-4">
           {/* Left: Back Link & Page Title */}
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
             <button
               type="button"
               onClick={handleBackClick}
-              className="px-2.5 py-1.5 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-100 transition inline-flex items-center gap-1.5 text-xs font-semibold cursor-pointer"
+              className="h-8 px-2.5 rounded-lg text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100 transition inline-flex items-center gap-1.5 text-xs font-medium cursor-pointer shrink-0"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
-              <span>Back to Products</span>
+              <span className="hidden sm:inline">Back to Products</span>
             </button>
-            <div className="h-4 w-[1px] bg-slate-200 hidden sm:block" />
-            <h1 className="text-lg sm:text-xl font-bold text-slate-900 tracking-tight flex items-center gap-2">
-              <Package className="w-5 h-5 text-slate-700" />
-              <span>{isEditing ? `Edit Product` : 'Add New Product'}</span>
+            <div className="h-4 w-px bg-zinc-200 hidden sm:block" />
+            <h1 className="text-sm sm:text-base font-semibold text-zinc-900 tracking-tight flex items-center gap-2 truncate">
+              <Package className="w-4 h-4 text-zinc-500 shrink-0" />
+              <span className="truncate">{isEditing ? 'Edit Product' : 'Add New Product'}</span>
             </h1>
           </div>
 
           {/* Right Action Buttons */}
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
               disabled={isSaving}
               onClick={() => executeSave(true)}
-              className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 hover:border-slate-300 disabled:opacity-50 transition shadow-2xs inline-flex items-center gap-2 cursor-pointer"
+              className="h-9 px-3.5 rounded-lg text-xs font-medium text-zinc-700 bg-white border border-zinc-300 hover:bg-zinc-50 hover:border-zinc-400 disabled:opacity-50 transition inline-flex items-center gap-1.5 cursor-pointer"
             >
-              <Save className="w-3.5 h-3.5 text-slate-500" />
+              <Save className="w-3.5 h-3.5 text-zinc-500" />
               <span>{isSaving ? 'Saving...' : 'Save Draft'}</span>
             </button>
             <button
               type="button"
               disabled={isSaving}
               onClick={() => executeSave(false)}
-              className="px-5 py-2 rounded-xl text-xs font-semibold text-white bg-emerald-500 hover:bg-emerald-600 disabled:opacity-50 transition shadow-sm inline-flex items-center gap-2 cursor-pointer"
+              className="h-9 px-4 rounded-lg text-xs font-semibold text-white bg-zinc-900 hover:bg-zinc-800 disabled:opacity-50 transition inline-flex items-center gap-1.5 cursor-pointer"
             >
-              <Check className="w-4 h-4 stroke-[2.5]" />
+              <Check className="w-3.5 h-3.5 stroke-[2.25]" />
               <span>{isSaving ? 'Saving Product...' : isEditing ? 'Save Changes' : 'Save Product'}</span>
             </button>
           </div>
@@ -1474,39 +1474,39 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
       </header>
 
       {/* MAIN TWO-COLUMN CONTAINER */}
-      <main className="max-w-7xl mx-auto px-4 sm:px-8 pt-6 sm:pt-8">
+      <main className="max-w-7xl mx-auto px-4 sm:px-6 pt-5 sm:pt-6">
         {/* DUPLICATE SKU ERROR BANNER */}
         {duplicateSkus.length > 0 && (
-          <div className="mb-6 p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs flex items-center gap-3">
+          <div className="mb-5 px-4 py-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 text-xs flex items-center gap-2.5">
             <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
             <div>
-              <span className="font-bold">Duplicate SKU Alert: </span>
+              <span className="font-semibold">Duplicate SKU Alert: </span>
               SKU already exists ({duplicateSkus.join(', ')}). Please use a unique SKU for each variant before publishing.
             </div>
           </div>
         )}
 
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-start">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
           {/* ========================================================= */}
           {/* LEFT COLUMN: MAIN CONTENT (~67% width) */}
           {/* ========================================================= */}
-          <div className="lg:col-span-8 space-y-6">
+          <div className="lg:col-span-8 space-y-5">
             {/* 1. GENERAL INFORMATION CARD */}
-            <section className="bg-white rounded-2xl border border-slate-200/80 p-5 sm:p-6 shadow-2xs space-y-5">
-              <div className="border-b border-slate-100 pb-3">
-                <h2 className="text-base font-bold text-slate-900">General Information</h2>
-                <p className="text-xs text-slate-400 mt-0.5">
-                  Basic product identity, styling attributes, and size matrix.
+            <section className="bg-white rounded-xl border border-zinc-200 p-4 sm:p-5 space-y-4">
+              <div className="border-b border-zinc-100 pb-3">
+                <h2 className="text-sm font-semibold text-zinc-900">General Information</h2>
+                <p className="text-xs text-zinc-500 mt-0.5">
+                  Product title, description, highlights, sizing, and parent SKU.
                 </p>
               </div>
 
-              {/* Product Name + Minimal Fancy Product Name Suggestions */}
-              <div className="space-y-2">
+              {/* Product Name */}
+              <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
-                  <label className="text-xs font-semibold text-slate-700">
-                    Name Product <span className="text-rose-500">*</span>
+                  <label className="text-xs font-medium text-zinc-700">
+                    Product Name <span className="text-rose-500">*</span>
                   </label>
-                  {errors.name && <span className="text-[11px] text-rose-500 font-medium">{errors.name}</span>}
+                  {errors.name && <span className="text-[11px] text-rose-600 font-medium">{errors.name}</span>}
                 </div>
                 <input
                   type="text"
@@ -1516,43 +1516,43 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                     setName(e.target.value);
                     setIsDirty(true);
                   }}
-                  className={`w-full px-4 py-2.5 rounded-xl text-xs font-normal text-slate-900 bg-slate-50 border ${
-                    errors.name ? 'border-rose-400 bg-rose-50/20' : 'border-slate-200 focus:bg-white'
-                  } focus:border-slate-900 focus:ring-1 focus:ring-slate-900 outline-none transition`}
+                  className={`w-full h-9 px-3 rounded-lg text-xs text-zinc-900 bg-white border ${
+                    errors.name ? 'border-rose-400 bg-rose-50/20' : 'border-zinc-200 hover:border-zinc-300'
+                  } focus:border-zinc-900 focus:ring-1 focus:ring-zinc-900/15 outline-none transition placeholder:text-zinc-400`}
                 />
               </div>
 
-              {/* Description (Completely empty by default for new products) */}
+              {/* Description */}
               <div className="space-y-1.5">
-                <label className="text-xs font-semibold text-slate-700">Description Product</label>
+                <label className="text-xs font-medium text-zinc-700">Product Description</label>
                 <textarea
-                  rows={4}
+                  rows={3}
                   placeholder="Write product description, fabric feel, styling notes, and care instructions..."
                   value={description}
                   onChange={(e) => {
                     setDescription(e.target.value);
                     setIsDirty(true);
                   }}
-                  className="w-full px-4 py-3 rounded-xl text-xs font-normal text-slate-900 bg-slate-50 border border-slate-200 focus:bg-white focus:border-slate-900 focus:ring-1 focus:ring-slate-900 outline-none transition leading-relaxed resize-y"
+                  className="w-full px-3 py-2.5 rounded-lg text-xs text-zinc-900 bg-white border border-zinc-200 hover:border-zinc-300 focus:border-zinc-900 focus:ring-1 focus:ring-zinc-900/15 outline-none transition leading-relaxed resize-y placeholder:text-zinc-400"
                 />
               </div>
 
-              {/* Bullet Points / Key Highlights (Customer-facing feature bullets) */}
-              <div className="space-y-3 pt-2 border-t border-slate-100">
-                <div className="flex items-center justify-between">
+              {/* Bullet Points / Key Highlights */}
+              <div className="space-y-2.5 pt-3 border-t border-zinc-100">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5">
-                    <ListChecks className="w-4 h-4 text-emerald-600" />
-                    <label className="text-xs font-bold text-slate-800">
-                      Product Highlights (Bullet Points)
+                    <ListChecks className="w-3.5 h-3.5 text-zinc-500" />
+                    <label className="text-xs font-medium text-zinc-800">
+                      Product Highlights / Bullet Points
                     </label>
                     {highlights.length > 0 && (
-                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                        {highlights.length} Added
+                      <span className="text-[11px] font-medium text-zinc-500 tabular-nums">
+                        · {highlights.length} added
                       </span>
                     )}
                   </div>
-                  <div className="flex items-center gap-2">
-                    <span className="text-[11px] text-slate-400">Shown to customers on product page</span>
+                  <div className="flex items-center gap-3">
+                    <span className="text-[11px] text-zinc-400 hidden sm:inline">Shown on product page</span>
                     {highlights.length > 0 && (
                       <button
                         type="button"
@@ -1560,21 +1560,19 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                           setHighlights([]);
                           setIsDirty(true);
                         }}
-                        className="text-[11px] font-semibold text-rose-500 hover:text-rose-600 cursor-pointer"
+                        className="text-[11px] font-medium text-zinc-500 hover:text-rose-600 transition cursor-pointer"
                       >
-                        Clear All
+                        Clear all
                       </button>
                     )}
                   </div>
                 </div>
 
                 {/* Quick-Select Bullet Point Suggestions */}
-                <div className="p-3 rounded-xl bg-slate-50/90 border border-slate-200/80 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[11px] font-semibold text-slate-600">
-                      Click to add/remove quick bullet points:
-                    </span>
-                  </div>
+                <div className="p-3 rounded-lg bg-zinc-50 border border-zinc-200/80 space-y-2">
+                  <span className="text-[11px] font-medium text-zinc-500 block">
+                    Quick suggestions (click to toggle)
+                  </span>
                   <div className="flex flex-wrap gap-1.5">
                     {suggestedBulletPoints.map((presetBullet) => {
                       const isAdded = highlights.some(
@@ -1585,16 +1583,16 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                           key={presetBullet}
                           type="button"
                           onClick={() => handleToggleBulletPreset(presetBullet)}
-                          className={`px-2.5 py-1.5 rounded-lg text-[11px] font-medium border transition inline-flex items-center gap-1.5 cursor-pointer ${
+                          className={`px-2.5 py-1 rounded-md text-[11px] font-medium border transition inline-flex items-center gap-1 cursor-pointer ${
                             isAdded
-                              ? 'bg-emerald-600 text-white border-emerald-600 shadow-2xs'
-                              : 'bg-white text-slate-700 border-slate-200 hover:border-slate-300 hover:bg-slate-100'
+                              ? 'bg-zinc-900 text-white border-zinc-900'
+                              : 'bg-white text-zinc-700 border-zinc-200 hover:border-zinc-300 hover:bg-zinc-100/70'
                           }`}
                         >
                           {isAdded ? (
                             <Check className="w-3 h-3 text-white shrink-0" />
                           ) : (
-                            <Plus className="w-3 h-3 text-slate-400 shrink-0" />
+                            <Plus className="w-3 h-3 text-zinc-400 shrink-0" />
                           )}
                           <span>{presetBullet}</span>
                         </button>
@@ -1605,23 +1603,23 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
 
                 {/* Existing Added Bullets List */}
                 {highlights.length > 0 && (
-                  <div className="space-y-2 pt-0.5">
+                  <div className="space-y-1.5">
                     {highlights.map((bullet, idx) => (
-                      <div key={idx} className="flex items-center gap-2 group">
-                        <span className="w-5 h-5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-bold flex items-center justify-center shrink-0">
-                          {idx + 1}
+                      <div key={idx} className="flex items-center gap-2">
+                        <span className="w-5 text-center font-mono text-[11px] text-zinc-400 tabular-nums shrink-0">
+                          {idx + 1}.
                         </span>
                         <input
                           type="text"
                           value={bullet}
                           onChange={(e) => handleUpdateHighlight(idx, e.target.value)}
                           placeholder={`Bullet point #${idx + 1}`}
-                          className="flex-1 px-3 py-1.5 rounded-lg text-xs text-slate-900 bg-slate-50 border border-slate-200 focus:bg-white focus:border-slate-900 outline-none"
+                          className="flex-1 h-8 px-3 rounded-lg text-xs text-zinc-900 bg-white border border-zinc-200 hover:border-zinc-300 focus:border-zinc-900 outline-none transition"
                         />
                         <button
                           type="button"
                           onClick={() => handleRemoveHighlight(idx)}
-                          className="p-1.5 text-slate-400 hover:text-rose-600 rounded-lg hover:bg-rose-50 transition cursor-pointer"
+                          className="p-1.5 text-zinc-400 hover:text-rose-600 rounded-md hover:bg-rose-50 transition cursor-pointer"
                           title="Remove bullet point"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
@@ -1643,13 +1641,13 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                         handleAddHighlight();
                       }
                     }}
-                    placeholder="Type a custom bullet point (e.g. Premium Quality Fabric) and click Add Bullet..."
-                    className="flex-1 px-3.5 py-2 rounded-xl text-xs text-slate-900 bg-white border border-slate-200 focus:border-slate-900 outline-none"
+                    placeholder="Type a custom highlight and press Enter or Add..."
+                    className="flex-1 h-9 px-3 rounded-lg text-xs text-zinc-900 bg-white border border-zinc-200 hover:border-zinc-300 focus:border-zinc-900 outline-none transition placeholder:text-zinc-400"
                   />
                   <button
                     type="button"
                     onClick={handleAddHighlight}
-                    className="px-3.5 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition shrink-0 cursor-pointer shadow-2xs"
+                    className="h-9 px-3.5 bg-zinc-900 hover:bg-zinc-800 text-white rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition shrink-0 cursor-pointer"
                   >
                     <Plus className="w-3.5 h-3.5" />
                     <span>Add Bullet</span>
@@ -1658,16 +1656,14 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
               </div>
 
               {/* Size and Gender Selection Grid */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-6 pt-2">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-3 border-t border-zinc-100">
                 {/* Size Chips */}
                 <div className="space-y-2">
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <label className="text-xs font-semibold text-slate-700">Size</label>
-                      <p className="text-[11px] text-slate-400">Pick Available Size (Click to toggle)</p>
-                    </div>
+                  <div>
+                    <label className="text-xs font-medium text-zinc-700 block">Size</label>
+                    <p className="text-[11px] text-zinc-400">Select available sizes</p>
                   </div>
-                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     {DEFAULT_SIZES.map((sz) => {
                       const isSelected = selectedSizes.includes(sz);
                       return (
@@ -1675,10 +1671,10 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                           key={sz}
                           type="button"
                           onClick={() => handleToggleSize(sz)}
-                          className={`w-11 h-10 rounded-xl text-xs font-semibold border flex items-center justify-center transition cursor-pointer ${
+                          className={`min-w-[2.5rem] h-9 px-2.5 rounded-lg text-xs font-medium border flex items-center justify-center transition cursor-pointer ${
                             isSelected
-                              ? 'bg-emerald-400 text-slate-950 font-bold border-emerald-500 shadow-2xs'
-                              : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100 hover:border-slate-300'
+                              ? 'bg-zinc-900 text-white border-zinc-900 font-semibold'
+                              : 'bg-white text-zinc-700 border-zinc-200 hover:border-zinc-400 hover:bg-zinc-50'
                           }`}
                         >
                           {sz}
@@ -1694,10 +1690,10 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                           key={customSz}
                           type="button"
                           onClick={() => handleToggleSize(customSz)}
-                          className="px-3 h-10 rounded-xl text-xs font-bold border flex items-center gap-1.5 bg-emerald-400 text-slate-950 border-emerald-500 shadow-2xs"
+                          className="h-9 px-2.5 rounded-lg text-xs font-semibold border flex items-center gap-1 bg-zinc-900 text-white border-zinc-900 cursor-pointer"
                         >
                           <span>{customSz}</span>
-                          <X className="w-3 h-3 text-slate-800" />
+                          <X className="w-3 h-3 text-zinc-300" />
                         </button>
                       ))}
 
@@ -1706,29 +1702,29 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                       <div className="flex items-center gap-1">
                         <input
                           type="text"
-                          placeholder="e.g. 4XL"
+                          placeholder="4XL"
                           value={customSizeInput}
                           onChange={(e) => setCustomSizeInput(e.target.value)}
                           onKeyDown={(e) => e.key === 'Enter' && handleAddCustomSize()}
-                          className="w-14 h-10 px-2 rounded-xl text-xs font-bold bg-white border border-slate-300 text-slate-900 outline-none text-center"
+                          className="w-14 h-9 px-2 rounded-lg text-xs font-medium bg-white border border-zinc-300 focus:border-zinc-900 text-zinc-900 outline-none text-center"
                           autoFocus
                         />
                         <button
                           type="button"
                           onClick={handleAddCustomSize}
-                          className="w-8 h-10 rounded-xl bg-slate-900 text-white flex items-center justify-center text-xs"
+                          className="w-8 h-9 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-white flex items-center justify-center text-xs cursor-pointer"
                         >
-                          ✓
+                          <Check className="w-3.5 h-3.5" />
                         </button>
                       </div>
                     ) : (
                       <button
                         type="button"
                         onClick={() => setShowAddSizeInput(true)}
-                        className="w-10 h-10 rounded-xl text-xs font-medium border border-dashed border-slate-300 text-slate-500 hover:border-slate-400 hover:text-slate-800 flex items-center justify-center transition cursor-pointer"
+                        className="w-9 h-9 rounded-lg text-xs border border-dashed border-zinc-300 text-zinc-500 hover:border-zinc-500 hover:text-zinc-900 flex items-center justify-center transition cursor-pointer"
                         title="Add custom size"
                       >
-                        <Plus className="w-4 h-4" />
+                        <Plus className="w-3.5 h-3.5" />
                       </button>
                     )}
                   </div>
@@ -1737,10 +1733,10 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                 {/* Gender / Target Group */}
                 <div className="space-y-2">
                   <div>
-                    <label className="text-xs font-semibold text-slate-700">Gender</label>
-                    <p className="text-[11px] text-slate-400">Pick Available Gender</p>
+                    <label className="text-xs font-medium text-zinc-700 block">Gender</label>
+                    <p className="text-[11px] text-zinc-400">Select target audience</p>
                   </div>
-                  <div className="flex flex-wrap items-center gap-3 pt-1">
+                  <div className="flex flex-wrap items-center gap-2">
                     {['Men', 'Woman', 'Unisex'].map((g) => {
                       const isSelected = gender === g;
                       return (
@@ -1751,20 +1747,20 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                             setGender(isSelected ? '' : g);
                             setIsDirty(true);
                           }}
-                          className={`px-3.5 py-2.5 rounded-xl text-xs font-medium border flex items-center gap-2 transition cursor-pointer ${
+                          className={`h-9 px-3 rounded-lg text-xs font-medium border flex items-center gap-2 transition cursor-pointer ${
                             isSelected
-                              ? 'bg-white border-emerald-500 text-slate-900 shadow-2xs ring-1 ring-emerald-500/30'
-                              : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100 hover:border-slate-300'
+                              ? 'bg-zinc-900 border-zinc-900 text-white'
+                              : 'bg-white border-zinc-200 text-zinc-700 hover:border-zinc-400 hover:bg-zinc-50'
                           }`}
                         >
                           <span
-                            className={`w-3.5 h-3.5 rounded-full border flex items-center justify-center ${
+                            className={`w-3 h-3 rounded-full border flex items-center justify-center ${
                               isSelected
-                                ? 'border-emerald-500 bg-emerald-500'
-                                : 'border-slate-300 bg-white'
+                                ? 'border-white bg-white'
+                                : 'border-zinc-300 bg-white'
                             }`}
                           >
-                            {isSelected && <span className="w-1.5 h-1.5 rounded-full bg-white" />}
+                            {isSelected && <span className="w-1.5 h-1.5 rounded-full bg-zinc-900" />}
                           </span>
                           <span>{g}</span>
                         </button>
@@ -1775,9 +1771,9 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
               </div>
 
               {/* Brand & Parent SKU Row */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-slate-100">
-                <div className="space-y-1">
-                  <label className="text-xs font-semibold text-slate-700">Brand</label>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-3 border-t border-zinc-100">
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-zinc-700 block">Brand</label>
                   <input
                     type="text"
                     placeholder="e.g. REDMODE"
@@ -1786,12 +1782,12 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                       setBrand(e.target.value);
                       setIsDirty(true);
                     }}
-                    className="w-full px-3.5 py-2 rounded-xl text-xs text-slate-900 bg-slate-50 border border-slate-200 focus:bg-white focus:border-slate-900 outline-none"
+                    className="w-full h-9 px-3 rounded-lg text-xs text-zinc-900 bg-white border border-zinc-200 hover:border-zinc-300 focus:border-zinc-900 focus:ring-1 focus:ring-zinc-900/15 outline-none transition placeholder:text-zinc-400"
                   />
                 </div>
-                <div className="space-y-1">
+                <div className="space-y-1.5">
                   <div className="flex items-center justify-between">
-                    <label className="text-xs font-semibold text-slate-700">Parent SKU (Auto-Generated)</label>
+                    <label className="text-xs font-medium text-zinc-700">Parent SKU</label>
                     <button
                       type="button"
                       onClick={() => {
@@ -1809,9 +1805,9 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                         setIsSkuManuallyEdited(false);
                         setIsDirty(true);
                       }}
-                      className="text-[11px] text-emerald-600 hover:text-emerald-700 font-semibold cursor-pointer"
+                      className="text-[11px] text-zinc-600 hover:text-zinc-900 font-medium underline underline-offset-2 cursor-pointer"
                     >
-                      Auto-Generate SKU
+                      Auto-Generate
                     </button>
                   </div>
                   <input
@@ -1822,51 +1818,51 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                       setIsSkuManuallyEdited(true);
                       setIsDirty(true);
                     }}
-                    placeholder="Auto-generates as you enter product details..."
-                    className="w-full px-3.5 py-2 rounded-xl text-xs font-mono text-slate-900 bg-slate-50 border border-slate-200 focus:bg-white focus:border-slate-900 outline-none"
+                    placeholder="Auto-generates as you enter details..."
+                    className="w-full h-9 px-3 rounded-lg text-xs font-mono text-zinc-900 bg-zinc-50 border border-zinc-200 hover:border-zinc-300 focus:bg-white focus:border-zinc-900 focus:ring-1 focus:ring-zinc-900/15 outline-none transition placeholder:text-zinc-400"
                   />
                 </div>
               </div>
             </section>
 
             {/* 2. PRICING AND STOCK CARD */}
-            <section className="bg-white rounded-2xl border border-slate-200/80 p-5 sm:p-6 shadow-2xs space-y-5">
-              <div className="border-b border-slate-100 pb-3 flex items-center justify-between">
+            <section className="bg-white rounded-xl border border-zinc-200 p-4 sm:p-5 space-y-4">
+              <div className="border-b border-zinc-100 pb-3 flex items-center justify-between gap-2">
                 <div>
-                  <h2 className="text-base font-bold text-slate-900">Pricing And Stock</h2>
-                  <p className="text-xs text-slate-400 mt-0.5">
-                    Selling price, listing MRP, automatic discount rate, and aggregate inventory.
+                  <h2 className="text-sm font-semibold text-zinc-900">Pricing &amp; Stock</h2>
+                  <p className="text-xs text-zinc-500 mt-0.5">
+                    Selling price, MRP, discount rate, tax slab, and total inventory.
                   </p>
                 </div>
                 {discountPercent > 0 && (
-                  <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                    {discountPercent}% OFF
+                  <span className="text-xs font-semibold text-zinc-700 bg-zinc-100 border border-zinc-200 px-2.5 py-0.5 rounded-md tabular-nums">
+                    {discountPercent}% off
                   </span>
                 )}
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 sm:gap-6">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 {/* Base Pricing */}
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between">
-                    <label className="text-xs font-semibold text-slate-700">
+                    <label className="text-xs font-medium text-zinc-700">
                       Base Pricing (Selling Price) <span className="text-rose-500">*</span>
                     </label>
-                    {errors.basePrice && <span className="text-[11px] text-rose-500">{errors.basePrice}</span>}
+                    {errors.basePrice && <span className="text-[11px] text-rose-600">{errors.basePrice}</span>}
                   </div>
                   <div className="relative">
-                    <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-400">
+                    <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-medium text-zinc-400">
                       ₹
                     </span>
                     <input
                       type="number"
-                      placeholder="Enter selling price"
+                      placeholder="0"
                       value={basePrice}
                       onChange={(e) => {
                         setBasePrice(e.target.value);
                         setIsDirty(true);
                       }}
-                      className="w-full pl-8 pr-3.5 py-2.5 rounded-xl text-xs font-semibold text-slate-900 bg-slate-50 border border-slate-200 focus:bg-white focus:border-slate-900 outline-none"
+                      className="w-full h-9 pl-7 pr-3 rounded-lg text-xs font-medium text-zinc-900 bg-white border border-zinc-200 hover:border-zinc-300 focus:border-zinc-900 focus:ring-1 focus:ring-zinc-900/15 outline-none tabular-nums transition"
                     />
                   </div>
                 </div>
@@ -1874,14 +1870,14 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                 {/* Total Stock */}
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between">
-                    <label className="text-xs font-semibold text-slate-700">Total Stock</label>
-                    <span className="text-[11px] text-emerald-600 font-medium">All Variants Combined</span>
+                    <label className="text-xs font-medium text-zinc-700">Total Stock</label>
+                    <span className="text-[11px] text-zinc-400">All variants combined</span>
                   </div>
                   <div className="relative">
                     <input
                       type="text"
                       inputMode="numeric"
-                      placeholder="Enter total stock"
+                      placeholder="0"
                       value={totalStockInput}
                       onFocus={() => {
                         isTotalStockFocused.current = true;
@@ -1904,153 +1900,150 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                           setTotalStockInput(totalStock > 0 ? String(totalStock) : totalStockInput);
                         }
                       }}
-                      className="w-full pl-3.5 pr-10 py-2.5 rounded-xl text-xs font-bold text-slate-800 bg-slate-50 border border-slate-200 focus:bg-white focus:border-slate-900 outline-none"
+                      className="w-full h-9 pl-3 pr-9 rounded-lg text-xs font-medium text-zinc-900 bg-white border border-zinc-200 hover:border-zinc-300 focus:border-zinc-900 focus:ring-1 focus:ring-zinc-900/15 outline-none tabular-nums transition"
                       title="Total aggregated stock across all variants. You can type any number directly here or edit individual sizes in the table below."
                     />
-                    <Package className="absolute right-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+                    <Package className="absolute right-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-400 pointer-events-none" />
                   </div>
                 </div>
 
                 {/* MRP / Listing Price */}
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between">
-                    <label className="text-xs font-semibold text-slate-700">
+                    <label className="text-xs font-medium text-zinc-700">
                       MRP (Listing Price) <span className="text-rose-500">*</span>
                     </label>
-                    {errors.mrp && <span className="text-[11px] text-rose-500">{errors.mrp}</span>}
+                    {errors.mrp && <span className="text-[11px] text-rose-600">{errors.mrp}</span>}
                   </div>
                   <div className="relative">
-                    <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-400">
+                    <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-medium text-zinc-400">
                       ₹
                     </span>
                     <input
                       type="number"
-                      placeholder="Enter MRP"
+                      placeholder="0"
                       value={mrp}
                       onChange={(e) => {
                         setMrp(e.target.value);
                         setIsDirty(true);
                       }}
-                      className="w-full pl-8 pr-3.5 py-2.5 rounded-xl text-xs font-semibold text-slate-900 bg-slate-50 border border-slate-200 focus:bg-white focus:border-slate-900 outline-none"
+                      className="w-full h-9 pl-7 pr-3 rounded-lg text-xs font-medium text-zinc-900 bg-white border border-zinc-200 hover:border-zinc-300 focus:border-zinc-900 focus:ring-1 focus:ring-zinc-900/15 outline-none tabular-nums transition"
                     />
                   </div>
                 </div>
 
                 {/* Discount Percentage (Auto-Calculated) */}
                 <div className="space-y-1.5">
-                  <label className="text-xs font-semibold text-slate-700">Discount</label>
-                  <div className="w-full px-3.5 py-2.5 rounded-xl text-xs font-semibold text-slate-700 bg-slate-50 border border-slate-200 flex items-center justify-between">
+                  <label className="text-xs font-medium text-zinc-700 block">Discount</label>
+                  <div className="w-full h-9 px-3 rounded-lg text-xs font-medium text-zinc-800 bg-zinc-50 border border-zinc-200 flex items-center justify-between tabular-nums">
                     <span>{discountPercent > 0 ? `${discountPercent}%` : '0%'}</span>
-                    <span className="text-[11px] font-normal text-slate-400">Computed from MRP vs Base Price</span>
+                    <span className="text-[11px] font-normal text-zinc-400">Auto from MRP &amp; price</span>
                   </div>
                 </div>
 
                 {/* Cost Price */}
                 <div className="space-y-1.5">
-                  <label className="text-xs font-semibold text-slate-700">Cost Price (Optional)</label>
+                  <label className="text-xs font-medium text-zinc-700 block">Cost Price (Optional)</label>
                   <div className="relative">
-                    <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-400">
+                    <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-medium text-zinc-400">
                       ₹
                     </span>
                     <input
                       type="number"
-                      placeholder="Enter cost price"
+                      placeholder="0"
                       value={costPrice}
                       onChange={(e) => {
                         setCostPrice(e.target.value);
                         setIsDirty(true);
                       }}
-                      className="w-full pl-8 pr-3.5 py-2.5 rounded-xl text-xs font-normal text-slate-900 bg-slate-50 border border-slate-200 focus:bg-white focus:border-slate-900 outline-none"
+                      className="w-full h-9 pl-7 pr-3 rounded-lg text-xs text-zinc-900 bg-white border border-zinc-200 hover:border-zinc-300 focus:border-zinc-900 focus:ring-1 focus:ring-zinc-900/15 outline-none tabular-nums transition"
                     />
                   </div>
                 </div>
 
                 {/* GST Rate */}
                 <div className="space-y-1.5">
-                  <label className="text-xs font-semibold text-slate-700">GST Rate</label>
-                  <select
-                    value={gstRate}
-                    onChange={(e) => {
-                      setGstRate(e.target.value);
-                      setIsDirty(true);
-                    }}
-                    className="w-full px-3.5 py-2.5 rounded-xl text-xs font-medium text-slate-900 bg-slate-50 border border-slate-200 focus:bg-white focus:border-slate-900 outline-none cursor-pointer"
-                  >
-                    <option value="5">5% (Standard Apparel & Garments)</option>
-                    <option value="12">12% (Premium Apparel & Accessories)</option>
-                    <option value="18">18% (Luxury & Fabric Goods)</option>
-                    <option value="0">0% (Tax Exempt)</option>
-                  </select>
+                  <label className="text-xs font-medium text-zinc-700 block">GST Rate</label>
+                  <div className="relative">
+                    <select
+                      value={gstRate}
+                      onChange={(e) => {
+                        setGstRate(e.target.value);
+                        setIsDirty(true);
+                      }}
+                      className="w-full h-9 pl-3 pr-8 rounded-lg text-xs text-zinc-900 bg-white border border-zinc-200 hover:border-zinc-300 focus:border-zinc-900 focus:ring-1 focus:ring-zinc-900/15 outline-none appearance-none cursor-pointer transition"
+                    >
+                      <option value="5">5% — Standard Apparel &amp; Garments</option>
+                      <option value="12">12% — Premium Apparel &amp; Accessories</option>
+                      <option value="18">18% — Luxury &amp; Fabric Goods</option>
+                      <option value="0">0% — Tax Exempt</option>
+                    </select>
+                    <ChevronDown className="absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-400 pointer-events-none" />
+                  </div>
                 </div>
               </div>
             </section>
 
             {/* 3. CLOTHING VARIANTS & SKU MANAGEMENT CARD */}
-            <section className="bg-white rounded-2xl border border-slate-200/80 p-5 sm:p-6 shadow-2xs space-y-5">
-              <div className="border-b border-slate-100 pb-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <section className="bg-white rounded-xl border border-zinc-200 p-4 sm:p-5 space-y-4">
+              <div className="border-b border-zinc-100 pb-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                 <div>
-                  <h2 className="text-base font-bold text-slate-900">Clothing Variants & SKUs</h2>
-                  <p className="text-xs text-slate-400 mt-0.5">
-                    Colors & Sizes automatically generate unique combinations with independent SKUs and stock.
+                  <h2 className="text-sm font-semibold text-zinc-900">Clothing Variants &amp; SKUs</h2>
+                  <p className="text-xs text-zinc-500 mt-0.5">
+                    Configure colour variations and manage per-size SKUs, stock, and price overrides.
                   </p>
                 </div>
                 <button
                   type="button"
                   onClick={handleRegenerateAllSkus}
-                  className="text-xs font-semibold text-emerald-600 hover:text-emerald-700 inline-flex items-center gap-1.5 cursor-pointer"
+                  className="h-8 px-2.5 rounded-lg text-xs font-medium text-zinc-700 bg-white border border-zinc-200 hover:bg-zinc-50 hover:border-zinc-300 inline-flex items-center gap-1.5 transition cursor-pointer shrink-0"
                   title="Auto-regenerate unique SKUs for all variants based on Parent SKU"
                 >
-                  <RotateCcw className="w-3.5 h-3.5" />
+                  <RotateCcw className="w-3.5 h-3.5 text-zinc-500" />
                   <span>Regenerate SKUs</span>
                 </button>
               </div>
 
               {/* Color Management Section */}
-              <div className="space-y-3.5">
-                <div className="flex items-center justify-between">
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <label className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
-                      <Palette className="w-3.5 h-3.5 text-indigo-600" />
-                      Available Colors &amp; Variations
+                    <label className="text-xs font-medium text-zinc-800 flex items-center gap-1.5">
+                      <Palette className="w-3.5 h-3.5 text-zinc-500" />
+                      <span>Colour Variations</span>
+                      <span className="text-[11px] font-normal text-zinc-400 tabular-nums">
+                        · {colors.length} configured
+                      </span>
                     </label>
-                    <p className="text-[11px] text-slate-500">
-                      Select a base colour and fancy shade, or add custom colour variations.
-                    </p>
                   </div>
-                  <div className="flex items-center gap-2">
-                    <span className="text-[11px] text-slate-400 font-medium hidden sm:inline">
-                      {colors.length} color{colors.length !== 1 ? 's' : ''} configured
-                    </span>
-                    <button
-                      type="button"
-                      onClick={handleOpenAddColor}
-                      className="px-3 py-1.5 rounded-xl text-xs font-bold text-white bg-slate-900 hover:bg-slate-800 shadow-2xs inline-flex items-center gap-1.5 transition cursor-pointer"
-                    >
-                      <Plus className="w-3.5 h-3.5 text-emerald-400" />
-                      <span>Add Color Variation</span>
-                    </button>
-                  </div>
+                  <button
+                    type="button"
+                    onClick={handleOpenAddColor}
+                    className="h-8 px-3 rounded-lg text-xs font-medium text-white bg-zinc-900 hover:bg-zinc-800 inline-flex items-center gap-1.5 transition cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Add Colour</span>
+                  </button>
                 </div>
 
                 {/* Dynamic Colour Family & Fancy Colour Name Selector */}
-                <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200/90 space-y-3">
-                  <div className="space-y-1.5">
+                <div className="p-3.5 rounded-lg bg-zinc-50 border border-zinc-200/80 space-y-3">
+                  <div className="space-y-2">
                     <div className="flex items-center justify-between">
-                      <span className="text-[11px] font-bold text-slate-700 flex items-center gap-1.5">
-                        <Palette className="w-3.5 h-3.5 text-emerald-600" />
-                        <span>1. Select Product Base Colour:</span>
+                      <span className="text-[11px] font-medium text-zinc-600">
+                        Base colour family
                       </span>
                       {selectedBaseColorFamily ? (
                         <button
                           type="button"
                           onClick={() => setSelectedBaseColorFamily('')}
-                          className="text-[10px] text-slate-400 hover:text-slate-600 cursor-pointer"
+                          className="text-[11px] text-zinc-500 hover:text-zinc-900 cursor-pointer"
                         >
                           Clear
                         </button>
                       ) : (
-                        <span className="text-[10px] text-slate-400">
-                          Choose a base colour to view fancy shades
+                        <span className="text-[11px] text-zinc-400">
+                          Select a family to pick shades
                         </span>
                       )}
                     </div>
@@ -2065,14 +2058,14 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                             onClick={() =>
                               setSelectedBaseColorFamily(isSelectedFamily ? '' : base.name)
                             }
-                            className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border flex items-center gap-1.5 transition cursor-pointer ${
+                            className={`h-7 px-2.5 rounded-md text-[11px] font-medium border flex items-center gap-1.5 transition cursor-pointer ${
                               isSelectedFamily
-                                ? 'bg-slate-900 text-white border-slate-900 shadow-2xs ring-2 ring-slate-900/15'
-                                : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+                                ? 'bg-zinc-900 text-white border-zinc-900'
+                                : 'bg-white text-zinc-700 border-zinc-200 hover:border-zinc-300 hover:bg-zinc-100/70'
                             }`}
                           >
                             <span
-                              className="w-2.5 h-2.5 rounded-full border border-black/20 shrink-0"
+                              className="w-2.5 h-2.5 rounded-full border border-black/15 shrink-0"
                               style={
                                 isMultiColorName(base.name)
                                   ? { background: MULTI_COLOR_GRADIENT }
@@ -2087,14 +2080,13 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                   </div>
 
                   {selectedBaseColorFamily && dynamicFancyColorSuggestions.length > 0 && (
-                    <div className="space-y-1.5 pt-2 border-t border-slate-200/70">
+                    <div className="space-y-2 pt-2.5 border-t border-zinc-200/80">
                       <div className="flex items-center justify-between">
-                        <span className="text-[11px] font-bold text-slate-700 flex items-center gap-1.5">
-                          <Sparkles className="w-3.5 h-3.5 text-amber-500" />
-                          <span>2. Fancy {selectedBaseColorFamily} Shades:</span>
+                        <span className="text-[11px] font-medium text-zinc-700">
+                          {selectedBaseColorFamily} shades
                         </span>
-                        <span className="text-[10px] text-slate-500">
-                          Click a shade to add or select variation
+                        <span className="text-[11px] text-zinc-400">
+                          Click to add or select
                         </span>
                       </div>
                       <div className="flex flex-wrap items-center gap-1.5">
@@ -2144,16 +2136,16 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                                 setActiveColorIndex(colors.length);
                                 showToast(`Added colour "${preset.name}" (${preset.code})`);
                               }}
-                              className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border flex items-center gap-1.5 transition cursor-pointer ${
+                              className={`h-7 px-2.5 rounded-md text-[11px] font-medium border flex items-center gap-1.5 transition cursor-pointer ${
                                 isCurrentlyActive
-                                  ? 'bg-slate-900 text-white border-slate-900 shadow-2xs ring-2 ring-emerald-500/30'
+                                  ? 'bg-zinc-900 text-white border-zinc-900'
                                   : alreadyAdded
-                                  ? 'bg-emerald-50 text-emerald-800 border-emerald-300 hover:bg-emerald-100'
-                                  : 'bg-white hover:bg-slate-100 text-slate-700 border-slate-200 hover:border-slate-300'
+                                  ? 'bg-zinc-100 text-zinc-900 border-zinc-300 hover:bg-zinc-200/70'
+                                  : 'bg-white hover:bg-zinc-100/70 text-zinc-700 border-zinc-200 hover:border-zinc-300'
                               }`}
                             >
                               <span
-                                className="w-3 h-3 rounded-full border border-black/20 shrink-0"
+                                className="w-2.5 h-2.5 rounded-full border border-black/15 shrink-0"
                                 style={
                                   isMultiColorName(preset.name, selectedBaseColorFamily)
                                     ? { background: MULTI_COLOR_GRADIENT }
@@ -2161,11 +2153,13 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                                 }
                               />
                               <span>{preset.name}</span>
-                              {isCurrentlyActive ? (
-                                <Check className="w-3 h-3 text-emerald-400" />
-                              ) : alreadyAdded ? (
-                                <Check className="w-2.5 h-2.5 text-emerald-600" />
-                              ) : null}
+                              {alreadyAdded && (
+                                <Check
+                                  className={`w-3 h-3 shrink-0 ${
+                                    isCurrentlyActive ? 'text-white' : 'text-zinc-600'
+                                  }`}
+                                />
+                              )}
                             </button>
                           );
                         })}
@@ -2175,7 +2169,7 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                 </div>
 
                 {/* Color Cards Grid */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 pt-1">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
                   {colors.map((col, idx) => {
                     const isActiveColor = activeColorIndex === idx;
                     const colVariants = variants.filter(
@@ -2191,70 +2185,70 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                       <div
                         key={col.id}
                         onClick={() => setActiveColorIndex(idx)}
-                        className={`group relative p-3.5 rounded-2xl border transition-all cursor-pointer flex flex-col justify-between ${
+                        className={`relative p-3 rounded-lg border transition cursor-pointer flex flex-col justify-between ${
                           isActiveColor
-                            ? 'bg-white border-slate-900 shadow-md ring-2 ring-slate-900/10'
-                            : 'bg-slate-50/70 border-slate-200 hover:bg-white hover:border-slate-300 hover:shadow-xs'
+                            ? 'bg-white border-zinc-900 ring-1 ring-zinc-900/10'
+                            : 'bg-zinc-50/70 border-zinc-200 hover:bg-white hover:border-zinc-300'
                         }`}
                       >
                         <div>
                           {/* Top Row: Swatch, Name & Code */}
                           <div className="flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-2.5 min-w-0">
+                            <div className="flex items-center gap-2 min-w-0">
                               <span
-                                className="w-4 h-4 rounded-full border border-black/20 shrink-0 shadow-2xs"
+                                className="w-3.5 h-3.5 rounded-full border border-black/15 shrink-0"
                                 style={
                                   isMultiColorName(col.name, col.baseColor)
                                     ? { background: MULTI_COLOR_GRADIENT }
                                     : { backgroundColor: col.hex }
                                 }
                               />
-                              <span className="font-bold text-xs text-slate-900 truncate">
+                              <span className="font-semibold text-xs text-zinc-900 truncate">
                                 {col.name}
                               </span>
                             </div>
-                            <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded bg-slate-200 text-slate-700 shrink-0">
+                            <span className="text-[10px] font-mono font-medium px-1.5 py-0.5 rounded bg-zinc-100 text-zinc-600 border border-zinc-200/80 shrink-0">
                               {col.code}
                             </span>
                           </div>
 
                           {/* Middle Row: Base color, HEX, Variants stock */}
-                          <div className="flex items-center justify-between text-[11px] text-slate-500 mt-2">
-                            <span className="truncate">
+                          <div className="flex items-center justify-between text-[11px] text-zinc-500 mt-1.5 gap-2">
+                            <span className="truncate font-mono text-[10px]">
                               {col.baseColor ? `${col.baseColor} · ` : ''}{col.hex}
                             </span>
-                            <span className="font-medium text-slate-600 shrink-0">
-                              {colStock} in stock ({activeCount} sizes)
+                            <span className="font-medium text-zinc-700 tabular-nums shrink-0">
+                              {colStock} qty · {activeCount} sz
                             </span>
                           </div>
                         </div>
 
                         {/* Bottom Row: Selected Status and Action Controls */}
-                        <div className="flex items-center justify-between pt-2.5 mt-2.5 border-t border-slate-200/80">
+                        <div className="flex items-center justify-between pt-2 mt-2 border-t border-zinc-200/70">
                           <span
-                            className={`text-[10px] font-semibold flex items-center gap-1 ${
-                              isActiveColor ? 'text-emerald-700' : 'text-slate-400'
+                            className={`text-[11px] font-medium flex items-center gap-1.5 ${
+                              isActiveColor ? 'text-zinc-900' : 'text-zinc-400'
                             }`}
                           >
                             {isActiveColor ? (
                               <>
-                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                                Active media color
+                                <Check className="w-3 h-3 text-zinc-900" />
+                                <span>Active media</span>
                               </>
                             ) : (
-                              'Click to view & edit media'
+                              <span>Select for photos</span>
                             )}
                           </span>
 
-                          <div className="flex items-center gap-1">
+                          <div className="flex items-center gap-0.5">
                             <button
                               type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
                                 handleOpenEditColor(col);
                               }}
-                              className="p-1 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-200/70 transition cursor-pointer"
-                              title="Edit Color Details & Swatch"
+                              className="p-1 rounded-md text-zinc-500 hover:text-zinc-900 hover:bg-zinc-100 transition cursor-pointer"
+                              title="Edit Colour Details & Swatch"
                             >
                               <Edit3 className="w-3.5 h-3.5" />
                             </button>
@@ -2264,8 +2258,8 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                                 e.stopPropagation();
                                 handlePromptDeleteColor(col);
                               }}
-                              className="p-1 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition cursor-pointer"
-                              title="Delete Color"
+                              className="p-1 rounded-md text-zinc-400 hover:text-rose-600 hover:bg-rose-50 transition cursor-pointer"
+                              title="Delete Colour"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
                             </button>
@@ -2279,41 +2273,39 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                   <button
                     type="button"
                     onClick={handleOpenAddColor}
-                    className="p-3.5 rounded-2xl border border-dashed border-slate-300 hover:border-slate-400 bg-slate-50/50 hover:bg-slate-100/70 transition-all flex flex-col items-center justify-center gap-1.5 text-center min-h-[105px] cursor-pointer"
+                    className="p-3 rounded-lg border border-dashed border-zinc-300 hover:border-zinc-500 bg-zinc-50/40 hover:bg-zinc-50 transition flex flex-col items-center justify-center gap-1 text-center min-h-[92px] cursor-pointer"
                   >
-                    <div className="w-7 h-7 rounded-xl bg-white border border-slate-200 flex items-center justify-center text-slate-600 shadow-2xs">
-                      <Plus className="w-4 h-4" />
-                    </div>
-                    <span className="text-xs font-bold text-slate-700">Add New Color</span>
-                    <span className="text-[10px] text-slate-400">Pick base &amp; fancy shade</span>
+                    <Plus className="w-4 h-4 text-zinc-500" />
+                    <span className="text-xs font-medium text-zinc-700">Add Custom Colour</span>
+                    <span className="text-[10px] text-zinc-400">Swatch &amp; SKU code</span>
                   </button>
                 </div>
               </div>
 
               {/* Scannable Variant Table */}
               {variants.length > 0 ? (
-                <div className="space-y-2 pt-2">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs font-semibold text-slate-700">
-                    <div className="flex items-center gap-2">
-                      <span>
-                        Generated Variants ({variants.filter((v) => v.active).length} Active of {variants.length})
+                <div className="space-y-2.5 pt-3 border-t border-zinc-100">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-xs">
+                      <span className="font-semibold text-zinc-800 tabular-nums">
+                        Variants ({variants.filter((v) => v.active).length}/{variants.length} active)
                       </span>
-                      <span className="text-[11px] text-slate-400 font-normal">
+                      <span className="text-[11px] text-zinc-400 tabular-nums">
                         {selectedSizes.length > 0
-                          ? `(${colors.length} Color${colors.length !== 1 ? 's' : ''} × ${selectedSizes.length} Sizes)`
-                          : `(${colors.length} Color${colors.length !== 1 ? 's' : ''} · Free size)`}
+                          ? `${colors.length} colour${colors.length !== 1 ? 's' : ''} × ${selectedSizes.length} sizes`
+                          : `${colors.length} colour${colors.length !== 1 ? 's' : ''} · Free size`}
                       </span>
                     </div>
 
                     {/* Quick Fill Stock buttons */}
-                    <div className="flex items-center gap-1.5">
-                      <span className="text-[11px] font-normal text-slate-500">Quick Fill Stock:</span>
+                    <div className="flex items-center gap-1">
+                      <span className="text-[11px] text-zinc-500 mr-1">Fill stock:</span>
                       {[10, 25, 50, 100].map((qty) => (
                         <button
                           key={qty}
                           type="button"
                           onClick={() => handleApplyBulkStock(qty)}
-                          className="px-2 py-0.5 rounded-md text-[11px] font-semibold bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 transition cursor-pointer"
+                          className="h-6 px-2 rounded text-[11px] font-medium bg-white hover:bg-zinc-100 text-zinc-700 border border-zinc-200 transition cursor-pointer tabular-nums"
                         >
                           +{qty}
                         </button>
@@ -2321,35 +2313,35 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                     </div>
                   </div>
 
-                  <div className="overflow-x-auto border border-slate-200 rounded-xl bg-white">
-                    <table className="w-full text-left text-xs text-slate-700 border-collapse">
+                  <div className="overflow-x-auto border border-zinc-200 rounded-lg bg-white">
+                    <table className="w-full text-left text-xs text-zinc-700 border-collapse">
                       <thead>
-                        <tr className="bg-slate-50 border-b border-slate-200 text-slate-500 font-medium">
-                          <th className="py-2.5 px-3">Color</th>
-                          <th className="py-2.5 px-3">Size</th>
-                          <th className="py-2.5 px-3">
-                            Unique SKU <span className="text-rose-500">*</span>
+                        <tr className="bg-zinc-50 border-b border-zinc-200 text-[11px] uppercase tracking-wider text-zinc-500 font-medium">
+                          <th className="py-2 px-3">Colour</th>
+                          <th className="py-2 px-3">Size</th>
+                          <th className="py-2 px-3">
+                            SKU <span className="text-rose-500">*</span>
                           </th>
-                          <th className="py-2.5 px-3">
+                          <th className="py-2 px-3">
                             Stock <span className="text-rose-500">*</span>
                           </th>
-                          <th className="py-2.5 px-3">Price Override</th>
-                          <th className="py-2.5 px-3 text-center">Status</th>
+                          <th className="py-2 px-3">Price Override</th>
+                          <th className="py-2 px-3 text-right">Status</th>
                         </tr>
                       </thead>
-                      <tbody className="divide-y divide-slate-100">
+                      <tbody className="divide-y divide-zinc-100">
                         {variants.map((v) => {
                           const isDup = duplicateSkus.includes(v.sku.trim().toUpperCase());
                           return (
                             <tr
                               key={v.key}
-                              className={`transition hover:bg-slate-50/70 ${!v.active ? 'opacity-40 bg-slate-50/50' : ''}`}
+                              className={`transition hover:bg-zinc-50/70 ${!v.active ? 'opacity-45 bg-zinc-50/40' : ''}`}
                             >
                               {/* Color */}
-                              <td className="py-2.5 px-3 font-medium text-slate-900 whitespace-nowrap">
+                              <td className="py-2 px-3 font-medium text-zinc-900 whitespace-nowrap">
                                 <div className="flex items-center gap-2">
                                   <span
-                                    className="w-3 h-3 rounded-full border border-black/20 shrink-0"
+                                    className="w-2.5 h-2.5 rounded-full border border-black/15 shrink-0"
                                     style={
                                       isMultiColorName(v.colorName)
                                         ? { background: MULTI_COLOR_GRADIENT }
@@ -2361,35 +2353,29 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                               </td>
 
                               {/* Size */}
-                              <td className="py-2.5 px-3 font-semibold text-slate-900">
-                                {v.size === 'Free size' ? (
-                                  <span className="px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-900 border border-emerald-200 text-[11px] italic font-medium">
-                                    Free size
-                                  </span>
-                                ) : (
-                                  <span className="px-2 py-0.5 rounded-md bg-slate-100 text-[11px] border border-slate-200">
-                                    {v.size}
-                                  </span>
-                                )}
+                              <td className="py-2 px-3 whitespace-nowrap">
+                                <span className="inline-block px-2 py-0.5 rounded bg-zinc-100 text-zinc-800 border border-zinc-200/80 text-[11px] font-medium">
+                                  {v.size}
+                                </span>
                               </td>
 
                               {/* SKU */}
-                              <td className="py-2.5 px-3">
+                              <td className="py-2 px-3">
                                 <input
                                   type="text"
                                   value={v.sku}
                                   onChange={(e) => updateVariant(v.key, 'sku', e.target.value.toUpperCase())}
                                   disabled={!v.active}
-                                  className={`w-40 sm:w-48 px-2.5 py-1 rounded-lg text-xs font-mono font-medium border ${
+                                  className={`w-40 sm:w-48 h-8 px-2.5 rounded-md text-xs font-mono border ${
                                     isDup
                                       ? 'border-rose-400 bg-rose-50 text-rose-700'
-                                      : 'border-slate-200 bg-slate-50 focus:bg-white text-slate-900 focus:border-slate-900'
-                                  } outline-none`}
+                                      : 'border-zinc-200 bg-white text-zinc-900 focus:border-zinc-900'
+                                  } outline-none transition`}
                                 />
                               </td>
 
                               {/* Stock */}
-                              <td className="py-2.5 px-3">
+                              <td className="py-2 px-3">
                                 <input
                                   type="text"
                                   inputMode="numeric"
@@ -2400,31 +2386,31 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                                     updateVariant(v.key, 'stock', isNaN(num) ? 0 : Math.max(0, num));
                                   }}
                                   disabled={!v.active}
-                                  className="w-20 px-2 py-1 rounded-lg text-xs font-semibold text-slate-900 bg-slate-50 border border-slate-200 focus:bg-white focus:border-slate-900 outline-none text-center"
+                                  className="w-16 h-8 px-2 rounded-md text-xs font-medium text-zinc-900 bg-white border border-zinc-200 focus:border-zinc-900 outline-none text-center tabular-nums transition"
                                 />
                               </td>
 
                               {/* Price Override */}
-                              <td className="py-2.5 px-3">
+                              <td className="py-2 px-3">
                                 <input
                                   type="number"
                                   placeholder={numericBasePrice ? `₹${numericBasePrice}` : 'Default'}
                                   value={v.priceOverride}
                                   onChange={(e) => updateVariant(v.key, 'priceOverride', e.target.value)}
                                   disabled={!v.active}
-                                  className="w-24 px-2 py-1 rounded-lg text-xs text-slate-800 bg-slate-50 border border-slate-200 focus:bg-white focus:border-slate-900 outline-none placeholder:text-slate-400"
+                                  className="w-24 h-8 px-2 rounded-md text-xs text-zinc-900 bg-white border border-zinc-200 focus:border-zinc-900 outline-none placeholder:text-zinc-400 tabular-nums transition"
                                 />
                               </td>
 
                               {/* Status */}
-                              <td className="py-2.5 px-3 text-center">
+                              <td className="py-2 px-3 text-right whitespace-nowrap">
                                 <button
                                   type="button"
                                   onClick={() => updateVariant(v.key, 'active', !v.active)}
-                                  className={`px-2.5 py-1 rounded-full text-[11px] font-semibold border transition cursor-pointer ${
+                                  className={`h-7 px-2.5 rounded-md text-[11px] font-medium border transition cursor-pointer ${
                                     v.active
-                                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
-                                      : 'bg-slate-100 text-slate-500 border-slate-200 hover:bg-slate-200'
+                                      ? 'bg-zinc-900 text-white border-zinc-900 hover:bg-zinc-800'
+                                      : 'bg-white text-zinc-500 border-zinc-200 hover:bg-zinc-50'
                                   }`}
                                 >
                                   {v.active ? 'Active' : 'Inactive'}
@@ -2438,7 +2424,7 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                   </div>
                 </div>
               ) : (
-                <div className="p-4 rounded-xl bg-slate-50 border border-dashed border-slate-200 text-center text-xs text-slate-500">
+                <div className="p-4 rounded-lg bg-zinc-50 border border-dashed border-zinc-200 text-center text-xs text-zinc-500">
                   Select a colour variation and available sizes above to generate variant SKUs and stock rows.
                 </div>
               )}
@@ -2448,39 +2434,59 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
           {/* ========================================================= */}
           {/* RIGHT COLUMN: MEDIA, CATEGORY, STOREFRONT (~33% width) */}
           {/* ========================================================= */}
-          <div className="lg:col-span-4 space-y-6">
-            {/* 1. PRODUCT MEDIA CARD (Clean, uncluttered photo upload) */}
-            <section className="bg-white rounded-2xl border border-slate-200/80 p-5 shadow-2xs space-y-4">
-              <div className="border-b border-slate-100 pb-3">
-                <h2 className="text-base font-bold text-slate-900">Product Photos</h2>
+          <div className="lg:col-span-4 space-y-5">
+            {/* 1. PRODUCT PHOTOS CARD */}
+            <section className="bg-white rounded-xl border border-zinc-200 p-4 sm:p-5 space-y-3.5">
+              <div className="border-b border-zinc-100 pb-2.5 flex items-center justify-between">
+                <h2 className="text-sm font-semibold text-zinc-900">Product Photos</h2>
+                {activeColor && (
+                  <span className="text-[11px] text-zinc-500 flex items-center gap-1.5">
+                    <span
+                      className="w-2.5 h-2.5 rounded-full border border-black/15"
+                      style={
+                        isMultiColorName(activeColor.name, activeColor.baseColor)
+                          ? { background: MULTI_COLOR_GRADIENT }
+                          : { backgroundColor: activeColor.hex }
+                      }
+                    />
+                    <span className="truncate max-w-[120px]">{activeColor.name}</span>
+                  </span>
+                )}
               </div>
 
               {/* Color Switcher if multiple colors exist */}
               {colors.length > 1 && (
-                <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
                   {colors.map((c, i) => (
                     <button
                       key={c.id}
                       type="button"
                       onClick={() => setActiveColorIndex(i)}
-                      className={`px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-2 transition shrink-0 cursor-pointer ${
+                      className={`h-7 px-2.5 rounded-md text-[11px] font-medium flex items-center gap-1.5 transition shrink-0 cursor-pointer border ${
                         activeColorIndex === i
-                          ? 'bg-slate-900 text-white shadow-xs'
-                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                          ? 'bg-zinc-900 text-white border-zinc-900'
+                          : 'bg-white text-zinc-600 border-zinc-200 hover:bg-zinc-50'
                       }`}
                     >
-                      <span className="w-2.5 h-2.5 rounded-full border border-black/20" style={{ backgroundColor: c.hex }} />
+                      <span
+                        className="w-2 h-2 rounded-full border border-black/15 shrink-0"
+                        style={
+                          isMultiColorName(c.name, c.baseColor)
+                            ? { background: MULTI_COLOR_GRADIENT }
+                            : { backgroundColor: c.hex }
+                        }
+                      />
                       <span>{c.name}</span>
-                      <span className="text-[10px] opacity-70">({c.galleryImages?.length || 0})</span>
+                      <span className="text-[10px] opacity-70 tabular-nums">({c.galleryImages?.length || 0})</span>
                     </button>
                   ))}
                 </div>
               )}
 
-              {/* Large Image Area / Simple File Dropzone */}
+              {/* Compact Image Upload / Cover Preview */}
               <div
                 onClick={() => fileInputRef.current?.click()}
-                className="relative aspect-square w-full rounded-2xl bg-slate-50 border-2 border-dashed border-slate-200 hover:border-slate-400 overflow-hidden flex items-center justify-center group cursor-pointer transition"
+                className="relative h-56 w-full rounded-lg bg-zinc-50 border border-dashed border-zinc-300 hover:border-zinc-500 overflow-hidden flex items-center justify-center group cursor-pointer transition"
                 title="Click to upload photos"
               >
                 {currentPrimaryImage ? (
@@ -2497,55 +2503,55 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                         e.stopPropagation();
                         removeImageFromActiveColor(currentPrimaryImage);
                       }}
-                      className="absolute top-2.5 right-2.5 z-10 p-2 rounded-xl bg-rose-600/90 hover:bg-rose-600 text-white shadow-md transition cursor-pointer"
-                      title="Permanently Delete Photo"
+                      className="absolute top-2 right-2 z-10 p-1.5 rounded-md bg-zinc-900/80 hover:bg-rose-600 text-white transition cursor-pointer"
+                      title="Delete Cover Photo"
                     >
-                      <Trash2 className="w-4 h-4" />
+                      <Trash2 className="w-3.5 h-3.5" />
                     </button>
-                    {/* Subtle hover overlay only when image exists */}
-                    <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center pointer-events-none">
-                      <span className="px-3 py-1.5 rounded-xl bg-white/95 text-slate-900 text-xs font-bold shadow-md">
-                        Change Cover Photo
+                    {/* Subtle hover overlay */}
+                    <div className="absolute inset-0 bg-zinc-950/35 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center pointer-events-none">
+                      <span className="px-3 py-1.5 rounded-md bg-white text-zinc-900 text-xs font-medium shadow-sm">
+                        Replace Cover Photo
                       </span>
                     </div>
                   </>
                 ) : (
-                  <div className="flex flex-col items-center justify-center p-6 text-center">
-                    <div className="w-12 h-12 rounded-full bg-slate-100 text-slate-600 flex items-center justify-center mb-2.5 group-hover:scale-110 transition">
-                      <Upload className="w-5 h-5 stroke-2" />
+                  <div className="flex flex-col items-center justify-center px-4 text-center">
+                    <div className="w-10 h-10 rounded-lg bg-white border border-zinc-200 text-zinc-500 flex items-center justify-center mb-2 group-hover:border-zinc-400 transition">
+                      <Upload className="w-4 h-4" />
                     </div>
-                    <p className="text-xs font-bold text-slate-800">Add Photos</p>
-                    <p className="text-[11px] text-slate-400 mt-1">Select from computer or phone</p>
+                    <p className="text-xs font-medium text-zinc-800">Upload product photos</p>
+                    <p className="text-[11px] text-zinc-400 mt-0.5">JPG, PNG or WebP · Click to browse</p>
                   </div>
                 )}
 
                 {isUploadingImage && (
-                  <div className="absolute inset-0 bg-white/80 backdrop-blur-xs flex items-center justify-center z-10">
-                    <span className="text-xs font-bold text-slate-900 animate-pulse">Uploading...</span>
+                  <div className="absolute inset-0 bg-white/85 flex items-center justify-center z-10">
+                    <span className="text-xs font-medium text-zinc-900">Uploading...</span>
                   </div>
                 )}
               </div>
 
-              {/* Thumbnails Row: [img][img][ + ] */}
+              {/* Clean Thumbnail Grid */}
               {currentGalleryImages.length > 0 && (
-                <div className="space-y-1.5 pt-1">
-                  <div className="flex items-center justify-between text-[11px] text-slate-400">
-                    <span>
+                <div className="space-y-2 pt-0.5">
+                  <div className="flex items-center justify-between text-[11px] text-zinc-500">
+                    <span className="tabular-nums">
                       {currentGalleryImages.length}{' '}
                       {currentGalleryImages.length === 1 ? 'photo' : 'photos'}
                     </span>
-                    <span className="text-emerald-600 font-medium">Click photo to set as cover</span>
+                    <span className="text-zinc-400">Click thumbnail to set cover</span>
                   </div>
-                  <div className="flex items-center gap-2 overflow-x-auto py-1">
+                  <div className="grid grid-cols-5 gap-2">
                     {currentGalleryImages.map((imgUrl, thumbIdx) => {
                       const isMain = currentPrimaryImage === imgUrl;
                       return (
                         <div
                           key={thumbIdx}
-                          className={`relative group/thumb w-14 h-14 rounded-xl overflow-hidden border-2 shrink-0 cursor-pointer transition ${
+                          className={`relative group/thumb aspect-square rounded-md overflow-hidden border cursor-pointer transition ${
                             isMain
-                              ? 'border-emerald-600 ring-2 ring-emerald-500/30'
-                              : 'border-slate-200 hover:border-slate-400'
+                              ? 'border-zinc-900 ring-1 ring-zinc-900'
+                              : 'border-zinc-200 hover:border-zinc-400'
                           }`}
                           onClick={() => setPrimaryImageForActiveColor(imgUrl)}
                         >
@@ -2560,14 +2566,14 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                               e.stopPropagation();
                               removeImageFromActiveColor(imgUrl);
                             }}
-                            className="absolute top-0.5 right-0.5 p-1 rounded-md bg-black/70 text-white hover:bg-rose-600 opacity-0 group-hover/thumb:opacity-100 transition"
+                            className="absolute top-0.5 right-0.5 p-0.5 rounded bg-zinc-900/80 text-white hover:bg-rose-600 opacity-0 group-hover/thumb:opacity-100 transition cursor-pointer"
                             title="Delete"
                           >
                             <Trash2 className="w-2.5 h-2.5" />
                           </button>
                           {isMain && (
-                            <span className="absolute bottom-0 inset-x-0 bg-emerald-600 text-white text-[8px] font-bold text-center py-0.5 leading-none">
-                              COVER
+                            <span className="absolute bottom-0 inset-x-0 bg-zinc-900/90 text-white text-[8px] font-semibold text-center py-0.5 leading-none uppercase tracking-wider">
+                              Cover
                             </span>
                           )}
                         </div>
@@ -2577,35 +2583,30 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                     <button
                       type="button"
                       onClick={() => fileInputRef.current?.click()}
-                      className="w-14 h-14 rounded-xl border-2 border-dashed border-slate-300 hover:border-slate-600 text-slate-500 flex items-center justify-center transition cursor-pointer shrink-0"
+                      className="aspect-square rounded-md border border-dashed border-zinc-300 hover:border-zinc-500 text-zinc-400 hover:text-zinc-700 flex items-center justify-center transition cursor-pointer"
                       title="Add more photos"
                     >
-                      <Plus className="w-5 h-5" />
+                      <Plus className="w-4 h-4" />
                     </button>
                   </div>
                 </div>
               )}
             </section>
 
-            {/* 2. CATEGORY CARD */}
-            <section className="bg-white rounded-2xl border border-slate-200/80 p-5 shadow-2xs space-y-4">
-              <div className="border-b border-slate-100 pb-3 flex items-center justify-between">
-                <div>
-                  <h2 className="text-base font-bold text-slate-900">Category &amp; Classification</h2>
-                  <p className="text-[11px] text-slate-400 mt-0.5">
-                    Select where this product will display on website navigation and filters.
-                  </p>
-                </div>
-                <Tag className="w-4 h-4 text-slate-400" />
+            {/* 2. CATEGORY & CLASSIFICATION CARD */}
+            <section className="bg-white rounded-xl border border-zinc-200 p-4 sm:p-5 space-y-3.5">
+              <div className="border-b border-zinc-100 pb-2.5 flex items-center justify-between">
+                <h2 className="text-sm font-semibold text-zinc-900">Category &amp; Classification</h2>
+                <Tag className="w-3.5 h-3.5 text-zinc-400" />
               </div>
 
               {/* 1. Product Category Dropdown */}
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
-                  <label className="text-xs font-semibold text-slate-700">
-                    1. Product Category <span className="text-rose-500">*</span>
+                  <label className="text-xs font-medium text-zinc-700">
+                    Product Category <span className="text-rose-500">*</span>
                   </label>
-                  {errors.category && <span className="text-[11px] text-rose-500">{errors.category}</span>}
+                  {errors.category && <span className="text-[11px] text-rose-600">{errors.category}</span>}
                 </div>
                 <div className="relative">
                   <select
@@ -2622,9 +2623,9 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                         setErrors((prev) => ({ ...prev, category: '' }));
                       }
                     }}
-                    className="w-full px-3.5 py-2.5 rounded-xl text-xs font-semibold text-slate-900 bg-slate-50 border border-slate-200 focus:bg-white focus:border-slate-900 outline-none appearance-none cursor-pointer pr-10"
+                    className="w-full h-9 pl-3 pr-8 rounded-lg text-xs font-medium text-zinc-900 bg-white border border-zinc-200 hover:border-zinc-300 focus:border-zinc-900 focus:ring-1 focus:ring-zinc-900/15 outline-none appearance-none cursor-pointer transition"
                   >
-                    <option value="">-- Select Product Category --</option>
+                    <option value="">Select Product Category</option>
                     {categories.map((c) => (
                       <option key={c.id} value={c.name}>
                         {c.name}
@@ -2654,13 +2655,13 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                       </>
                     )}
                   </select>
-                  <ChevronDown className="absolute right-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400 pointer-events-none" />
+                  <ChevronDown className="absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-400 pointer-events-none" />
                 </div>
               </div>
 
-              {/* 2. Subcategory Dropdown (Never auto-selected or overwritten by Product Type) */}
+              {/* 2. Subcategory Dropdown */}
               <div className="space-y-1.5">
-                <label className="text-xs font-semibold text-slate-700">2. Subcategory</label>
+                <label className="text-xs font-medium text-zinc-700 block">Subcategory</label>
                 <div className="relative">
                   <select
                     value={subcategory}
@@ -2669,9 +2670,9 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                       setSubSubcategory('');
                       setIsDirty(true);
                     }}
-                    className="w-full px-3.5 py-2.5 rounded-xl text-xs font-medium text-slate-900 bg-slate-50 border border-slate-200 focus:bg-white focus:border-slate-900 outline-none appearance-none cursor-pointer pr-10"
+                    className="w-full h-9 pl-3 pr-8 rounded-lg text-xs text-zinc-900 bg-white border border-zinc-200 hover:border-zinc-300 focus:border-zinc-900 focus:ring-1 focus:ring-zinc-900/15 outline-none appearance-none cursor-pointer transition"
                   >
-                    <option value="">-- Select Subcategory --</option>
+                    <option value="">Select Subcategory</option>
                     {activeCategoryObj?.subcategories && activeCategoryObj.subcategories.length > 0 ? (
                       <>
                         {!activeCategoryObj.subcategories.some(
@@ -2718,19 +2719,17 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                         <option value={subcategory}>{subcategory}</option>
                       )}
                   </select>
-                  <ChevronDown className="absolute right-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400 pointer-events-none" />
+                  <ChevronDown className="absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-400 pointer-events-none" />
                 </div>
               </div>
 
-              {/* Sub-Subcategory (Variety / Child Style) Dropdown if configured */}
+              {/* Sub-Subcategory Dropdown if configured */}
               {activeSubcategoryObj &&
                 typeof activeSubcategoryObj !== 'string' &&
                 activeSubcategoryObj.subcategories &&
                 activeSubcategoryObj.subcategories.length > 0 && (
-                  <div className="space-y-1.5 animate-in fade-in duration-200">
-                    <div className="flex items-center justify-between">
-                      <label className="text-xs font-semibold text-slate-700">Sub-Subcategory (Optional)</label>
-                    </div>
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-medium text-zinc-700 block">Sub-Subcategory (Optional)</label>
                     <div className="relative">
                       <select
                         value={subSubcategory}
@@ -2738,9 +2737,9 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                           setSubSubcategory(e.target.value);
                           setIsDirty(true);
                         }}
-                        className="w-full px-3.5 py-2.5 rounded-xl text-xs font-medium text-slate-900 bg-slate-50 border border-slate-200 focus:bg-white focus:border-slate-900 outline-none appearance-none cursor-pointer pr-10"
+                        className="w-full h-9 pl-3 pr-8 rounded-lg text-xs text-zinc-900 bg-white border border-zinc-200 hover:border-zinc-300 focus:border-zinc-900 focus:ring-1 focus:ring-zinc-900/15 outline-none appearance-none cursor-pointer transition"
                       >
-                        <option value="">-- Select Sub-Subcategory (Optional) --</option>
+                        <option value="">Select Sub-Subcategory</option>
                         {activeSubcategoryObj.subcategories.map((child: any) => {
                           const childId = typeof child === 'string' ? child : child.id || child.slug || child.name;
                           const childName = typeof child === 'string' ? child : child.name;
@@ -2751,17 +2750,15 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                           );
                         })}
                       </select>
-                      <ChevronDown className="absolute right-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400 pointer-events-none" />
+                      <ChevronDown className="absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-400 pointer-events-none" />
                     </div>
                   </div>
                 )}
 
-              {/* 3. Independent Product Type Selector (Hierarchy: Category -> Subcategory -> Product Type) */}
-              <div className="space-y-2 p-3.5 bg-slate-50 border border-slate-200/90 rounded-xl">
+              {/* 3. Independent Product Type Selector */}
+              <div className="space-y-2 p-3 bg-zinc-50 border border-zinc-200/80 rounded-lg">
                 <div className="flex items-center justify-between">
-                  <label className="text-xs font-bold text-slate-800">
-                    3. Product Type
-                  </label>
+                  <label className="text-xs font-medium text-zinc-800">Product Type</label>
                   {(kurtiType || typeStyle) && (
                     <button
                       type="button"
@@ -2770,9 +2767,9 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                         setTypeStyle('');
                         setIsDirty(true);
                       }}
-                      className="text-[10px] text-slate-500 hover:text-rose-600 font-semibold cursor-pointer"
+                      className="text-[11px] text-zinc-500 hover:text-rose-600 cursor-pointer"
                     >
-                      Clear Type
+                      Clear
                     </button>
                   )}
                 </div>
@@ -2814,13 +2811,13 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                           setTypeStyle(nextVal);
                           setIsDirty(true);
                         }}
-                        className={`py-2 px-2.5 rounded-lg text-xs font-bold transition flex items-center justify-center gap-1.5 cursor-pointer border text-center ${
+                        className={`h-8 px-2 rounded-md text-[11px] font-medium transition flex items-center justify-center gap-1 cursor-pointer border text-center ${
                           isSelected
-                            ? 'bg-slate-900 text-white border-slate-900 shadow-2xs'
-                            : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100 hover:text-black'
+                            ? 'bg-zinc-900 text-white border-zinc-900'
+                            : 'bg-white text-zinc-700 border-zinc-200 hover:border-zinc-300 hover:bg-zinc-100/70'
                         }`}
                       >
-                        {isSelected && <Check className="w-3 h-3 text-emerald-400 shrink-0" />}
+                        {isSelected && <Check className="w-3 h-3 text-white shrink-0" />}
                         <span className="truncate">{styleOption}</span>
                       </button>
                     );
@@ -2834,8 +2831,8 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                     setTypeStyle(e.target.value);
                     setIsDirty(true);
                   }}
-                  placeholder="Or type custom Product Type (e.g. Short Kurti, Half Sleeve Shirt)..."
-                  className="w-full px-3 py-1.5 rounded-lg text-xs bg-white border border-slate-200 text-slate-800 outline-none focus:border-slate-900"
+                  placeholder="Or enter custom product type..."
+                  className="w-full h-8 px-2.5 rounded-md text-xs bg-white border border-zinc-200 focus:border-zinc-900 text-zinc-900 outline-none placeholder:text-zinc-400 transition"
                 />
               </div>
 
@@ -2843,20 +2840,20 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
               <button
                 type="button"
                 onClick={() => setShowAddCategoryModal(true)}
-                className="w-full py-2.5 rounded-xl text-xs font-semibold bg-emerald-100 text-emerald-800 hover:bg-emerald-200 transition text-center cursor-pointer shadow-2xs"
+                className="w-full h-9 rounded-lg text-xs font-medium bg-white border border-zinc-300 text-zinc-700 hover:bg-zinc-50 hover:border-zinc-400 transition text-center cursor-pointer"
               >
                 + Add Category
               </button>
             </section>
 
             {/* 3. STOREFRONT SETTINGS */}
-            <section className="bg-white rounded-2xl border border-slate-200/80 p-5 shadow-2xs space-y-4">
-              <div className="border-b border-slate-100 pb-3 flex items-center justify-between">
-                <h2 className="text-base font-bold text-slate-900">Storefront</h2>
-                <Sparkles className="w-4 h-4 text-slate-400" />
+            <section className="bg-white rounded-xl border border-zinc-200 p-4 sm:p-5 space-y-3.5">
+              <div className="border-b border-zinc-100 pb-2.5 flex items-center justify-between">
+                <h2 className="text-sm font-semibold text-zinc-900">Storefront</h2>
+                <Sparkles className="w-3.5 h-3.5 text-zinc-400" />
               </div>
 
-              <div className="space-y-2.5">
+              <div className="divide-y divide-zinc-100 border border-zinc-200/80 rounded-lg overflow-hidden">
                 {[
                   { label: 'Featured on Home', state: isFeatured, setter: setIsFeatured },
                   { label: 'New Arrival', state: isNewArrival, setter: setIsNewArrival },
@@ -2865,7 +2862,7 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                 ].map((item) => (
                   <label
                     key={item.label}
-                    className="flex items-center justify-between p-2.5 rounded-xl bg-slate-50 hover:bg-slate-100/80 border border-slate-200/60 transition cursor-pointer text-xs font-medium text-slate-700"
+                    className="flex items-center justify-between px-3 py-2.5 bg-white hover:bg-zinc-50 transition cursor-pointer text-xs font-medium text-zinc-700"
                   >
                     <span>{item.label}</span>
                     <input
@@ -2875,15 +2872,15 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                         item.setter(e.target.checked);
                         setIsDirty(true);
                       }}
-                      className="w-4 h-4 rounded text-emerald-600 focus:ring-emerald-500 border-slate-300 accent-emerald-500 cursor-pointer"
+                      className="w-3.5 h-3.5 rounded border-zinc-300 accent-zinc-900 cursor-pointer"
                     />
                   </label>
                 ))}
               </div>
 
               {/* Special Offer Ribbon */}
-              <div className="space-y-1 pt-1">
-                <label className="text-xs font-semibold text-slate-700">Special Offer Ribbon</label>
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-zinc-700 block">Special Offer Ribbon</label>
                 <input
                   type="text"
                   placeholder="e.g. 42% OFF, FESTIVE DEAL"
@@ -2892,43 +2889,43 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                     setOfferTag(e.target.value);
                     setIsDirty(true);
                   }}
-                  className="w-full px-3 py-2 rounded-xl text-xs text-slate-900 bg-slate-50 border border-slate-200 focus:bg-white outline-none"
+                  className="w-full h-9 px-3 rounded-lg text-xs text-zinc-900 bg-white border border-zinc-200 hover:border-zinc-300 focus:border-zinc-900 focus:ring-1 focus:ring-zinc-900/15 outline-none transition placeholder:text-zinc-400"
                 />
               </div>
             </section>
 
             {/* 4. PRODUCT STATUS / COMPLETION CARD */}
-            <section className="bg-white rounded-2xl border border-slate-200/80 p-5 shadow-2xs space-y-3">
+            <section className="bg-white rounded-xl border border-zinc-200 p-4 sm:p-5 space-y-3">
               <div className="flex items-center justify-between">
-                <h2 className="text-xs font-bold text-slate-900 uppercase tracking-wider">Product Status</h2>
-                <span className="text-[11px] font-semibold text-slate-500">
-                  {completionStats.completed} of {completionStats.total} Completed
+                <h2 className="text-xs font-semibold text-zinc-900 uppercase tracking-wider">Product Status</h2>
+                <span className="text-[11px] font-medium text-zinc-500 tabular-nums">
+                  {completionStats.completed}/{completionStats.total} ready
                 </span>
               </div>
 
               {/* Progress Bar */}
-              <div className="w-full h-2 rounded-full bg-slate-100 overflow-hidden">
+              <div className="w-full h-1.5 rounded-full bg-zinc-100 overflow-hidden">
                 <div
-                  className="h-full bg-emerald-500 transition-all duration-300"
+                  className="h-full bg-zinc-900 transition-all duration-300"
                   style={{ width: `${(completionStats.completed / completionStats.total) * 100}%` }}
                 />
               </div>
 
               {/* Checklist */}
-              <div className="space-y-1.5 pt-1 text-xs">
+              <div className="space-y-1.5 pt-0.5 text-xs">
                 {completionStats.checks.map((item) => (
-                  <div key={item.name} className="flex items-center justify-between text-slate-600">
+                  <div key={item.name} className="flex items-center justify-between text-zinc-600">
                     <span className="flex items-center gap-2">
                       <span
-                        className={`w-4 h-4 rounded-full flex items-center justify-center text-[10px] font-bold ${
-                          item.valid ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-100 text-slate-400'
+                        className={`w-4 h-4 rounded-full flex items-center justify-center text-[10px] font-semibold ${
+                          item.valid ? 'bg-zinc-900 text-white' : 'bg-zinc-100 text-zinc-400'
                         }`}
                       >
-                        {item.valid ? '✓' : '○'}
+                        {item.valid ? '✓' : '·'}
                       </span>
-                      <span>{item.name}</span>
+                      <span className={item.valid ? 'text-zinc-800' : 'text-zinc-500'}>{item.name}</span>
                     </span>
-                    <span className={`text-[10px] font-medium ${item.valid ? 'text-emerald-600' : 'text-slate-400'}`}>
+                    <span className={`text-[11px] ${item.valid ? 'text-zinc-700 font-medium' : 'text-zinc-400'}`}>
                       {item.valid ? 'Ready' : 'Pending'}
                     </span>
                   </div>
@@ -2939,25 +2936,26 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
             {/* 5. COLLAPSIBLE ACCORDIONS (Shipping, SEO, Advanced) */}
             <div className="space-y-3">
               {/* Shipping & Returns */}
-              <div className="bg-white rounded-2xl border border-slate-200/80 shadow-2xs overflow-hidden">
+              <div className="bg-white rounded-xl border border-zinc-200 overflow-hidden">
                 <button
                   type="button"
                   onClick={() => setIsShippingOpen(!isShippingOpen)}
-                  className="w-full px-5 py-3.5 flex items-center justify-between text-left text-xs font-bold text-slate-800 hover:bg-slate-50 transition cursor-pointer"
+                  className="w-full px-4 py-3 flex items-center justify-between text-left text-xs font-semibold text-zinc-900 hover:bg-zinc-50 transition cursor-pointer"
                 >
                   <span className="flex items-center gap-2">
-                    <Truck className="w-4 h-4 text-slate-500" />
+                    <Truck className="w-3.5 h-3.5 text-zinc-500" />
                     <span>Shipping &amp; Returns</span>
                   </span>
-                  {isShippingOpen ? <ChevronUp className="w-4 h-4 text-slate-400" /> : <ChevronDown className="w-4 h-4 text-slate-400" />}
+                  {isShippingOpen ? (
+                    <ChevronUp className="w-4 h-4 text-zinc-400" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4 text-zinc-400" />
+                  )}
                 </button>
                 {isShippingOpen && (
-                  <div className="p-5 pt-3 space-y-3 border-t border-slate-100 text-xs">
+                  <div className="p-4 pt-3 space-y-3 border-t border-zinc-100 text-xs">
                     <div className="space-y-1.5">
-                      <div className="flex items-center justify-between">
-                        <label className="font-semibold text-slate-700">Dispatch Time</label>
-                        <span className="text-[10px] text-emerald-600 font-medium">Auto-filled &amp; Editable</span>
-                      </div>
+                      <label className="font-medium text-zinc-700 block">Dispatch Time</label>
                       <div className="relative">
                         <select
                           value={
@@ -2977,7 +2975,7 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                               setIsDirty(true);
                             }
                           }}
-                          className="w-full px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-slate-800 font-medium outline-none focus:bg-white focus:border-slate-900 appearance-none cursor-pointer pr-8"
+                          className="w-full h-9 pl-3 pr-8 rounded-lg bg-zinc-50 border border-zinc-200 text-zinc-800 outline-none focus:bg-white focus:border-zinc-900 appearance-none cursor-pointer transition"
                         >
                           <option value="Shipping within 24–48 Hours">Shipping within 24–48 Hours</option>
                           <option value="Dispatched within 24–48 Hours">Dispatched within 24–48 Hours</option>
@@ -2986,7 +2984,7 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                           <option value="Made to Order (Shipping in 4–5 Days)">Made to Order (Shipping in 4–5 Days)</option>
                           <option value="__custom__">Custom Dispatch Time (Edit below)</option>
                         </select>
-                        <ChevronDown className="absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-slate-400 pointer-events-none" />
+                        <ChevronDown className="absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-400 pointer-events-none" />
                       </div>
                       <input
                         type="text"
@@ -2996,14 +2994,11 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                           setDispatchTime(e.target.value);
                           setIsDirty(true);
                         }}
-                        className="w-full px-3 py-2 rounded-xl bg-white border border-slate-200 text-slate-800 outline-none focus:border-slate-900"
+                        className="w-full h-9 px-3 rounded-lg bg-white border border-zinc-200 text-zinc-900 outline-none focus:border-zinc-900 transition"
                       />
                     </div>
                     <div className="space-y-1.5">
-                      <div className="flex items-center justify-between">
-                        <label className="font-semibold text-slate-700">Return Policy</label>
-                        <span className="text-[10px] text-emerald-600 font-medium">Auto-filled &amp; Editable</span>
-                      </div>
+                      <label className="font-medium text-zinc-700 block">Return Policy</label>
                       <div className="relative">
                         <select
                           value={
@@ -3022,7 +3017,7 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                               setIsDirty(true);
                             }
                           }}
-                          className="w-full px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-slate-800 font-medium outline-none focus:bg-white focus:border-slate-900 appearance-none cursor-pointer pr-8"
+                          className="w-full h-9 pl-3 pr-8 rounded-lg bg-zinc-50 border border-zinc-200 text-zinc-800 outline-none focus:bg-white focus:border-zinc-900 appearance-none cursor-pointer transition"
                         >
                           <option value="7-Day Easy Exchange Available">7-Day Easy Exchange Available</option>
                           <option value="7-Day Easy Exchange & Return Available">7-Day Easy Exchange &amp; Return Available</option>
@@ -3030,7 +3025,7 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                           <option value="No Return / Exchange on Sale Items">No Return / Exchange on Sale Items</option>
                           <option value="__custom__">Custom Return Policy (Edit below)</option>
                         </select>
-                        <ChevronDown className="absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-slate-400 pointer-events-none" />
+                        <ChevronDown className="absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-400 pointer-events-none" />
                       </div>
                       <input
                         type="text"
@@ -3040,10 +3035,10 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                           setReturnWindow(e.target.value);
                           setIsDirty(true);
                         }}
-                        className="w-full px-3 py-2 rounded-xl bg-white border border-slate-200 text-slate-800 outline-none focus:border-slate-900"
+                        className="w-full h-9 px-3 rounded-lg bg-white border border-zinc-200 text-zinc-900 outline-none focus:border-zinc-900 transition"
                       />
                     </div>
-                    <label className="flex items-center gap-2 text-slate-700 cursor-pointer pt-1">
+                    <label className="flex items-center gap-2 text-zinc-700 cursor-pointer pt-1">
                       <input
                         type="checkbox"
                         checked={isCodAvailable}
@@ -3051,7 +3046,7 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                           setIsCodAvailable(e.target.checked);
                           setIsDirty(true);
                         }}
-                        className="w-3.5 h-3.5 rounded text-emerald-600 accent-emerald-500"
+                        className="w-3.5 h-3.5 rounded border-zinc-300 accent-zinc-900 cursor-pointer"
                       />
                       <span>Cash on Delivery (COD) Available</span>
                     </label>
@@ -3059,23 +3054,27 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                 )}
               </div>
 
-              {/* SEO & Search */}
-              <div className="bg-white rounded-2xl border border-slate-200/80 shadow-2xs overflow-hidden">
+              {/* SEO & Search (Collapsed by default) */}
+              <div className="bg-white rounded-xl border border-zinc-200 overflow-hidden">
                 <button
                   type="button"
                   onClick={() => setIsSeoOpen(!isSeoOpen)}
-                  className="w-full px-5 py-3.5 flex items-center justify-between text-left text-xs font-bold text-slate-800 hover:bg-slate-50 transition cursor-pointer"
+                  className="w-full px-4 py-3 flex items-center justify-between text-left text-xs font-semibold text-zinc-900 hover:bg-zinc-50 transition cursor-pointer"
                 >
                   <span className="flex items-center gap-2">
-                    <Link className="w-4 h-4 text-slate-500" />
+                    <Link className="w-3.5 h-3.5 text-zinc-500" />
                     <span>SEO &amp; Search</span>
                   </span>
-                  {isSeoOpen ? <ChevronUp className="w-4 h-4 text-slate-400" /> : <ChevronDown className="w-4 h-4 text-slate-400" />}
+                  {isSeoOpen ? (
+                    <ChevronUp className="w-4 h-4 text-zinc-400" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4 text-zinc-400" />
+                  )}
                 </button>
                 {isSeoOpen && (
-                  <div className="p-5 pt-3 space-y-3 border-t border-slate-100 text-xs">
-                    <div className="space-y-1">
-                      <label className="font-semibold text-slate-700">SEO Title</label>
+                  <div className="p-4 pt-3 space-y-3 border-t border-zinc-100 text-xs">
+                    <div className="space-y-1.5">
+                      <label className="font-medium text-zinc-700 block">SEO Title</label>
                       <input
                         type="text"
                         placeholder={name || 'Product Title'}
@@ -3084,11 +3083,11 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                           setSeoTitle(e.target.value);
                           setIsDirty(true);
                         }}
-                        className="w-full px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-slate-800 outline-none"
+                        className="w-full h-9 px-3 rounded-lg bg-white border border-zinc-200 focus:border-zinc-900 text-zinc-900 outline-none transition"
                       />
                     </div>
-                    <div className="space-y-1">
-                      <label className="font-semibold text-slate-700">URL Slug</label>
+                    <div className="space-y-1.5">
+                      <label className="font-medium text-zinc-700 block">URL Slug</label>
                       <input
                         type="text"
                         value={urlSlug}
@@ -3096,11 +3095,11 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                           setUrlSlug(e.target.value);
                           setIsDirty(true);
                         }}
-                        className="w-full px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-slate-800 outline-none font-mono"
+                        className="w-full h-9 px-3 rounded-lg bg-zinc-50 border border-zinc-200 focus:bg-white focus:border-zinc-900 text-zinc-900 outline-none font-mono transition"
                       />
                     </div>
-                    <div className="space-y-1">
-                      <label className="font-semibold text-slate-700">Meta Description</label>
+                    <div className="space-y-1.5">
+                      <label className="font-medium text-zinc-700 block">Meta Description</label>
                       <textarea
                         rows={2}
                         value={metaDescription}
@@ -3108,33 +3107,37 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                           setMetaDescription(e.target.value);
                           setIsDirty(true);
                         }}
-                        placeholder="Brief summary for Google search engines..."
-                        className="w-full px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-slate-800 outline-none resize-none"
+                        placeholder="Brief summary for search engines..."
+                        className="w-full px-3 py-2 rounded-lg bg-white border border-zinc-200 focus:border-zinc-900 text-zinc-900 outline-none resize-none transition"
                       />
                     </div>
                   </div>
                 )}
               </div>
 
-              {/* Advanced Attributes (Women Dresses & Kurtis Dropdowns) */}
-              <div className="bg-white rounded-2xl border border-slate-200/80 shadow-2xs overflow-hidden">
+              {/* Advanced Details (Collapsed by default) */}
+              <div className="bg-white rounded-xl border border-zinc-200 overflow-hidden">
                 <button
                   type="button"
                   onClick={() => setIsAdvancedOpen(!isAdvancedOpen)}
-                  className="w-full px-5 py-3.5 flex items-center justify-between text-left text-xs font-bold text-slate-800 hover:bg-slate-50 transition cursor-pointer"
+                  className="w-full px-4 py-3 flex items-center justify-between text-left text-xs font-semibold text-zinc-900 hover:bg-zinc-50 transition cursor-pointer"
                 >
                   <span className="flex items-center gap-2">
-                    <Sliders className="w-4 h-4 text-slate-500" />
+                    <Sliders className="w-3.5 h-3.5 text-zinc-500" />
                     <span>Advanced Details</span>
                   </span>
-                  {isAdvancedOpen ? <ChevronUp className="w-4 h-4 text-slate-400" /> : <ChevronDown className="w-4 h-4 text-slate-400" />}
+                  {isAdvancedOpen ? (
+                    <ChevronUp className="w-4 h-4 text-zinc-400" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4 text-zinc-400" />
+                  )}
                 </button>
                 {isAdvancedOpen && (
-                  <div className="p-5 pt-3 space-y-3.5 border-t border-slate-100 text-xs">
+                  <div className="p-4 pt-3 space-y-3 border-t border-zinc-100 text-xs">
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       {/* Material / Fabric Dropdown */}
                       <div className="space-y-1.5">
-                        <label className="font-semibold text-slate-700">Material / Fabric</label>
+                        <label className="font-medium text-zinc-700 block">Material / Fabric</label>
                         <div className="relative">
                           <select
                             value={material}
@@ -3142,9 +3145,9 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                               setMaterial(e.target.value);
                               setIsDirty(true);
                             }}
-                            className="w-full px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-slate-800 font-medium outline-none focus:bg-white focus:border-slate-900 appearance-none cursor-pointer pr-8"
+                            className="w-full h-9 pl-3 pr-8 rounded-lg bg-zinc-50 border border-zinc-200 text-zinc-800 outline-none focus:bg-white focus:border-zinc-900 appearance-none cursor-pointer transition"
                           >
-                            <option value="">-- Select Fabric --</option>
+                            <option value="">Select Fabric</option>
                             {[
                               '100% Pure Cotton',
                               'Khadi Cotton',
@@ -3191,7 +3194,7 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                                 <option value={material}>{material}</option>
                               )}
                           </select>
-                          <ChevronDown className="absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-slate-400 pointer-events-none" />
+                          <ChevronDown className="absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-400 pointer-events-none" />
                         </div>
                         <input
                           type="text"
@@ -3201,13 +3204,13 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                             setMaterial(e.target.value);
                             setIsDirty(true);
                           }}
-                          className="w-full px-3 py-1.5 rounded-lg bg-white border border-slate-200 text-slate-800 outline-none focus:border-slate-900 text-[11px]"
+                          className="w-full h-8 px-2.5 rounded-md bg-white border border-zinc-200 text-zinc-800 outline-none focus:border-zinc-900 text-[11px] transition"
                         />
                       </div>
 
                       {/* Fit Type Dropdown */}
                       <div className="space-y-1.5">
-                        <label className="font-semibold text-slate-700">Fit Type</label>
+                        <label className="font-medium text-zinc-700 block">Fit Type</label>
                         <div className="relative">
                           <select
                             value={fit}
@@ -3215,9 +3218,9 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                               setFit(e.target.value);
                               setIsDirty(true);
                             }}
-                            className="w-full px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-slate-800 font-medium outline-none focus:bg-white focus:border-slate-900 appearance-none cursor-pointer pr-8"
+                            className="w-full h-9 pl-3 pr-8 rounded-lg bg-zinc-50 border border-zinc-200 text-zinc-800 outline-none focus:bg-white focus:border-zinc-900 appearance-none cursor-pointer transition"
                           >
-                            <option value="">-- Select Fit Type --</option>
+                            <option value="">Select Fit Type</option>
                             {[
                               'Regular Fit',
                               'A-Line Fit',
@@ -3258,7 +3261,7 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                                 <option value={fit}>{fit}</option>
                               )}
                           </select>
-                          <ChevronDown className="absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-slate-400 pointer-events-none" />
+                          <ChevronDown className="absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-400 pointer-events-none" />
                         </div>
                         <input
                           type="text"
@@ -3268,14 +3271,14 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                             setFit(e.target.value);
                             setIsDirty(true);
                           }}
-                          className="w-full px-3 py-1.5 rounded-lg bg-white border border-slate-200 text-slate-800 outline-none focus:border-slate-900 text-[11px]"
+                          className="w-full h-8 px-2.5 rounded-md bg-white border border-zinc-200 text-zinc-800 outline-none focus:border-zinc-900 text-[11px] transition"
                         />
                       </div>
                     </div>
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <div className="space-y-1.5">
-                        <label className="font-semibold text-slate-700">Barcode / EAN</label>
+                        <label className="font-medium text-zinc-700 block">Barcode / EAN</label>
                         <input
                           type="text"
                           placeholder="e.g. 8901234567890"
@@ -3284,11 +3287,11 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                             setBarcode(e.target.value);
                             setIsDirty(true);
                           }}
-                          className="w-full px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-slate-800 outline-none font-mono"
+                          className="w-full h-9 px-3 rounded-lg bg-white border border-zinc-200 focus:border-zinc-900 text-zinc-900 outline-none font-mono transition"
                         />
                       </div>
                       <div className="space-y-1.5">
-                        <label className="font-semibold text-slate-700">HSN Code</label>
+                        <label className="font-medium text-zinc-700 block">HSN Code</label>
                         <div className="relative">
                           <select
                             value={hsnCode}
@@ -3296,7 +3299,7 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                               setHsnCode(e.target.value);
                               setIsDirty(true);
                             }}
-                            className="w-full px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-slate-800 font-mono outline-none focus:bg-white focus:border-slate-900 appearance-none cursor-pointer pr-8"
+                            className="w-full h-9 pl-3 pr-8 rounded-lg bg-zinc-50 border border-zinc-200 text-zinc-900 font-mono outline-none focus:bg-white focus:border-zinc-900 appearance-none cursor-pointer transition"
                           >
                             <option value="6204">6204 — Women Dresses &amp; Kurtis</option>
                             <option value="6104">6104 — Knitted Women Dresses</option>
@@ -3307,7 +3310,7 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                               <option value={hsnCode}>{hsnCode}</option>
                             )}
                           </select>
-                          <ChevronDown className="absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-slate-400 pointer-events-none" />
+                          <ChevronDown className="absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-400 pointer-events-none" />
                         </div>
                       </div>
                     </div>
@@ -3319,52 +3322,50 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
         </div>
       </main>
 
-
-
       {/* ========================================================= */}
       {/* MODAL: ADD CATEGORY */}
       {/* ========================================================= */}
       {showAddCategoryModal && (
         <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-sm w-full p-6 shadow-2xl space-y-4 border border-slate-200">
-            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-              <h3 className="text-base font-bold text-slate-900">Add New Category</h3>
+          <div className="bg-white rounded-xl max-w-sm w-full p-5 shadow-xl space-y-4 border border-zinc-200">
+            <div className="flex items-center justify-between border-b border-zinc-100 pb-3">
+              <h3 className="text-sm font-semibold text-zinc-900">Add New Category</h3>
               <button
                 type="button"
                 onClick={() => setShowAddCategoryModal(false)}
-                className="p-1 rounded-lg text-slate-400 hover:text-slate-700"
+                className="p-1 rounded-md text-zinc-400 hover:text-zinc-700 hover:bg-zinc-100 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
             <div className="space-y-3">
-              <div className="space-y-1">
-                <label className="text-xs font-semibold text-slate-700">Category Name</label>
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-zinc-700 block">Category Name</label>
                 <input
                   type="text"
                   placeholder="e.g. Co-ord Set"
                   value={newCategoryName}
                   onChange={(e) => setNewCategoryName(e.target.value)}
-                  className="w-full px-3.5 py-2.5 rounded-xl text-xs bg-slate-50 border border-slate-200 text-slate-900 outline-none"
+                  className="w-full h-9 px-3 rounded-lg text-xs bg-white border border-zinc-200 focus:border-zinc-900 text-zinc-900 outline-none transition"
                   autoFocus
                 />
               </div>
-              <div className="space-y-1">
-                <label className="text-xs font-semibold text-slate-700">Subcategory (Optional)</label>
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-zinc-700 block">Subcategory (Optional)</label>
                 <input
                   type="text"
                   placeholder="e.g. Printed Co-ords"
                   value={newSubcategoryName}
                   onChange={(e) => setNewSubcategoryName(e.target.value)}
-                  className="w-full px-3.5 py-2.5 rounded-xl text-xs bg-slate-50 border border-slate-200 text-slate-900 outline-none"
+                  className="w-full h-9 px-3 rounded-lg text-xs bg-white border border-zinc-200 focus:border-zinc-900 text-zinc-900 outline-none transition"
                 />
               </div>
             </div>
-            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-zinc-100">
               <button
                 type="button"
                 onClick={() => setShowAddCategoryModal(false)}
-                className="px-4 py-2 rounded-xl text-xs font-medium text-slate-600 hover:bg-slate-100"
+                className="h-9 px-3.5 rounded-lg text-xs font-medium text-zinc-600 hover:bg-zinc-100 cursor-pointer"
               >
                 Cancel
               </button>
@@ -3382,7 +3383,7 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                   setIsDirty(true);
                   showToast('Category selected');
                 }}
-                className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white text-xs font-semibold"
+                className="h-9 px-4 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-white text-xs font-semibold cursor-pointer"
               >
                 Set Category
               </button>
@@ -3396,24 +3397,24 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
       {/* ========================================================= */}
       {showUnsavedModal && (
         <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-sm w-full p-6 shadow-2xl space-y-4 border border-slate-200 text-center">
-            <div className="w-12 h-12 rounded-full bg-amber-50 text-amber-600 mx-auto flex items-center justify-center">
-              <AlertCircle className="w-6 h-6" />
+          <div className="bg-white rounded-xl max-w-sm w-full p-5 shadow-xl space-y-4 border border-zinc-200 text-center">
+            <div className="w-10 h-10 rounded-full bg-zinc-100 text-zinc-700 mx-auto flex items-center justify-center">
+              <AlertCircle className="w-5 h-5" />
             </div>
             <div className="space-y-1">
-              <h3 className="text-base font-bold text-slate-900">Unsaved Changes</h3>
-              <p className="text-xs text-slate-500">
+              <h3 className="text-sm font-semibold text-zinc-900">Unsaved Changes</h3>
+              <p className="text-xs text-zinc-500">
                 You have modifications that haven't been saved. What would you like to do?
               </p>
             </div>
-            <div className="space-y-2 pt-2">
+            <div className="space-y-2 pt-1">
               <button
                 type="button"
                 onClick={() => {
                   setShowUnsavedModal(false);
                   executeSave(true);
                 }}
-                className="w-full py-2.5 rounded-xl bg-slate-900 hover:bg-black text-white text-xs font-semibold cursor-pointer"
+                className="w-full h-9 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-white text-xs font-semibold cursor-pointer"
               >
                 Save as Draft
               </button>
@@ -3423,14 +3424,14 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                   setShowUnsavedModal(false);
                   onCancel();
                 }}
-                className="w-full py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold cursor-pointer"
+                className="w-full h-9 rounded-lg bg-white border border-zinc-300 hover:bg-zinc-50 text-zinc-700 text-xs font-medium cursor-pointer"
               >
                 Leave Without Saving
               </button>
               <button
                 type="button"
                 onClick={() => setShowUnsavedModal(false)}
-                className="w-full py-2 text-xs text-slate-400 hover:text-slate-600 font-medium cursor-pointer"
+                className="w-full py-1.5 text-xs text-zinc-500 hover:text-zinc-800 font-medium cursor-pointer"
               >
                 Continue Editing
               </button>

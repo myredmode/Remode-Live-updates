@@ -32,23 +32,288 @@ try {
   // Silent catch if .env is missing or cannot be read
 }
 
-const ADMIN_JWT_SECRET = (
-  process.env.ADMIN_JWT_SECRET ||
-  process.env.OTP_SECRET ||
-  'redmode_prod_admin_jwt_secret_v1_8e7d6c5b4a3f2e1d'
-).trim();
+// Cryptographic signing secrets: read from environment variables with secure ephemeral per-process fallback
+const ADMIN_JWT_SECRET = (process.env.ADMIN_JWT_SECRET || '').trim() || crypto.randomBytes(32).toString('hex');
+const OTP_SECRET = (process.env.OTP_SECRET || '').trim() || crypto.randomBytes(32).toString('hex');
+const CUSTOMER_SESSION_SECRET =
+  (process.env.CUSTOMER_SESSION_SECRET || process.env.OTP_SECRET || '').trim() ||
+  crypto.randomBytes(32).toString('hex');
 
-const OTP_SECRET = (
-  process.env.OTP_SECRET ||
-  process.env.ADMIN_JWT_SECRET ||
-  'redmode_prod_otp_hmac_secret_v1_9f8a7b6c5d4e3f2a1b'
-).trim();
+const AUTH_DATA_DIR = process.env.REDMODE_DATA_DIR
+  ? path.resolve(process.env.REDMODE_DATA_DIR)
+  : path.join(__dirname, 'data');
+const ADMIN_AUTH_STORE_PATH = path.join(AUTH_DATA_DIR, 'admin-auth.json');
 
-let activeAdminSessionVersion = Number(process.env.ADMIN_SESSION_VERSION || 1);
-let customAdminPasswordHash = '';
+interface ServerStaffAccount {
+  id: string;
+  name: string;
+  email: string;
+  mobile: string;
+  role: 'Listing Admin' | 'Label Admin' | 'Listing + Label Admin';
+  status: 'active' | 'disabled';
+  permissions?: string[];
+  passwordHash: string;
+  createdAt: string;
+  updatedAt?: string;
+}
 
-function hashAdminPassword(plain: string): string {
-  return crypto.createHmac('sha256', ADMIN_JWT_SECRET).update(String(plain)).digest('hex');
+interface ServerAdminAuthStore {
+  superAdminPasswordHash: string;
+  sessionVersion: number;
+  staffUsers: ServerStaffAccount[];
+}
+
+function timingSafeStringEqual(a: string, b: string): boolean {
+  const hashA = crypto.createHash('sha256').update(String(a)).digest();
+  const hashB = crypto.createHash('sha256').update(String(b)).digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+function hashPasswordScrypt(plain: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(String(plain), salt, 64).toString('hex');
+  return `scrypt:${salt}:${derived}`;
+}
+
+function verifyPasswordScrypt(plain: string, storedHash: string): boolean {
+  if (!storedHash || typeof storedHash !== 'string') return false;
+  if (!storedHash.startsWith('scrypt:')) return false;
+  const parts = storedHash.split(':');
+  if (parts.length !== 3) return false;
+  const [, salt, hexKey] = parts;
+  if (!salt || !hexKey) return false;
+  try {
+    const derived = crypto.scryptSync(String(plain), salt, 64);
+    const expected = Buffer.from(hexKey, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
+function loadAdminAuthStore(): ServerAdminAuthStore {
+  const fallback: ServerAdminAuthStore = {
+    superAdminPasswordHash: '',
+    sessionVersion: Number(process.env.ADMIN_SESSION_VERSION || 1),
+    staffUsers: [],
+  };
+  try {
+    if (!fs.existsSync(ADMIN_AUTH_STORE_PATH)) return fallback;
+    const raw = fs.readFileSync(ADMIN_AUTH_STORE_PATH, 'utf-8');
+    const parsed = JSON.parse(raw);
+    return {
+      superAdminPasswordHash: typeof parsed?.superAdminPasswordHash === 'string' ? parsed.superAdminPasswordHash : '',
+      sessionVersion: Math.max(
+        Number(process.env.ADMIN_SESSION_VERSION || 1),
+        Number(parsed?.sessionVersion || 1)
+      ),
+      staffUsers: Array.isArray(parsed?.staffUsers) ? parsed.staffUsers : [],
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+function saveAdminAuthStore(store: ServerAdminAuthStore): void {
+  try {
+    if (!fs.existsSync(AUTH_DATA_DIR)) {
+      fs.mkdirSync(AUTH_DATA_DIR, { recursive: true });
+    }
+    fs.writeFileSync(ADMIN_AUTH_STORE_PATH, JSON.stringify(store, null, 2), { mode: 0o600 });
+  } catch (err) {
+    console.error('Failed to persist server admin auth store:', err);
+  }
+}
+
+const ADMIN_SESSIONS_STORE_PATH = path.join(AUTH_DATA_DIR, 'admin-sessions.json');
+
+// Configurable Admin Session Policy Durations (strictly enforced on backend)
+const ADMIN_ACCESS_TOKEN_TTL_MS = Math.max(
+  1000,
+  Number(process.env.ADMIN_ACCESS_TOKEN_TTL_MS) || 15 * 60 * 1000 // 15 minutes
+);
+const ADMIN_NORMAL_INACTIVITY_MS = Math.max(
+  1500,
+  Number(process.env.ADMIN_NORMAL_INACTIVITY_MS) || 30 * 60 * 1000 // 30 minutes (default security policy)
+);
+const ADMIN_NORMAL_ABSOLUTE_MS = Math.max(
+  3000,
+  Number(process.env.ADMIN_NORMAL_ABSOLUTE_MS) || 8 * 60 * 60 * 1000 // 8 hours max for normal session
+);
+const ADMIN_PERSISTENT_INACTIVITY_MS = Math.max(
+  2000,
+  Number(process.env.ADMIN_PERSISTENT_INACTIVITY_MS) || 24 * 60 * 60 * 1000 // 24 hours inactivity for Keep me signed in
+);
+const ADMIN_PERSISTENT_ABSOLUTE_MS = Math.max(
+  4000,
+  Number(process.env.ADMIN_PERSISTENT_ABSOLUTE_MS) || 7 * 24 * 60 * 60 * 1000 // 7 days absolute max (never indefinite)
+);
+const ADMIN_REFRESH_GRACE_MS = Math.max(
+  500,
+  Number(process.env.ADMIN_REFRESH_GRACE_MS) || 15 * 1000 // 15s grace window for multi-tab concurrent refresh
+);
+
+interface ServerAdminSession {
+  id: string;
+  familyId: string;
+  tokenHash: string;
+  previousTokenHash?: string;
+  previousTokenGraceUntil?: number;
+  rotatedAt?: number;
+  userId: string;
+  name: string;
+  email: string;
+  mobile: string;
+  role: string;
+  permissions?: string[];
+  sessionVersion: number;
+  keepSignedIn: boolean;
+  createdAt: number;
+  lastActivityAt: number;
+  inactivityTimeoutMs: number;
+  absoluteExpiresAt: number;
+  revokedAt?: number;
+  revokedReason?: string;
+}
+
+function hashSessionSecret(secret: string): string {
+  return crypto.createHash('sha256').update(String(secret)).digest('hex');
+}
+
+function loadAdminSessionsStore(): Map<string, ServerAdminSession> {
+  const map = new Map<string, ServerAdminSession>();
+  try {
+    if (!fs.existsSync(ADMIN_SESSIONS_STORE_PATH)) return map;
+    const raw = fs.readFileSync(ADMIN_SESSIONS_STORE_PATH, 'utf-8');
+    const parsed = JSON.parse(raw);
+    const list: ServerAdminSession[] = Array.isArray(parsed?.sessions) ? parsed.sessions : [];
+    const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+    for (const s of list) {
+      if (!s || typeof s.id !== 'string' || typeof s.tokenHash !== 'string') continue;
+      if (s.revokedAt && s.revokedAt < cutoff) continue;
+      if (s.absoluteExpiresAt && s.absoluteExpiresAt < cutoff) continue;
+      map.set(s.id, s);
+    }
+  } catch (err) {
+    console.error('Failed to load server admin sessions store:', err);
+  }
+  return map;
+}
+
+function saveAdminSessionsStore(map: Map<string, ServerAdminSession>): void {
+  try {
+    if (!fs.existsSync(AUTH_DATA_DIR)) {
+      fs.mkdirSync(AUTH_DATA_DIR, { recursive: true });
+    }
+    const now = Date.now();
+    const cutoff = now - 24 * 60 * 60 * 1000;
+    const sessions: ServerAdminSession[] = [];
+    for (const [id, s] of map.entries()) {
+      if ((s.revokedAt && s.revokedAt < cutoff) || (s.absoluteExpiresAt && s.absoluteExpiresAt < cutoff)) {
+        map.delete(id);
+        continue;
+      }
+      sessions.push(s);
+    }
+    const tmpPath = `${ADMIN_SESSIONS_STORE_PATH}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify({ sessions, updatedAt: new Date().toISOString() }, null, 2), {
+      mode: 0o600,
+    });
+    fs.renameSync(tmpPath, ADMIN_SESSIONS_STORE_PATH);
+  } catch (err) {
+    console.error('Failed to persist server admin sessions store:', err);
+  }
+}
+
+const serverAdminAuthStore: ServerAdminAuthStore = loadAdminAuthStore();
+let activeAdminSessionVersion = serverAdminAuthStore.sessionVersion;
+const adminSessionsMap: Map<string, ServerAdminSession> = loadAdminSessionsStore();
+
+// Periodically prune long-expired/revoked session records without touching active sessions
+const adminSessionCleanupTimer = setInterval(() => {
+  saveAdminSessionsStore(adminSessionsMap);
+}, 30 * 60 * 1000);
+if (typeof (adminSessionCleanupTimer as any).unref === 'function') {
+  (adminSessionCleanupTimer as any).unref();
+}
+
+function isRequestSecure(req: Request): boolean {
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
+  if (forwardedProto.includes('https')) return true;
+  if ((req as any).secure) return true;
+  const origin = String(req.headers['origin'] || '').toLowerCase();
+  if (origin.startsWith('https://')) return true;
+  const referer = String(req.headers['referer'] || '').toLowerCase();
+  if (referer.startsWith('https://')) return true;
+  return false;
+}
+
+function buildCookieHeader(
+  req: Request,
+  name: string,
+  value: string,
+  maxAgeSeconds?: number
+): string {
+  const encoded = encodeURIComponent(value);
+  const parts = [`${name}=${encoded}`, 'Path=/', 'HttpOnly'];
+  if (typeof maxAgeSeconds === 'number') {
+    parts.push(`Max-Age=${Math.max(0, Math.floor(maxAgeSeconds))}`);
+  }
+  if (isRequestSecure(req)) {
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  return parts.join('; ');
+}
+
+function setAdminRefreshCookies(
+  req: Request,
+  res: Response,
+  refreshCookieValue: string,
+  keepSignedIn: boolean,
+  absoluteExpiresAt: number
+): void {
+  const remainingSeconds = Math.max(60, Math.floor((absoluteExpiresAt - Date.now()) / 1000));
+  const refreshCookie = buildCookieHeader(
+    req,
+    'redmode_admin_refresh',
+    refreshCookieValue,
+    keepSignedIn ? remainingSeconds : undefined
+  );
+  // Clear legacy cookie name so stale tokens from older builds never conflict
+  const clearLegacyCookie = buildCookieHeader(req, 'redmode_admin_session', '', 0);
+  res.setHeader('Set-Cookie', [refreshCookie, clearLegacyCookie]);
+}
+
+function clearAdminAuthCookies(req: Request, res: Response): void {
+  res.setHeader('Set-Cookie', [
+    buildCookieHeader(req, 'redmode_admin_refresh', '', 0),
+    buildCookieHeader(req, 'redmode_admin_session', '', 0),
+  ]);
+}
+
+function verifyCsrfOriginOrHeader(req: Request): boolean {
+  const method = String(req.method || 'GET').toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return true;
+  // Custom header cannot be sent cross-site without explicit CORS preflight
+  if (req.headers['x-requested-with']) return true;
+  // Bearer token auth is not sent automatically by browsers (CSRF-immune)
+  const authHeader = String(req.headers['authorization'] || req.headers['Authorization'] || '');
+  if (authHeader.startsWith('Bearer ')) return true;
+  const origin = String(req.headers['origin'] || '').trim();
+  const host = String(req.headers['x-forwarded-host'] || req.headers['host'] || '').trim();
+  if (origin && host) {
+    try {
+      const parsedOrigin = new URL(origin);
+      if (parsedOrigin.host.toLowerCase() === host.toLowerCase()) return true;
+    } catch {
+      return false;
+    }
+    return false;
+  }
+  return true;
 }
 
 function parseCookiesHeader(cookieHeader = ''): Record<string, string> {
@@ -58,36 +323,300 @@ function parseCookiesHeader(cookieHeader = ''): Record<string, string> {
     const parts = cookie.split('=');
     const key = parts.shift()?.trim();
     if (key) {
-      list[key] = decodeURIComponent(parts.join('='));
+      try {
+        list[key] = decodeURIComponent(parts.join('='));
+      } catch {
+        list[key] = parts.join('=');
+      }
     }
   });
   return list;
 }
 
+// Individual token revocation caches (populated on explicit logout so logged-out tokens cannot be replayed)
+const revokedAdminTokenIds = new Map<string, number>();
+const revokedCustomerTokenIds = new Map<string, number>();
+
+function getAdminSessionMeta(session: ServerAdminSession, accessTokenExp?: number) {
+  const inactivityExpiresAt = Math.min(
+    session.lastActivityAt + session.inactivityTimeoutMs,
+    session.absoluteExpiresAt
+  );
+  return {
+    sessionId: session.id,
+    keepSignedIn: session.keepSignedIn,
+    accessTokenExpiresAt:
+      accessTokenExp || Math.min(Date.now() + ADMIN_ACCESS_TOKEN_TTL_MS, session.absoluteExpiresAt),
+    inactivityTimeoutMs: session.inactivityTimeoutMs,
+    inactivityExpiresAt,
+    absoluteExpiresAt: session.absoluteExpiresAt,
+    lastActivityAt: session.lastActivityAt,
+    warningWindowMs: Math.min(2 * 60 * 1000, Math.floor(session.inactivityTimeoutMs / 3)),
+  };
+}
+
+function validateAdminSessionRecord(
+  session: ServerAdminSession | undefined,
+  now = Date.now()
+): { valid: boolean; reason?: string; staff?: ServerStaffAccount } {
+  if (!session) {
+    return { valid: false, reason: 'token_invalidated' };
+  }
+  if (session.revokedAt) {
+    return { valid: false, reason: session.revokedReason || 'token_invalidated' };
+  }
+  if (Number(session.sessionVersion) < activeAdminSessionVersion) {
+    return { valid: false, reason: 'revoked_other_device' };
+  }
+  if (session.role && session.role !== 'Super Admin') {
+    const staff = serverAdminAuthStore.staffUsers.find((u) => u.id === session.userId);
+    if (!staff || staff.status === 'disabled') {
+      return { valid: false, reason: 'account_disabled' };
+    }
+    if (now >= session.absoluteExpiresAt) {
+      return { valid: false, reason: 'absolute_expired' };
+    }
+    if (now - session.lastActivityAt >= session.inactivityTimeoutMs) {
+      return { valid: false, reason: 'inactivity' };
+    }
+    return { valid: true, staff };
+  }
+  if (now >= session.absoluteExpiresAt) {
+    return { valid: false, reason: 'absolute_expired' };
+  }
+  if (now - session.lastActivityAt >= session.inactivityTimeoutMs) {
+    return { valid: false, reason: 'inactivity' };
+  }
+  return { valid: true };
+}
+
 function signAdminSessionToken(params: {
+  sessionId?: string;
   userId?: string;
   name?: string;
   email?: string;
   mobile?: string;
   role?: string;
   sessionVersion?: number;
-}): string {
+  keepSignedIn?: boolean;
+  maxExp?: number;
+}): { token: string; exp: number } {
+  const now = Date.now();
+  const rawExp = now + ADMIN_ACCESS_TOKEN_TTL_MS;
+  const exp = params.maxExp ? Math.min(rawExp, params.maxExp) : rawExp;
   const payload = {
+    typ: 'admin_access',
+    jti: crypto.randomBytes(16).toString('hex'),
+    sid: params.sessionId || '',
     uid: params.userId || 'admin-super-1',
     name: params.name || 'Aamir',
     email: params.email || 'myredmode@gmail.com',
     mobile: params.mobile || '7302797464',
     role: params.role || 'Super Admin',
     sv: params.sessionVersion ?? activeAdminSessionVersion,
-    iat: Date.now(),
-    exp: Date.now() + 7 * 24 * 60 * 60 * 1000,
+    ksi: Boolean(params.keepSignedIn),
+    iat: now,
+    exp,
   };
   const payloadB64 = Buffer.from(JSON.stringify(payload)).toString('base64url');
   const sig = crypto.createHmac('sha256', ADMIN_JWT_SECRET).update(payloadB64).digest('base64url');
-  return `${payloadB64}.${sig}`;
+  return { token: `${payloadB64}.${sig}`, exp };
 }
 
-function verifyAdminSessionToken(token?: string): any | null {
+function createAdminRefreshSession(params: {
+  userId: string;
+  name: string;
+  email: string;
+  mobile: string;
+  role: string;
+  permissions?: string[];
+  keepSignedIn: boolean;
+}) {
+  const now = Date.now();
+  const sessionId = `as_${crypto.randomBytes(16).toString('hex')}`;
+  const rawSecret = crypto.randomBytes(32).toString('hex');
+  const inactivityTimeoutMs = params.keepSignedIn
+    ? ADMIN_PERSISTENT_INACTIVITY_MS
+    : ADMIN_NORMAL_INACTIVITY_MS;
+  const absoluteLifetimeMs = params.keepSignedIn
+    ? ADMIN_PERSISTENT_ABSOLUTE_MS
+    : ADMIN_NORMAL_ABSOLUTE_MS;
+
+  const session: ServerAdminSession = {
+    id: sessionId,
+    familyId: `fam_${crypto.randomBytes(12).toString('hex')}`,
+    tokenHash: hashSessionSecret(rawSecret),
+    userId: params.userId,
+    name: params.name,
+    email: params.email,
+    mobile: params.mobile,
+    role: params.role,
+    permissions: params.permissions,
+    sessionVersion: activeAdminSessionVersion,
+    keepSignedIn: Boolean(params.keepSignedIn),
+    createdAt: now,
+    lastActivityAt: now,
+    inactivityTimeoutMs,
+    absoluteExpiresAt: now + absoluteLifetimeMs,
+  };
+
+  adminSessionsMap.set(session.id, session);
+  saveAdminSessionsStore(adminSessionsMap);
+
+  const signed = signAdminSessionToken({
+    sessionId: session.id,
+    userId: session.userId,
+    name: session.name,
+    email: session.email,
+    mobile: session.mobile,
+    role: session.role,
+    sessionVersion: session.sessionVersion,
+    keepSignedIn: session.keepSignedIn,
+    maxExp: session.absoluteExpiresAt,
+  });
+
+  return {
+    session,
+    refreshCookieValue: `${session.id}.${rawSecret}`,
+    accessToken: signed.token,
+    sessionMeta: getAdminSessionMeta(session, signed.exp),
+  };
+}
+
+function verifyAdminRefreshCookie(
+  rawCookieValue?: string,
+  options?: { rotate?: boolean; touchActivity?: boolean }
+): {
+  valid: boolean;
+  reason?: string;
+  session?: ServerAdminSession;
+  rotatedCookieValue?: string;
+  rotated?: boolean;
+  reuseDetected?: boolean;
+  staff?: ServerStaffAccount;
+} {
+  if (!rawCookieValue || typeof rawCookieValue !== 'string' || !rawCookieValue.includes('.')) {
+    return { valid: false, reason: 'token_invalidated' };
+  }
+  const dotIdx = rawCookieValue.indexOf('.');
+  const sessionId = rawCookieValue.slice(0, dotIdx).trim();
+  const rawSecret = rawCookieValue.slice(dotIdx + 1).trim();
+  if (!sessionId || !rawSecret) {
+    return { valid: false, reason: 'token_invalidated' };
+  }
+
+  const session = adminSessionsMap.get(sessionId);
+  const now = Date.now();
+  const check = validateAdminSessionRecord(session, now);
+  if (!check.valid || !session) {
+    if (session && !session.revokedAt && (check.reason === 'inactivity' || check.reason === 'absolute_expired')) {
+      session.revokedAt = now;
+      session.revokedReason = check.reason;
+      saveAdminSessionsStore(adminSessionsMap);
+    }
+    return { valid: false, reason: check.reason || 'token_invalidated' };
+  }
+
+  const incomingHash = hashSessionSecret(rawSecret);
+
+  if (timingSafeStringEqual(incomingHash, session.tokenHash)) {
+    if (options?.rotate) {
+      const nextSecret = crypto.randomBytes(32).toString('hex');
+      session.previousTokenHash = session.tokenHash;
+      session.previousTokenGraceUntil = now + ADMIN_REFRESH_GRACE_MS;
+      session.tokenHash = hashSessionSecret(nextSecret);
+      session.rotatedAt = now;
+      if (options.touchActivity !== false) {
+        session.lastActivityAt = now;
+      }
+      saveAdminSessionsStore(adminSessionsMap);
+      return {
+        valid: true,
+        session,
+        rotatedCookieValue: `${session.id}.${nextSecret}`,
+        rotated: true,
+        staff: check.staff,
+      };
+    }
+
+    if (options?.touchActivity && now - session.lastActivityAt >= 15_000) {
+      session.lastActivityAt = now;
+      saveAdminSessionsStore(adminSessionsMap);
+    }
+
+    return {
+      valid: true,
+      session,
+      rotated: false,
+      staff: check.staff,
+    };
+  }
+
+  // Check previous token hash (multi-tab grace window vs actual reuse attack)
+  if (session.previousTokenHash && timingSafeStringEqual(incomingHash, session.previousTokenHash)) {
+    if (session.previousTokenGraceUntil && now <= session.previousTokenGraceUntil) {
+      // Concurrent multi-tab refresh within grace window: allow without revoking or regressing cookie
+      if (options?.touchActivity && now - session.lastActivityAt >= 15_000) {
+        session.lastActivityAt = now;
+        saveAdminSessionsStore(adminSessionsMap);
+      }
+      return {
+        valid: true,
+        session,
+        rotated: false,
+        staff: check.staff,
+      };
+    }
+
+    // Outside grace window: refresh token reuse detected -> revoke entire session family immediately
+    session.revokedAt = now;
+    session.revokedReason = 'refresh_token_reuse';
+    saveAdminSessionsStore(adminSessionsMap);
+    return {
+      valid: false,
+      reason: 'token_invalidated',
+      reuseDetected: true,
+    };
+  }
+
+  return { valid: false, reason: 'token_invalidated' };
+}
+
+function revokeAllAdminSessionsExcept(keepSessionId?: string, reason = 'revoked_other_device'): void {
+  const now = Date.now();
+  let changed = false;
+  for (const session of adminSessionsMap.values()) {
+    if (keepSessionId && session.id === keepSessionId) continue;
+    if (!session.revokedAt) {
+      session.revokedAt = now;
+      session.revokedReason = reason;
+      changed = true;
+    }
+  }
+  if (changed) {
+    saveAdminSessionsStore(adminSessionsMap);
+  }
+}
+
+function revokeAdminSessionsForUser(userId: string, reason = 'account_disabled'): void {
+  const now = Date.now();
+  let changed = false;
+  for (const session of adminSessionsMap.values()) {
+    if (session.userId === userId && !session.revokedAt) {
+      session.revokedAt = now;
+      session.revokedReason = reason;
+      changed = true;
+    }
+  }
+  if (changed) {
+    saveAdminSessionsStore(adminSessionsMap);
+  }
+}
+
+function verifyAdminSessionToken(
+  token?: string,
+  options?: { touchActivity?: boolean }
+): { payload: any; session?: ServerAdminSession } | null {
   if (!token || typeof token !== 'string' || !token.includes('.')) return null;
   const [payloadB64, sig] = token.split('.');
   if (!payloadB64 || !sig) return null;
@@ -100,44 +629,173 @@ function verifyAdminSessionToken(token?: string): any | null {
   }
   try {
     const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf-8'));
-    if (!payload || Date.now() > Number(payload.exp)) return null;
+    if (!payload || payload.typ === 'customer_otp_session') return null;
+    const now = Date.now();
+    if (now > Number(payload.exp)) return null;
     if (Number(payload.sv) < activeAdminSessionVersion) return null;
-    return payload;
+    if (payload.jti && revokedAdminTokenIds.has(String(payload.jti))) return null;
+
+    // Enforce backend session revocation, inactivity timeout, and absolute expiration
+    if (payload.sid) {
+      const session = adminSessionsMap.get(String(payload.sid));
+      const check = validateAdminSessionRecord(session, now);
+      if (!check.valid || !session) return null;
+      if (options?.touchActivity && now - session.lastActivityAt >= 30_000) {
+        session.lastActivityAt = now;
+        saveAdminSessionsStore(adminSessionsMap);
+      }
+      return { payload, session };
+    }
+
+    // Legacy tokens without sid (if any): still verify staff status
+    if (payload.role && payload.role !== 'Super Admin') {
+      const staff = serverAdminAuthStore.staffUsers.find((u) => u.id === payload.uid);
+      if (!staff || staff.status === 'disabled') return null;
+    }
+    return { payload };
   } catch {
     return null;
   }
 }
 
-function extractVerifiedAdminFromRequest(req: Request): any | null {
+function extractVerifiedAdminFromRequest(
+  req: Request,
+  options?: { touchActivity?: boolean }
+): any | null {
+  const touchActivity = options?.touchActivity !== false;
   const authHeader = (req.headers['authorization'] || req.headers['Authorization'] || '') as string;
   if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
-    const verified = verifyAdminSessionToken(authHeader.slice(7).trim());
+    const verified = verifyAdminSessionToken(authHeader.slice(7).trim(), { touchActivity });
+    if (verified) return verified.payload;
+  }
+
+  const cookies = parseCookiesHeader(req.headers.cookie || '');
+
+  // Primary HttpOnly persistent/session refresh cookie fallback (protected by CSRF check on mutations)
+  if (cookies.redmode_admin_refresh) {
+    if (!verifyCsrfOriginOrHeader(req)) return null;
+    const res = verifyAdminRefreshCookie(cookies.redmode_admin_refresh, {
+      rotate: false,
+      touchActivity,
+    });
+    if (res.valid && res.session) {
+      const s = res.session;
+      return {
+        sid: s.id,
+        uid: s.userId,
+        name: s.name,
+        email: s.email,
+        mobile: s.mobile,
+        role: s.role,
+        sv: s.sessionVersion,
+        ksi: s.keepSignedIn,
+        session: s,
+      };
+    }
+  }
+
+  // Legacy cookie fallback for seamless upgrade
+  if (cookies.redmode_admin_session) {
+    if (!verifyCsrfOriginOrHeader(req)) return null;
+    const verified = verifyAdminSessionToken(cookies.redmode_admin_session, { touchActivity });
+    if (verified) return verified.payload;
+  }
+  return null;
+}
+
+function signCustomerSessionToken(mobile: string): string {
+  const payload = {
+    jti: crypto.randomBytes(16).toString('hex'),
+    sub: mobile,
+    typ: 'customer_otp_session',
+    iat: Date.now(),
+    exp: Date.now() + 30 * 24 * 60 * 60 * 1000,
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', CUSTOMER_SESSION_SECRET)
+    .update(payloadB64)
+    .digest('base64url');
+  return `${payloadB64}.${sig}`;
+}
+
+function verifyCustomerSessionToken(token?: string): { mobile: string; jti?: string; exp?: number } | null {
+  if (!token || typeof token !== 'string' || !token.includes('.')) return null;
+  const [payloadB64, sig] = token.split('.');
+  if (!payloadB64 || !sig) return null;
+
+  const expectedSig = crypto
+    .createHmac('sha256', CUSTOMER_SESSION_SECRET)
+    .update(payloadB64)
+    .digest('base64url');
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return null;
+  }
+  try {
+    const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf-8'));
+    if (
+      !payload ||
+      payload.typ !== 'customer_otp_session' ||
+      !payload.sub ||
+      Date.now() > Number(payload.exp)
+    ) {
+      return null;
+    }
+    if (payload.jti && revokedCustomerTokenIds.has(String(payload.jti))) return null;
+    return {
+      mobile: String(payload.sub),
+      jti: payload.jti ? String(payload.jti) : undefined,
+      exp: Number(payload.exp),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function extractVerifiedCustomerFromRequest(req: Request): { mobile: string; jti?: string; exp?: number } | null {
+  const authHeader = (req.headers['authorization'] || req.headers['Authorization'] || '') as string;
+  if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+    const verified = verifyCustomerSessionToken(authHeader.slice(7).trim());
     if (verified) return verified;
   }
   const cookies = parseCookiesHeader(req.headers.cookie || '');
-  if (cookies.redmode_admin_session) {
-    const verified = verifyAdminSessionToken(cookies.redmode_admin_session);
+  if (cookies.redmode_customer_session) {
+    if (!verifyCsrfOriginOrHeader(req)) return null;
+    const verified = verifyCustomerSessionToken(cookies.redmode_customer_session);
     if (verified) return verified;
   }
   return null;
 }
 
+// Single-use OTP replay & brute-force tracking keyed by unique challengeId (jti)
+const consumedOtpChallengeIds = new Map<string, number>();
+const otpChallengeAttempts = new Map<string, { attempts: number; expiresAt: number }>();
+
+function hashOtpCode(challengeId: string, mobile: string, otp: string, expiresAt: number, purpose: string): string {
+  return crypto
+    .createHmac('sha256', OTP_SECRET)
+    .update(`${challengeId}:${mobile}:${otp}:${expiresAt}:${purpose}`)
+    .digest('hex');
+}
+
 function createSignedOtpChallengeToken(params: {
+  challengeId: string;
   mobile: string;
   otp: string;
   expiresAt: number;
   purpose: string;
   sessionId?: string;
 }): string {
+  const purposeNorm = params.purpose || 'customer';
   const payloadObj = {
+    jti: params.challengeId,
     m: params.mobile,
     e: params.expiresAt,
-    p: params.purpose || 'customer',
+    p: purposeNorm,
     s: params.sessionId || '',
-    h: crypto
-      .createHmac('sha256', OTP_SECRET)
-      .update(`${params.mobile}:${params.otp}:${params.expiresAt}:${params.purpose || 'customer'}`)
-      .digest('hex'),
+    h: hashOtpCode(params.challengeId, params.mobile, params.otp, params.expiresAt, purposeNorm),
   };
   const payloadB64 = Buffer.from(JSON.stringify(payloadObj)).toString('base64url');
   const sig = crypto.createHmac('sha256', OTP_SECRET).update(payloadB64).digest('base64url');
@@ -149,9 +807,9 @@ function verifySignedOtpChallengeToken(
   mobile: string,
   otp: string,
   purpose = 'customer'
-): { valid: boolean; reason?: string; sessionId?: string } {
+): { valid: boolean; locked?: boolean; attemptsRemaining?: number; challengeId?: string; reason?: string; sessionId?: string } {
   if (!token || typeof token !== 'string' || !token.includes('.')) {
-    return { valid: false, reason: 'Missing or expired OTP verification session.' };
+    return { valid: false, reason: 'Missing OTP verification session. Please request a new OTP from this device.' };
   }
   const [payloadB64, sig] = token.split('.');
   if (!payloadB64 || !sig) {
@@ -169,22 +827,57 @@ function verifySignedOtpChallengeToken(
   } catch {
     return { valid: false, reason: 'Corrupted OTP verification token.' };
   }
-  if (!payload || payload.m !== mobile) {
-    return { valid: false, reason: 'Mobile number mismatch for this OTP session.' };
+  const jti = String(payload?.jti || '');
+  if (!jti || !payload || payload.m !== mobile) {
+    return { valid: false, reason: 'This OTP belongs to a different mobile number or session.' };
+  }
+  if (String(payload.p || '') !== String(purpose)) {
+    return { valid: false, reason: 'OTP purpose mismatch. Please request a new OTP.' };
+  }
+  if (consumedOtpChallengeIds.has(jti)) {
+    return { valid: false, locked: true, reason: 'This OTP has already been used or invalidated. Please request a new OTP.' };
   }
   if (Date.now() > Number(payload.e)) {
     return { valid: false, reason: 'OTP has expired. Please request a new OTP.' };
   }
-  const expectedHmac = crypto
-    .createHmac('sha256', OTP_SECRET)
-    .update(`${mobile}:${otp}:${payload.e}:${payload.p || purpose || 'customer'}`)
-    .digest('hex');
+
+  const attemptRec = otpChallengeAttempts.get(jti) || { attempts: 0, expiresAt: Number(payload.e) };
+  if (attemptRec.attempts >= 5) {
+    consumedOtpChallengeIds.set(jti, Number(payload.e));
+    otpChallengeAttempts.delete(jti);
+    return { valid: false, locked: true, reason: 'Too many incorrect attempts. Please request a new OTP.' };
+  }
+
+  const expectedHmac = hashOtpCode(jti, mobile, otp, Number(payload.e), String(payload.p));
   const hBuf = Buffer.from(String(payload.h || ''), 'hex');
   const expectedHmacBuf = Buffer.from(expectedHmac, 'hex');
   if (hBuf.length === expectedHmacBuf.length && crypto.timingSafeEqual(hBuf, expectedHmacBuf)) {
-    return { valid: true, sessionId: payload.s || '' };
+    // Mark single-use challenge immediately consumed so replay is impossible
+    consumedOtpChallengeIds.set(jti, Number(payload.e));
+    otpChallengeAttempts.delete(jti);
+    return { valid: true, challengeId: jti, sessionId: payload.s || '' };
   }
-  return { valid: false, reason: 'Invalid OTP code.', sessionId: payload.s || '' };
+
+  attemptRec.attempts += 1;
+  if (attemptRec.attempts >= 5) {
+    consumedOtpChallengeIds.set(jti, Number(payload.e));
+    otpChallengeAttempts.delete(jti);
+    return {
+      valid: false,
+      locked: true,
+      attemptsRemaining: 0,
+      challengeId: jti,
+      reason: 'Too many incorrect attempts. This OTP has been locked — please request a new OTP.',
+    };
+  }
+  otpChallengeAttempts.set(jti, attemptRec);
+  return {
+    valid: false,
+    attemptsRemaining: 5 - attemptRec.attempts,
+    challengeId: jti,
+    reason: `Invalid OTP code. Please enter the correct 6-digit code (${5 - attemptRec.attempts} attempts remaining).`,
+    sessionId: payload.s || '',
+  };
 }
 
 const SERVER_CODE128_PATTERNS: readonly string[] = [
@@ -520,6 +1213,7 @@ function buildDelhiveryThermalLabelHtml(params: {
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   
   // Port binding:
   // - Standalone Production Google Cloud Run (Docker sets REDMODE_STANDALONE_CLOUD_RUN=true): honor Cloud Run's PORT (8080).
@@ -557,6 +1251,44 @@ async function startServer() {
   );
   app.use(express.urlencoded({ extended: true, limit: '25mb' }));
 
+  // Lightweight security headers (iframe-compatible; omits X-Frame-Options)
+  app.use((_req: Request, res: Response, next: express.NextFunction) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    next();
+  });
+
+  // RedMode RBAC Authorization Middlewares (Server-Verified Session Token)
+  const requireSuperAdmin = (req: Request, res: Response, next: express.NextFunction) => {
+    const verified = extractVerifiedAdminFromRequest(req);
+    if (!verified || verified.role !== 'Super Admin') {
+      return res.status(verified ? 403 : 401).json({
+        success: false,
+        error: verified ? 'FORBIDDEN_SUPER_ADMIN_ONLY' : 'UNAUTHORIZED_ADMIN_SESSION',
+        message: verified
+          ? 'Access Denied: Only Super Admin can perform this action.'
+          : 'Access Denied: Valid administrator session token is required.',
+      });
+    }
+    (req as any).adminUser = verified;
+    next();
+  };
+
+  const requireStaffOrAdmin = (req: Request, res: Response, next: express.NextFunction) => {
+    const allowedRoles = ['Super Admin', 'Listing Admin', 'Label Admin', 'Listing + Label Admin'];
+    const verified = extractVerifiedAdminFromRequest(req);
+    if (!verified || !allowedRoles.includes(verified.role)) {
+      return res.status(401).json({
+        success: false,
+        error: 'UNAUTHORIZED_ADMIN_SESSION',
+        message: 'Access Denied: Valid administrator or staff session token required.',
+      });
+    }
+    (req as any).adminUser = verified;
+    next();
+  };
+
   // Ensure public/uploads directory exists and is statically served
   const uploadsDir = path.join(__dirname, 'public', 'uploads');
   if (!fs.existsSync(uploadsDir)) {
@@ -566,8 +1298,8 @@ async function startServer() {
   }
   app.use('/uploads', express.static(uploadsDir));
 
-  // Permanent Product Image Upload Endpoint
-  app.post('/api/upload', (req: Request, res: Response) => {
+  // Permanent Product Image Upload Endpoint (Admin/Staff Only)
+  app.post('/api/upload', requireStaffOrAdmin, (req: Request, res: Response) => {
     try {
       const { image } = req.body;
       if (!image || typeof image !== 'string') {
@@ -608,23 +1340,94 @@ async function startServer() {
     res.status(200).send('OK');
   });
 
-  // RedMode RBAC Authorization Middlewares (Server-Verified Session Token)
-  const requireSuperAdmin = (req: Request, res: Response, next: express.NextFunction) => {
-    const verified = extractVerifiedAdminFromRequest(req);
-    const allowedRoles = ['Super Admin', 'Listing Admin', 'Listing + Label Admin', 'Label Admin'];
-    if (!verified || !allowedRoles.includes(verified.role)) {
-      return res.status(401).json({
-        success: false,
-        error: 'UNAUTHORIZED_ADMIN_SESSION',
-        message: 'Access Denied: Valid administrator session token is required.',
-      });
+  // Brute-force login rate limiter (max 10 failed attempts per 15 minutes per IP and per username)
+  const adminLoginAttempts: Record<string, { count: number; resetAt: number }> = {};
+
+  const recordFailedAdminAttempt = (key: string, now: number) => {
+    const rec = adminLoginAttempts[key];
+    if (!rec || now >= rec.resetAt) {
+      adminLoginAttempts[key] = { count: 1, resetAt: now + 15 * 60 * 1000 };
+    } else {
+      rec.count += 1;
     }
-    (req as any).adminUser = verified;
-    next();
   };
 
-  // Brute-force login rate limiter (max 10 failed attempts per 15 minutes per IP)
-  const adminLoginAttempts: Record<string, { count: number; resetAt: number }> = {};
+  // First-Run Setup Check (Allows setting initial Super Admin password when ADMIN_MASTER_PASSWORD env is unset)
+  app.get('/api/admin/auth-status', (_req: Request, res: Response) => {
+    const envPasswordConfigured = Boolean((process.env.ADMIN_MASTER_PASSWORD || '').trim());
+    const claimedHashExists = Boolean(serverAdminAuthStore.superAdminPasswordHash);
+    return res.json({
+      success: true,
+      envPasswordConfigured,
+      needsInitialSetup: !envPasswordConfigured && !claimedHashExists,
+    });
+  });
+
+  // One-Time First-Run Super Admin Password Setup (Atomically locks once claimed or when env secret is set)
+  app.post('/api/admin/setup-password', (req: Request, res: Response) => {
+    const envPasswordConfigured = Boolean((process.env.ADMIN_MASTER_PASSWORD || '').trim());
+    if (envPasswordConfigured || serverAdminAuthStore.superAdminPasswordHash) {
+      return res.status(403).json({
+        success: false,
+        message: 'Super Admin password has already been configured. Please sign in normally.',
+      });
+    }
+
+    const { password = '', confirmPassword = '', trustDevice = true } = req.body || {};
+    const trimmedPass = String(password).trim();
+    const trimmedConfirm = String(confirmPassword).trim();
+
+    if (trimmedPass.length < 8) {
+      return res.status(400).json({
+        success: false,
+        message: 'Initial Super Admin password must be at least 8 characters long.',
+      });
+    }
+    if (trimmedConfirm && trimmedPass !== trimmedConfirm) {
+      return res.status(400).json({
+        success: false,
+        message: 'Passwords do not match.',
+      });
+    }
+
+    serverAdminAuthStore.superAdminPasswordHash = hashPasswordScrypt(trimmedPass);
+    activeAdminSessionVersion += 1;
+    serverAdminAuthStore.sessionVersion = activeAdminSessionVersion;
+    saveAdminAuthStore(serverAdminAuthStore);
+
+    const keepSignedIn = Boolean(trustDevice);
+    const created = createAdminRefreshSession({
+      userId: 'admin-super-1',
+      name: 'Aamir',
+      email: 'myredmode@gmail.com',
+      mobile: '+91 73027 97464',
+      role: 'Super Admin',
+      keepSignedIn,
+    });
+
+    setAdminRefreshCookies(
+      req,
+      res,
+      created.refreshCookieValue,
+      keepSignedIn,
+      created.session.absoluteExpiresAt
+    );
+    return res.json({
+      success: true,
+      token: created.accessToken,
+      session: created.sessionMeta,
+      sessionVersion: activeAdminSessionVersion,
+      user: {
+        id: 'admin-super-1',
+        name: 'Aamir',
+        email: 'myredmode@gmail.com',
+        mobile: '+91 73027 97464',
+        role: 'Super Admin',
+        status: 'active',
+      },
+      message: 'Super Admin password set securely on server.',
+    });
+  });
 
   // Admin Login, Session Verification, Logout All Devices & Password Update Endpoints
   app.post('/api/admin/login', (req: Request, res: Response) => {
@@ -633,16 +1436,18 @@ async function startServer() {
         .split(',')[0]
         .trim();
     const now = Date.now();
-    const rateRecord = adminLoginAttempts[clientIp];
-    if (rateRecord && now < rateRecord.resetAt && rateRecord.count >= 10) {
-      const waitMin = Math.max(1, Math.ceil((rateRecord.resetAt - now) / 60000));
+    const ipRateRecord = adminLoginAttempts[`ip:${clientIp}`];
+    if (ipRateRecord && now < ipRateRecord.resetAt && ipRateRecord.count >= 10) {
+      const waitMin = Math.max(1, Math.ceil((ipRateRecord.resetAt - now) / 60000));
       return res.status(429).json({
         success: false,
         message: `Too many failed login attempts. Please wait ${waitMin} minute(s) and try again.`,
       });
     }
 
-    const { username = '', password = '', staffUsers = [] } = req.body || {};
+    // Strictly ignore any client-supplied staffUsers array; authenticate ONLY against server-side credentials
+    const { username = '', password = '', trustDevice = false, keepSignedIn: keepSignedInFlag } = req.body || {};
+    const keepSignedIn = Boolean(keepSignedInFlag ?? trustDevice);
 
     const normalizedUser = String(username).trim().toLowerCase();
     const cleanDigits = String(username).replace(/\D/g, '');
@@ -650,6 +1455,16 @@ async function startServer() {
 
     if (!normalizedUser || !trimmedPass) {
       return res.status(400).json({ success: false, message: 'Admin username and password are required.' });
+    }
+
+    const userRateKey = `user:${normalizedUser}`;
+    const userRateRecord = adminLoginAttempts[userRateKey];
+    if (userRateRecord && now < userRateRecord.resetAt && userRateRecord.count >= 10) {
+      const waitMin = Math.max(1, Math.ceil((userRateRecord.resetAt - now) / 60000));
+      return res.status(429).json({
+        success: false,
+        message: `Account temporarily locked due to failed login attempts. Please wait ${waitMin} minute(s).`,
+      });
     }
 
     const masterUsername = (process.env.ADMIN_MASTER_USERNAME || 'admin').trim().toLowerCase();
@@ -663,32 +1478,44 @@ async function startServer() {
       normalizedUser === 'admin@redmode.in' ||
       (cleanDigits.length >= 10 && cleanDigits.slice(-10) === '7302797464');
 
+    if (isSuperUserMatch && !masterPassword && !serverAdminAuthStore.superAdminPasswordHash) {
+      return res.status(428).json({
+        success: false,
+        needsInitialSetup: true,
+        message: 'Initial Super Admin password has not been configured yet. Please complete first-time password setup.',
+      });
+    }
+
     let isSuperPassValid = false;
-    if (customAdminPasswordHash) {
-      isSuperPassValid = hashAdminPassword(trimmedPass) === customAdminPasswordHash;
-    } else if (masterPassword) {
-      isSuperPassValid = trimmedPass === masterPassword;
-    } else {
-      isSuperPassValid = trimmedPass === 'RedMode@100';
+    if (masterPassword) {
+      // Configured environment secret always takes precedence over claimed fallback hash
+      isSuperPassValid = timingSafeStringEqual(trimmedPass, masterPassword);
+    } else if (serverAdminAuthStore.superAdminPasswordHash) {
+      isSuperPassValid = verifyPasswordScrypt(trimmedPass, serverAdminAuthStore.superAdminPasswordHash);
     }
 
     if (isSuperUserMatch && isSuperPassValid) {
-      delete adminLoginAttempts[clientIp];
-      const token = signAdminSessionToken({
+      delete adminLoginAttempts[`ip:${clientIp}`];
+      delete adminLoginAttempts[userRateKey];
+      const created = createAdminRefreshSession({
         userId: 'admin-super-1',
         name: 'Aamir',
         email: 'myredmode@gmail.com',
-        mobile: '7302797464',
+        mobile: '+91 73027 97464',
         role: 'Super Admin',
-        sessionVersion: activeAdminSessionVersion,
+        keepSignedIn,
       });
-      res.setHeader(
-        'Set-Cookie',
-        `redmode_admin_session=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${7 * 24 * 3600}`
+      setAdminRefreshCookies(
+        req,
+        res,
+        created.refreshCookieValue,
+        keepSignedIn,
+        created.session.absoluteExpiresAt
       );
       return res.json({
         success: true,
-        token,
+        token: created.accessToken,
+        session: created.sessionMeta,
         sessionVersion: activeAdminSessionVersion,
         user: {
           id: 'admin-super-1',
@@ -702,62 +1529,64 @@ async function startServer() {
       });
     }
 
-    if (Array.isArray(staffUsers)) {
-      const staffMatch = staffUsers.find(
-        (u: any) =>
-          u &&
-          u.role !== 'Super Admin' &&
-          (String(u.name || '').trim().toLowerCase() === normalizedUser ||
-            String(u.email || '').trim().toLowerCase() === normalizedUser ||
-            String(u.id || '').trim().toLowerCase() === normalizedUser ||
-            (u.mobile &&
-              cleanDigits.length >= 10 &&
-              String(u.mobile).replace(/\D/g, '').slice(-10) === cleanDigits.slice(-10)))
-      );
+    // Authenticate staff accounts strictly against server-side scrypt-hashed staff store
+    const staffMatch = serverAdminAuthStore.staffUsers.find(
+      (u) =>
+        u &&
+        (String(u.name || '').trim().toLowerCase() === normalizedUser ||
+          String(u.email || '').trim().toLowerCase() === normalizedUser ||
+          String(u.id || '').trim().toLowerCase() === normalizedUser ||
+          (u.mobile &&
+            cleanDigits.length >= 10 &&
+            String(u.mobile).replace(/\D/g, '').slice(-10) === cleanDigits.slice(-10)))
+    );
 
-      if (staffMatch && staffMatch.password && trimmedPass === String(staffMatch.password)) {
-        if (staffMatch.status === 'disabled') {
-          return res.status(403).json({
-            success: false,
-            message: 'Your staff account has been deactivated. Please contact Super Admin.',
-          });
-        }
-        delete adminLoginAttempts[clientIp];
-        const token = signAdminSessionToken({
-          userId: staffMatch.id,
+    if (staffMatch && verifyPasswordScrypt(trimmedPass, staffMatch.passwordHash)) {
+      if (staffMatch.status === 'disabled') {
+        return res.status(403).json({
+          success: false,
+          message: 'Your staff account has been deactivated. Please contact Super Admin.',
+        });
+      }
+      delete adminLoginAttempts[`ip:${clientIp}`];
+      delete adminLoginAttempts[userRateKey];
+      const created = createAdminRefreshSession({
+        userId: staffMatch.id,
+        name: staffMatch.name,
+        email: staffMatch.email,
+        mobile: staffMatch.mobile,
+        role: staffMatch.role,
+        permissions: staffMatch.permissions,
+        keepSignedIn,
+      });
+      setAdminRefreshCookies(
+        req,
+        res,
+        created.refreshCookieValue,
+        keepSignedIn,
+        created.session.absoluteExpiresAt
+      );
+      return res.json({
+        success: true,
+        token: created.accessToken,
+        session: created.sessionMeta,
+        sessionVersion: activeAdminSessionVersion,
+        user: {
+          id: staffMatch.id,
           name: staffMatch.name,
           email: staffMatch.email,
           mobile: staffMatch.mobile,
           role: staffMatch.role,
-          sessionVersion: activeAdminSessionVersion,
-        });
-        res.setHeader(
-          'Set-Cookie',
-          `redmode_admin_session=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${7 * 24 * 3600}`
-        );
-        return res.json({
-          success: true,
-          token,
-          sessionVersion: activeAdminSessionVersion,
-          user: {
-            id: staffMatch.id,
-            name: staffMatch.name,
-            email: staffMatch.email,
-            mobile: staffMatch.mobile,
-            role: staffMatch.role,
-            status: 'active',
-          },
-          message: `Authenticated as ${staffMatch.name} (${staffMatch.role}).`,
-        });
-      }
+          status: staffMatch.status,
+          permissions: staffMatch.permissions,
+        },
+        message: `Authenticated as ${staffMatch.name} (${staffMatch.role}).`,
+      });
     }
 
-    // Record failed attempt for rate limiting
-    if (!rateRecord || now >= rateRecord.resetAt) {
-      adminLoginAttempts[clientIp] = { count: 1, resetAt: now + 15 * 60 * 1000 };
-    } else {
-      rateRecord.count += 1;
-    }
+    // Record failed attempts for rate limiting
+    recordFailedAdminAttempt(`ip:${clientIp}`, now);
+    recordFailedAdminAttempt(userRateKey, now);
 
     return res.status(401).json({
       success: false,
@@ -765,48 +1594,218 @@ async function startServer() {
     });
   });
 
-  app.get('/api/admin/verify-session', (req: Request, res: Response) => {
-    const verified = extractVerifiedAdminFromRequest(req);
-    if (!verified) {
-      return res.status(401).json({
+  // Dedicated Refresh Endpoint: validates & rotates HttpOnly refresh cookie, issues short-lived access token
+  app.post('/api/admin/refresh', (req: Request, res: Response) => {
+    if (!verifyCsrfOriginOrHeader(req)) {
+      return res.status(403).json({
         success: false,
         authenticated: false,
-        message: 'Admin session expired or invalid.',
+        reason: 'csrf_rejected',
+        message: 'Cross-site refresh request rejected.',
       });
     }
-    return res.json({
-      success: true,
-      authenticated: true,
-      sessionVersion: activeAdminSessionVersion,
-      user: {
-        id: verified.uid,
-        name: verified.name,
-        email: verified.email,
-        mobile: verified.mobile,
-        role: verified.role,
-        status: 'active',
-      },
+
+    const cookies = parseCookiesHeader(req.headers.cookie || '');
+    const touchActivity = req.body?.active !== false;
+
+    if (cookies.redmode_admin_refresh) {
+      const result = verifyAdminRefreshCookie(cookies.redmode_admin_refresh, {
+        rotate: true,
+        touchActivity,
+      });
+
+      if (!result.valid || !result.session) {
+        clearAdminAuthCookies(req, res);
+        return res.status(401).json({
+          success: false,
+          authenticated: false,
+          reason: result.reason || 'token_invalidated',
+          reuseDetected: Boolean(result.reuseDetected),
+          message:
+            result.reason === 'inactivity'
+              ? 'Admin session expired due to inactivity.'
+              : result.reason === 'absolute_expired'
+              ? 'Admin session reached its maximum lifetime. Please sign in again.'
+              : 'Admin session expired or revoked.',
+        });
+      }
+
+      const session = result.session;
+      if (result.rotated && result.rotatedCookieValue) {
+        setAdminRefreshCookies(
+          req,
+          res,
+          result.rotatedCookieValue,
+          session.keepSignedIn,
+          session.absoluteExpiresAt
+        );
+      }
+
+      const signed = signAdminSessionToken({
+        sessionId: session.id,
+        userId: session.userId,
+        name: session.name,
+        email: session.email,
+        mobile: session.mobile,
+        role: session.role,
+        sessionVersion: session.sessionVersion,
+        keepSignedIn: session.keepSignedIn,
+        maxExp: session.absoluteExpiresAt,
+      });
+
+      const resolvedPermissions =
+        session.role === 'Super Admin'
+          ? undefined
+          : result.staff?.permissions ?? session.permissions;
+
+      return res.json({
+        success: true,
+        authenticated: true,
+        token: signed.token,
+        session: getAdminSessionMeta(session, signed.exp),
+        sessionVersion: activeAdminSessionVersion,
+        user: {
+          id: session.userId,
+          name: result.staff?.name || session.name,
+          email: result.staff?.email || session.email,
+          mobile: result.staff?.mobile || session.mobile,
+          role: result.staff?.role || session.role,
+          status: 'active',
+          permissions: resolvedPermissions,
+        },
+      });
+    }
+
+    return res.status(401).json({
+      success: false,
+      authenticated: false,
+      reason: 'token_invalidated',
+      message: 'No active refresh session found.',
+    });
+  });
+
+  // Read-only Session Verification Endpoint (does NOT extend inactivity timer on passive checks)
+  app.get('/api/admin/verify-session', (req: Request, res: Response) => {
+    const cookies = parseCookiesHeader(req.headers.cookie || '');
+    const authHeader = (req.headers['authorization'] || req.headers['Authorization'] || '') as string;
+
+    // 1. Check Bearer access token first (without resetting inactivity)
+    if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+      const verified = verifyAdminSessionToken(authHeader.slice(7).trim(), { touchActivity: false });
+      if (verified) {
+        const { payload, session } = verified;
+        const staff =
+          payload.role !== 'Super Admin'
+            ? serverAdminAuthStore.staffUsers.find((u) => u.id === payload.uid)
+            : undefined;
+        return res.json({
+          success: true,
+          authenticated: true,
+          token: authHeader.slice(7).trim(),
+          session: session ? getAdminSessionMeta(session, Number(payload.exp)) : undefined,
+          sessionVersion: activeAdminSessionVersion,
+          user: {
+            id: payload.uid,
+            name: staff?.name || payload.name,
+            email: staff?.email || payload.email,
+            mobile: staff?.mobile || payload.mobile,
+            role: staff?.role || payload.role,
+            status: 'active',
+            permissions: staff?.permissions,
+          },
+        });
+      }
+    }
+
+    // 2. Fallback to HttpOnly refresh cookie (survives page refresh, new tab, browser restart & server restart)
+    if (cookies.redmode_admin_refresh) {
+      const result = verifyAdminRefreshCookie(cookies.redmode_admin_refresh, {
+        rotate: false,
+        touchActivity: false,
+      });
+      if (!result.valid || !result.session) {
+        clearAdminAuthCookies(req, res);
+        return res.status(401).json({
+          success: false,
+          authenticated: false,
+          reason: result.reason || 'token_invalidated',
+          message:
+            result.reason === 'inactivity'
+              ? 'Admin session expired due to inactivity.'
+              : result.reason === 'absolute_expired'
+              ? 'Admin session reached its maximum lifetime.'
+              : 'Admin session expired or invalid.',
+        });
+      }
+
+      const session = result.session;
+      const signed = signAdminSessionToken({
+        sessionId: session.id,
+        userId: session.userId,
+        name: session.name,
+        email: session.email,
+        mobile: session.mobile,
+        role: session.role,
+        sessionVersion: session.sessionVersion,
+        keepSignedIn: session.keepSignedIn,
+        maxExp: session.absoluteExpiresAt,
+      });
+
+      return res.json({
+        success: true,
+        authenticated: true,
+        token: signed.token,
+        session: getAdminSessionMeta(session, signed.exp),
+        sessionVersion: activeAdminSessionVersion,
+        user: {
+          id: session.userId,
+          name: result.staff?.name || session.name,
+          email: result.staff?.email || session.email,
+          mobile: result.staff?.mobile || session.mobile,
+          role: result.staff?.role || session.role,
+          status: 'active',
+          permissions: result.staff?.permissions ?? session.permissions,
+        },
+      });
+    }
+
+    return res.status(401).json({
+      success: false,
+      authenticated: false,
+      reason: 'token_invalidated',
+      message: 'Admin session expired or invalid.',
     });
   });
 
   app.post('/api/admin/logout-all-devices', requireSuperAdmin, (req: Request, res: Response) => {
     const verified = (req as any).adminUser;
     activeAdminSessionVersion += 1;
-    const newToken = signAdminSessionToken({
-      userId: verified?.uid,
-      name: verified?.name,
-      email: verified?.email,
-      mobile: verified?.mobile,
-      role: verified?.role,
-      sessionVersion: activeAdminSessionVersion,
+    serverAdminAuthStore.sessionVersion = activeAdminSessionVersion;
+    saveAdminAuthStore(serverAdminAuthStore);
+
+    // Revoke all other sessions in store, then issue a fresh session for the current device
+    const currentKeepSignedIn = Boolean(verified?.ksi ?? true);
+    revokeAllAdminSessionsExcept(undefined, 'revoked_other_device');
+
+    const created = createAdminRefreshSession({
+      userId: verified?.uid || 'admin-super-1',
+      name: verified?.name || 'Aamir',
+      email: verified?.email || 'myredmode@gmail.com',
+      mobile: verified?.mobile || '+91 73027 97464',
+      role: verified?.role || 'Super Admin',
+      keepSignedIn: currentKeepSignedIn,
     });
-    res.setHeader(
-      'Set-Cookie',
-      `redmode_admin_session=${encodeURIComponent(newToken)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${7 * 24 * 3600}`
+    setAdminRefreshCookies(
+      req,
+      res,
+      created.refreshCookieValue,
+      currentKeepSignedIn,
+      created.session.absoluteExpiresAt
     );
     return res.json({
       success: true,
-      token: newToken,
+      token: created.accessToken,
+      session: created.sessionMeta,
       sessionVersion: activeAdminSessionVersion,
       message: 'All other active device sessions have been invalidated.',
     });
@@ -815,19 +1814,21 @@ async function startServer() {
   app.post('/api/admin/change-password', requireSuperAdmin, (req: Request, res: Response) => {
     const verified = (req as any).adminUser;
     const { currentPassword, newPassword } = req.body || {};
-    if (!newPassword || String(newPassword).trim().length < 6) {
+    const trimmedNew = String(newPassword || '').trim();
+    if (trimmedNew.length < 8) {
       return res.status(400).json({
         success: false,
-        message: 'New password must be at least 6 characters long.',
+        message: 'New password must be at least 8 characters long.',
       });
     }
     const masterPassword = (process.env.ADMIN_MASTER_PASSWORD || '').trim();
     const trimmedCurrent = String(currentPassword || '').trim();
-    const isCurrentValid = customAdminPasswordHash
-      ? hashAdminPassword(trimmedCurrent) === customAdminPasswordHash
-      : masterPassword
-      ? trimmedCurrent === masterPassword
-      : trimmedCurrent === 'RedMode@100';
+    let isCurrentValid = false;
+    if (masterPassword) {
+      isCurrentValid = timingSafeStringEqual(trimmedCurrent, masterPassword);
+    } else if (serverAdminAuthStore.superAdminPasswordHash) {
+      isCurrentValid = verifyPasswordScrypt(trimmedCurrent, serverAdminAuthStore.superAdminPasswordHash);
+    }
 
     if (!isCurrentValid) {
       return res.status(401).json({
@@ -836,31 +1837,168 @@ async function startServer() {
       });
     }
 
-    customAdminPasswordHash = hashAdminPassword(String(newPassword).trim());
+    if (masterPassword) {
+      return res.status(400).json({
+        success: false,
+        message: 'Super Admin password is managed via the ADMIN_MASTER_PASSWORD server secret. Update it in your environment secrets to rotate it.',
+      });
+    }
+
+    serverAdminAuthStore.superAdminPasswordHash = hashPasswordScrypt(trimmedNew);
     activeAdminSessionVersion += 1;
-    const newToken = signAdminSessionToken({
-      userId: verified?.uid,
-      name: verified?.name,
-      email: verified?.email,
-      mobile: verified?.mobile,
-      role: verified?.role,
-      sessionVersion: activeAdminSessionVersion,
+    serverAdminAuthStore.sessionVersion = activeAdminSessionVersion;
+    saveAdminAuthStore(serverAdminAuthStore);
+
+    const currentKeepSignedIn = Boolean(verified?.ksi ?? true);
+    revokeAllAdminSessionsExcept(undefined, 'revoked_other_device');
+
+    const created = createAdminRefreshSession({
+      userId: verified?.uid || 'admin-super-1',
+      name: verified?.name || 'Aamir',
+      email: verified?.email || 'myredmode@gmail.com',
+      mobile: verified?.mobile || '+91 73027 97464',
+      role: verified?.role || 'Super Admin',
+      keepSignedIn: currentKeepSignedIn,
     });
-    res.setHeader(
-      'Set-Cookie',
-      `redmode_admin_session=${encodeURIComponent(newToken)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${7 * 24 * 3600}`
+    setAdminRefreshCookies(
+      req,
+      res,
+      created.refreshCookieValue,
+      currentKeepSignedIn,
+      created.session.absoluteExpiresAt
     );
     return res.json({
       success: true,
-      token: newToken,
+      token: created.accessToken,
+      session: created.sessionMeta,
       sessionVersion: activeAdminSessionVersion,
       message: 'Security password updated and other device sessions invalidated.',
     });
   });
 
-  app.post('/api/admin/logout', (_req: Request, res: Response) => {
-    res.setHeader('Set-Cookie', 'redmode_admin_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0');
-    return res.json({ success: true, message: 'Logged out successfully.' });
+  // Server-Side Staff Account Management (Super Admin Only — Passwords Stored Exclusively as Scrypt Hashes)
+  app.get('/api/admin/staff-users', requireSuperAdmin, (_req: Request, res: Response) => {
+    const safeStaff = serverAdminAuthStore.staffUsers.map(({ passwordHash: _ph, ...rest }) => rest);
+    return res.json({ success: true, staffUsers: safeStaff });
+  });
+
+  app.post('/api/admin/staff-users', requireSuperAdmin, (req: Request, res: Response) => {
+    const { id, name, email, mobile = '', role, password, permissions } = req.body || {};
+    const cleanName = String(name || '').trim();
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    const cleanPassword = String(password || '').trim();
+    const allowedStaffRoles = ['Listing Admin', 'Label Admin', 'Listing + Label Admin'];
+
+    if (!cleanName || !cleanEmail) {
+      return res.status(400).json({ success: false, message: 'Staff name and email are required.' });
+    }
+    if (!allowedStaffRoles.includes(role)) {
+      return res.status(400).json({ success: false, message: 'Invalid staff role.' });
+    }
+    if (cleanPassword.length < 8) {
+      return res.status(400).json({
+        success: false,
+        message: 'Staff password must be at least 8 characters long.',
+      });
+    }
+    if (serverAdminAuthStore.staffUsers.some((u) => u.email.toLowerCase() === cleanEmail)) {
+      return res.status(409).json({ success: false, message: `An admin account with email ${cleanEmail} already exists.` });
+    }
+
+    const staffAccount: ServerStaffAccount = {
+      id: String(id || `admin-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`),
+      name: cleanName,
+      email: cleanEmail,
+      mobile: String(mobile || '').trim(),
+      role,
+      status: 'active',
+      permissions: Array.isArray(permissions) ? permissions : undefined,
+      passwordHash: hashPasswordScrypt(cleanPassword),
+      createdAt: new Date().toISOString(),
+    };
+    serverAdminAuthStore.staffUsers.push(staffAccount);
+    saveAdminAuthStore(serverAdminAuthStore);
+
+    const { passwordHash: _ph, ...safeUser } = staffAccount;
+    return res.json({ success: true, user: safeUser, message: `Staff account created for ${cleanName}.` });
+  });
+
+  app.put('/api/admin/staff-users/:id', requireSuperAdmin, (req: Request, res: Response) => {
+    const staffId = String(req.params.id || '').trim();
+    const idx = serverAdminAuthStore.staffUsers.findIndex((u) => u.id === staffId);
+    if (idx < 0) {
+      return res.status(404).json({ success: false, message: 'Staff account not found on server.' });
+    }
+    const current = serverAdminAuthStore.staffUsers[idx];
+    const { name, email, mobile, role, status, password, permissions } = req.body || {};
+    const allowedStaffRoles = ['Listing Admin', 'Label Admin', 'Listing + Label Admin'];
+
+    if (role !== undefined && !allowedStaffRoles.includes(role)) {
+      return res.status(400).json({ success: false, message: 'Invalid staff role.' });
+    }
+    if (password !== undefined && String(password).trim() !== '' && String(password).trim().length < 8) {
+      return res.status(400).json({ success: false, message: 'Staff password must be at least 8 characters long.' });
+    }
+
+    const updated: ServerStaffAccount = {
+      ...current,
+      name: name !== undefined ? String(name).trim() || current.name : current.name,
+      email: email !== undefined ? String(email).trim().toLowerCase() || current.email : current.email,
+      mobile: mobile !== undefined ? String(mobile).trim() : current.mobile,
+      role: role !== undefined ? role : current.role,
+      status: status === 'disabled' ? 'disabled' : status === 'active' ? 'active' : current.status,
+      permissions: permissions !== undefined ? permissions : current.permissions,
+      passwordHash:
+        password !== undefined && String(password).trim().length >= 8
+          ? hashPasswordScrypt(String(password).trim())
+          : current.passwordHash,
+      updatedAt: new Date().toISOString(),
+    };
+    serverAdminAuthStore.staffUsers[idx] = updated;
+    saveAdminAuthStore(serverAdminAuthStore);
+    if (updated.status === 'disabled') {
+      revokeAdminSessionsForUser(staffId, 'account_disabled');
+    }
+
+    const { passwordHash: _ph, ...safeUser } = updated;
+    return res.json({ success: true, user: safeUser, message: 'Staff account updated securely.' });
+  });
+
+  app.delete('/api/admin/staff-users/:id', requireSuperAdmin, (req: Request, res: Response) => {
+    const staffId = String(req.params.id || '').trim();
+    const next = serverAdminAuthStore.staffUsers.filter((u) => u.id !== staffId);
+    serverAdminAuthStore.staffUsers = next;
+    saveAdminAuthStore(serverAdminAuthStore);
+    revokeAdminSessionsForUser(staffId, 'account_disabled');
+    return res.json({ success: true, message: 'Staff account deleted.' });
+  });
+
+  app.post('/api/admin/logout', (req: Request, res: Response) => {
+    if (!verifyCsrfOriginOrHeader(req)) {
+      return res.status(403).json({ success: false, message: 'Cross-site logout request rejected.' });
+    }
+    // Revoke ONLY the current admin session & access token server-side so other devices stay unaffected
+    const verified = extractVerifiedAdminFromRequest(req, { touchActivity: false });
+    if (verified?.jti) {
+      revokedAdminTokenIds.set(String(verified.jti), Number(verified.exp) || Date.now() + ADMIN_ACCESS_TOKEN_TTL_MS);
+    }
+    const targetSid = verified?.sid ? String(verified.sid) : '';
+    const cookies = parseCookiesHeader(req.headers.cookie || '');
+    const cookieSid =
+      cookies.redmode_admin_refresh && cookies.redmode_admin_refresh.includes('.')
+        ? cookies.redmode_admin_refresh.split('.')[0].trim()
+        : '';
+    const sidToRevoke = targetSid || cookieSid;
+    if (sidToRevoke) {
+      const sess = adminSessionsMap.get(sidToRevoke);
+      if (sess && !sess.revokedAt) {
+        sess.revokedAt = Date.now();
+        sess.revokedReason = 'logged_out';
+        saveAdminSessionsStore(adminSessionsMap);
+      }
+    }
+    clearAdminAuthCookies(req, res);
+    return res.json({ success: true, message: 'Logged out and session revoked on server.' });
   });
 
   // Persistent Server-Side Data Store (/data/products.json & /data/orders.json)
@@ -1503,7 +2641,10 @@ async function startServer() {
       return { token: '', phoneNumberId: '', wabaId: '', active: false };
     }
     const token =
-      cleanCred(tokenOverride) || cleanCred(waCfg.accessToken) || cleanCred(process.env.WHATSAPP_CLOUD_TOKEN);
+      cleanCred(tokenOverride) ||
+      cleanCred(waCfg.accessToken) ||
+      cleanCred(process.env.WHATSAPP_CLOUD_TOKEN) ||
+      cleanCred(process.env.WHATSAPP_ACCESS_TOKEN);
     const phoneNumberId = (
       phoneIdOverride ||
       waCfg.phoneNumberId ||
@@ -1519,7 +2660,7 @@ async function startServer() {
     return res.json({ success: true, products: readServerProducts() });
   });
 
-  app.post('/api/products', (req: Request, res: Response) => {
+  app.post('/api/products', requireStaffOrAdmin, (req: Request, res: Response) => {
     try {
       const rawProduct = req.body?.product || req.body;
       if (!rawProduct || (!rawProduct.name && !rawProduct.title)) {
@@ -1567,7 +2708,7 @@ async function startServer() {
     return Array.from(new Set(list));
   };
 
-  app.put('/api/products/:id', (req: Request, res: Response) => {
+  app.put('/api/products/:id', requireStaffOrAdmin, (req: Request, res: Response) => {
     try {
       const id = req.params.id;
       const updates = req.body?.product || req.body || {};
@@ -1604,7 +2745,7 @@ async function startServer() {
     }
   });
 
-  app.delete('/api/products/:id', (req: Request, res: Response) => {
+  app.delete('/api/products/:id', requireStaffOrAdmin, (req: Request, res: Response) => {
     try {
       const id = req.params.id;
       const all = readServerProducts();
@@ -1629,7 +2770,7 @@ async function startServer() {
   });
 
   // Permanent Orders CRUD API Endpoints (Firestore + Local Cache + Phase 2 Automatic WhatsApp Order Confirmation Trigger)
-  app.get('/api/orders', async (_req: Request, res: Response) => {
+  app.get('/api/orders', requireStaffOrAdmin, async (_req: Request, res: Response) => {
     const localOrders = readServerOrders();
     if (isServerFirestoreEnabled() && localOrders.length === 0) {
       const remoteOrders = await fetchAllOrdersFromFirestore();
@@ -1640,6 +2781,46 @@ async function startServer() {
     }
     return res.json({ success: true, orders: localOrders });
   });
+
+  // Server-Authoritative Verified Payments Registry (Prevents unverified Prepaid orders from auto-confirming at 8 AM IST)
+  const verifiedPaymentsDbPath = path.join(dataDir, 'verified-payments.json');
+  interface VerifiedPaymentRecord {
+    referenceId: string;
+    gateway: 'razorpay' | 'paypal';
+    gatewayOrderId?: string;
+    amount?: number;
+    currency?: string;
+    verifiedAt: string;
+  }
+
+  function readVerifiedPayments(): Record<string, VerifiedPaymentRecord> {
+    try {
+      if (fs.existsSync(verifiedPaymentsDbPath)) {
+        const parsed = JSON.parse(fs.readFileSync(verifiedPaymentsDbPath, 'utf-8'));
+        if (parsed && typeof parsed === 'object') return parsed;
+      }
+    } catch {}
+    return {};
+  }
+
+  function recordVerifiedPayment(rec: VerifiedPaymentRecord) {
+    if (!rec.referenceId) return;
+    try {
+      const store = readVerifiedPayments();
+      store[rec.referenceId] = rec;
+      if (rec.gatewayOrderId) {
+        store[rec.gatewayOrderId] = rec;
+      }
+      fs.writeFileSync(verifiedPaymentsDbPath, JSON.stringify(store, null, 2), 'utf-8');
+    } catch {}
+  }
+
+  function findVerifiedPayment(refId?: string, orderRefId?: string): VerifiedPaymentRecord | null {
+    const store = readVerifiedPayments();
+    if (refId && store[refId]) return store[refId];
+    if (orderRefId && store[orderRefId]) return store[orderRefId];
+    return null;
+  }
 
   app.post('/api/orders', async (req: Request, res: Response) => {
     try {
@@ -1657,30 +2838,78 @@ async function startServer() {
       if (idx >= 0) {
         const prevOrder = existing[idx];
         prevOrderSnapshot = prevOrder;
+
+        // Updating an existing order requires either a verified Admin/Staff session or the OTP-verified customer owner
+        const verifiedAdmin = extractVerifiedAdminFromRequest(req);
+        const verifiedCustomer = extractVerifiedCustomerFromRequest(req);
+        const normalizePhone10 = (v: any) => {
+          const d = String(v || '').replace(/\D/g, '');
+          if (d.length === 12 && d.startsWith('91')) return d.slice(2);
+          return d.slice(-10);
+        };
+        const orderOwnerPhone = normalizePhone10(
+          prevOrder.accountMobile || prevOrder.customer?.mobile || prevOrder.customer?.phone || ''
+        );
+        const isOwnerCustomer = Boolean(
+          verifiedCustomer && orderOwnerPhone && normalizePhone10(verifiedCustomer.mobile) === orderOwnerPhone
+        );
+
+        if (!verifiedAdmin && !isOwnerCustomer) {
+          return res.status(verifiedCustomer ? 403 : 401).json({
+            success: false,
+            message: verifiedCustomer
+              ? 'Access Denied: You can only update orders placed with your verified mobile number.'
+              : 'Authentication required to update an existing order.',
+          });
+        }
+
         // Never allow stale client payload to regress authoritative webhook/manual confirmation transitions
         const prevSync = Number(prevOrder.syncVersion || 0);
         const incSync = Number(incoming.syncVersion || 0);
+
+        // If authenticated as customer (not admin), restrict mutation strictly to pre-dispatch cancellation
+        const safeIncoming = verifiedAdmin
+          ? incoming
+          : {
+              orderStatus:
+                String(incoming.orderStatus || '').toLowerCase().includes('cancel') &&
+                !prevOrder.pickedUpAt &&
+                !prevOrder.deliveredAt
+                  ? 'Cancelled'
+                  : prevOrder.orderStatus,
+              cancellationReason:
+                typeof incoming.cancellationReason === 'string'
+                  ? incoming.cancellationReason.slice(0, 240)
+                  : prevOrder.cancellationReason,
+            };
+
         const merged = {
           ...prevOrder,
-          ...incoming,
-          // Preserve authoritative confirmation & webhook flags unless explicitly updated
-          customerConfirmed: Boolean(prevOrder.customerConfirmed || incoming.customerConfirmed),
-          customerConfirmedAt: prevOrder.customerConfirmedAt || incoming.customerConfirmedAt,
-          confirmationMethod: prevOrder.confirmationMethod || incoming.confirmationMethod,
-          confirmedByAdminId: prevOrder.confirmedByAdminId || incoming.confirmedByAdminId,
-          confirmedByAdminName: prevOrder.confirmedByAdminName || incoming.confirmedByAdminName,
-          whatsappMessageId: incoming.whatsappMessageId || prevOrder.whatsappMessageId,
-          whatsappReminderMessageId: incoming.whatsappReminderMessageId || prevOrder.whatsappReminderMessageId,
+          ...safeIncoming,
+          // Preserve authoritative confirmation, payment verification & webhook flags unless explicitly updated
+          paymentVerified: Boolean(prevOrder.paymentVerified || (verifiedAdmin && incoming.paymentVerified)),
+          paymentVerifiedAt: prevOrder.paymentVerifiedAt || (verifiedAdmin ? incoming.paymentVerifiedAt : undefined),
+          customerConfirmed: Boolean(prevOrder.customerConfirmed || (verifiedAdmin && incoming.customerConfirmed)),
+          customerConfirmedAt: prevOrder.customerConfirmedAt || (verifiedAdmin ? incoming.customerConfirmedAt : undefined),
+          confirmationMethod: prevOrder.confirmationMethod || (verifiedAdmin ? incoming.confirmationMethod : undefined),
+          confirmationSource: prevOrder.confirmationSource || (verifiedAdmin ? incoming.confirmationSource : undefined),
+          confirmedByAdminId: prevOrder.confirmedByAdminId || (verifiedAdmin ? incoming.confirmedByAdminId : undefined),
+          confirmedByAdminName: prevOrder.confirmedByAdminName || (verifiedAdmin ? incoming.confirmedByAdminName : undefined),
+          whatsappMessageId: (verifiedAdmin && incoming.whatsappMessageId) || prevOrder.whatsappMessageId,
+          whatsappReminderMessageId:
+            (verifiedAdmin && incoming.whatsappReminderMessageId) || prevOrder.whatsappReminderMessageId,
           whatsappProcessedMessageIds: Array.from(
             new Set([
               ...(Array.isArray(prevOrder.whatsappProcessedMessageIds) ? prevOrder.whatsappProcessedMessageIds : []),
-              ...(Array.isArray(incoming.whatsappProcessedMessageIds) ? incoming.whatsappProcessedMessageIds : []),
+              ...(verifiedAdmin && Array.isArray(incoming.whatsappProcessedMessageIds)
+                ? incoming.whatsappProcessedMessageIds
+                : []),
             ])
           ),
-          inventoryRestored: Boolean(prevOrder.inventoryRestored || incoming.inventoryRestored),
-          inventoryRestoredAt: prevOrder.inventoryRestoredAt || incoming.inventoryRestoredAt,
-          reminder23hSent: Boolean(prevOrder.reminder23hSent || incoming.reminder23hSent),
-          reminder23hSentAt: prevOrder.reminder23hSentAt || incoming.reminder23hSentAt,
+          inventoryRestored: Boolean(prevOrder.inventoryRestored || (verifiedAdmin && incoming.inventoryRestored)),
+          inventoryRestoredAt: prevOrder.inventoryRestoredAt || (verifiedAdmin ? incoming.inventoryRestoredAt : undefined),
+          reminder23hSent: Boolean(prevOrder.reminder23hSent || (verifiedAdmin && incoming.reminder23hSent)),
+          reminder23hSentAt: prevOrder.reminder23hSentAt || (verifiedAdmin ? incoming.reminder23hSentAt : undefined),
           updatedAt: nowIso,
           syncVersion: Math.max(prevSync, incSync) + 1,
         };
@@ -1689,24 +2918,109 @@ async function startServer() {
       } else {
         const waPolicy = getEffectiveWhatsAppPolicy();
         const mode = String(incoming.paymentMode || 'COD').toUpperCase() === 'PREPAID' ? 'Prepaid' : 'COD';
+        const isPrepaidMode = mode === 'Prepaid';
         const requiresConfirmation = mode === 'COD' ? waPolicy.confirmCodOrders : waPolicy.confirmPrepaidOrders;
+        const createdIso = incoming.createdAt || nowIso;
+        const createdMs = Number.isFinite(new Date(createdIso).getTime()) ? new Date(createdIso).getTime() : Date.now();
+        const prepaid8AmCutoffIso = isPrepaidMode
+          ? incoming.autoConfirmScheduledAt || computeNextPrepaid8AmCutoffIso(createdIso)
+          : undefined;
+        const codDeadlineIso = !isPrepaidMode
+          ? incoming.confirmationDeadlineAt || new Date(createdMs + COD_AUTO_CANCEL_MS).toISOString()
+          : undefined;
+
+        // Server-Authoritative Payment Verification for Prepaid orders
+        let paymentVerified = false;
+        let paymentVerifiedAt: string | undefined = undefined;
+        let paymentGateway: 'razorpay' | 'paypal' | 'cod' = isPrepaidMode ? 'razorpay' : 'cod';
+        let paymentReferenceId: string | undefined = undefined;
+        let authoritativePaymentStatus = incoming.paymentStatus || 'Pending';
+
+        if (isPrepaidMode) {
+          const refCandidate = String(incoming.razorpayPaymentId || incoming.paymentReferenceId || '').trim();
+          const orderRefCandidate = String(incoming.razorpayOrderId || '').trim();
+          const verifiedRec = findVerifiedPayment(refCandidate, orderRefCandidate);
+          if (verifiedRec) {
+            paymentVerified = true;
+            paymentVerifiedAt = verifiedRec.verifiedAt;
+            paymentGateway = verifiedRec.gateway;
+            paymentReferenceId = verifiedRec.referenceId;
+            authoritativePaymentStatus = 'Paid';
+          } else {
+            // Strictly never mark unverified Prepaid orders as verified Paid
+            paymentVerified = false;
+            authoritativePaymentStatus =
+              String(incoming.paymentStatus || '').toLowerCase() === 'failed' ? 'Failed' : 'Pending';
+            paymentReferenceId = refCandidate || orderRefCandidate || undefined;
+            if (String(incoming.razorpaySignature || '').includes('PAYPAL')) {
+              paymentGateway = 'paypal';
+            }
+          }
+        } else {
+          paymentGateway = 'cod';
+          authoritativePaymentStatus = 'Pending';
+        }
+
+        const initialActivity: any[] = Array.isArray(incoming.activityLog) ? [...incoming.activityLog] : [];
+        if (isPrepaidMode && paymentVerified) {
+          initialActivity.unshift({
+            id: `act_pay_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            timestamp: paymentVerifiedAt || nowIso,
+            eventType: 'PAYMENT_VERIFIED',
+            title: 'Payment Verified (Server-Side)',
+            description: `Prepaid payment verified via ${paymentGateway.toUpperCase()} (Ref: ${paymentReferenceId}). Eligible for daily 8:00 AM IST auto-confirmation.`,
+            source: 'system',
+          });
+        } else if (isPrepaidMode && !paymentVerified) {
+          initialActivity.unshift({
+            id: `act_pay_pend_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            timestamp: nowIso,
+            eventType: 'PAYMENT_UNVERIFIED',
+            title: 'Payment Verification Pending',
+            description: `Prepaid order placed without verified gateway signature/capture. Will remain in Upcoming and will NOT auto-confirm at 8:00 AM IST until verified.`,
+            source: 'system',
+          });
+        }
+        initialActivity.push({
+          id: `act_placed_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          timestamp: createdIso,
+          eventType: 'ORDER_PLACED',
+          title: 'Order Placed',
+          description: isPrepaidMode
+            ? `Prepaid order placed (₹${Math.round(Number(incoming.total || 0))}). Placed in Upcoming queue.`
+            : `COD order placed (₹${Math.round(Number(incoming.total || 0))}). 48-hour customer confirmation deadline started.`,
+          source: 'customer',
+        });
 
         savedOrder = {
           ...incoming,
           paymentMode: mode,
-          orderStatus: requiresConfirmation ? 'NEW' : incoming.orderStatus || 'NEW',
-          customerConfirmed: requiresConfirmation ? false : Boolean(incoming.customerConfirmed),
-          codVerificationStatus: requiresConfirmation ? 'UNVERIFIED' : incoming.codVerificationStatus || 'UNVERIFIED',
-          whatsappStatus: requiresConfirmation ? 'Pending' : incoming.whatsappStatus,
+          paymentStatus: authoritativePaymentStatus,
+          paymentVerified,
+          paymentVerifiedAt,
+          paymentGateway,
+          paymentReferenceId,
+          // Both COD and Prepaid ALWAYS enter Upcoming ('NEW') first
+          orderStatus: 'NEW',
+          customerConfirmed: false,
+          codVerificationStatus: isPrepaidMode ? (paymentVerified ? 'CONFIRMED' : 'UNVERIFIED') : 'UNVERIFIED',
+          autoConfirmScheduledAt: prepaid8AmCutoffIso,
+          confirmationDeadlineAt: codDeadlineIso,
+          whatsappStatus: isPrepaidMode ? 'Pending' : requiresConfirmation ? 'Pending' : incoming.whatsappStatus,
           needsManualFollowUp: false,
           inventoryRestored: false,
           reminder23hSent: false,
           confirmationTask: {
-            status: requiresConfirmation ? 'pending' : 'confirmed',
+            status: isPrepaidMode
+              ? 'prepaid_scheduled_8am'
+              : requiresConfirmation
+              ? 'pending'
+              : 'confirmed',
             createdAt: nowIso,
             updatedAt: nowIso,
           },
-          createdAt: incoming.createdAt || nowIso,
+          activityLog: initialActivity.slice(0, 60),
+          createdAt: createdIso,
           updatedAt: nowIso,
           syncVersion: 1,
         };
@@ -1720,13 +3034,16 @@ async function startServer() {
       }
 
       if (isNewOrder) {
+        const isPrepaidCreated = String(savedOrder.paymentMode || '').toUpperCase() === 'PREPAID';
         recordConfirmationAuditLog({
           orderId: savedOrder.id,
           eventType: 'ORDER_CREATED_UPCOMING',
           previousStatus: 'NONE',
           newStatus: 'Upcoming',
           confirmationMethod: 'System',
-          notes: `Order saved (${savedOrder.paymentMode}, Rs ${Math.round(Number(savedOrder.total || 0))}). Confirmation task created.`,
+          notes: isPrepaidCreated
+            ? `Prepaid order saved (Rs ${Math.round(Number(savedOrder.total || 0))}, verified=${savedOrder.paymentVerified}). Auto-confirm scheduled for ${savedOrder.autoConfirmScheduledAt || 'next 8:00 AM IST'}.`
+            : `COD order saved (Rs ${Math.round(Number(savedOrder.total || 0))}). Placed in Upcoming — 48h deadline ${savedOrder.confirmationDeadlineAt}.`,
         });
 
         // Trigger automatic WhatsApp confirmation best-effort (never blocks or deletes order on Meta failure)
@@ -1805,19 +3122,234 @@ async function startServer() {
     }
   });
 
-  const requireStaffOrAdmin = (req: Request, res: Response, next: express.NextFunction) => {
-    const allowedRoles = ['Super Admin', 'Listing Admin', 'Label Admin', 'Listing + Label Admin'];
-    const verified = extractVerifiedAdminFromRequest(req);
-    if (!verified || !allowedRoles.includes(verified.role)) {
-      return res.status(401).json({
+  // Pre-Dispatch Customer Order Modification (Address, Size & Color — Requires OTP-Verified Customer Session or Admin Session)
+  app.patch('/api/orders/:id/customer-update', async (req: Request, res: Response) => {
+    try {
+      const orderId = decodeURIComponent(String(req.params.id || '')).trim();
+      const { customer: incomingAddress, items: incomingItems } = req.body || {};
+
+      const normalizePhone10 = (v: any) => {
+        const d = String(v || '').replace(/\D/g, '');
+        if (d.length === 12 && d.startsWith('91')) return d.slice(2);
+        return d.slice(-10);
+      };
+
+      const verifiedAdmin = extractVerifiedAdminFromRequest(req);
+      const verifiedCustomer = extractVerifiedCustomerFromRequest(req);
+
+      if (!verifiedAdmin && !verifiedCustomer) {
+        return res.status(401).json({
+          success: false,
+          message: 'Please sign in via OTP verification with your mobile number to modify this order.',
+        });
+      }
+
+      const existing = readServerOrders();
+      const idx = existing.findIndex((o) => String(o.id) === orderId);
+      if (idx < 0) {
+        return res.status(404).json({
+          success: false,
+          message: 'Order not found on server.',
+        });
+      }
+
+      const target = existing[idx];
+      const orderOwnerPhone = normalizePhone10(
+        target.accountMobile || target.customer?.mobile || target.customer?.phone || ''
+      );
+      const requesterPhone = verifiedCustomer ? normalizePhone10(verifiedCustomer.mobile) : '';
+      if (!verifiedAdmin && verifiedCustomer) {
+        if (!orderOwnerPhone || orderOwnerPhone !== requesterPhone) {
+          return res.status(403).json({
+            success: false,
+            message: 'You can only modify orders placed with your OTP-verified mobile number.',
+          });
+        }
+      }
+
+      const statusLower = String(target.orderStatus || '').trim().toLowerCase();
+      const shipStatusLower = String(target.shipmozo?.status || target.shipment_status || '').trim().toLowerCase();
+      const blockedKeywords = ['picked', 'transit', 'shipped', 'dispatched', 'delivered', 'cancel', 'return', 'refund', 'expired'];
+      const isBlocked =
+        Boolean(target.pickedUpAt || target.deliveredAt) ||
+        blockedKeywords.some((kw) => statusLower.includes(kw) || shipStatusLower.includes(kw));
+
+      if (isBlocked) {
+        return res.status(409).json({
+          success: false,
+          message: `Order ${target.id} cannot be modified because its status is "${target.orderStatus}" (already dispatched or finalized).`,
+        });
+      }
+
+      const changes: string[] = [];
+      let nextCustomer = { ...(target.customer || {}) };
+      if (incomingAddress && typeof incomingAddress === 'object') {
+        const cleanStr = (val: any, maxLen: number) => String(val ?? '').trim().slice(0, maxLen);
+        const name = cleanStr(incomingAddress.name ?? nextCustomer.name, 80);
+        const house = cleanStr(incomingAddress.house ?? incomingAddress.address ?? nextCustomer.house, 150);
+        const street = cleanStr(incomingAddress.street ?? nextCustomer.street, 150);
+        const landmark = cleanStr(incomingAddress.landmark ?? nextCustomer.landmark, 120);
+        const city = cleanStr(incomingAddress.city ?? nextCustomer.city, 60);
+        const state = cleanStr(incomingAddress.state ?? nextCustomer.state, 60);
+        const pincode = cleanStr(incomingAddress.pincode ?? nextCustomer.pincode, 12);
+        const country = cleanStr(incomingAddress.country ?? nextCustomer.country ?? 'India', 60) || 'India';
+        const deliveryPhone = normalizePhone10(incomingAddress.mobile || incomingAddress.phone || nextCustomer.mobile);
+
+        if (!name || !house || !city || !state || !pincode) {
+          return res.status(400).json({
+            success: false,
+            message: 'Full Name, Flat/House No., City, State, and PIN Code are required.',
+          });
+        }
+        if (deliveryPhone.length !== 10 || !/^[6-9]\d{9}$/.test(deliveryPhone)) {
+          return res.status(400).json({
+            success: false,
+            message: 'Please provide a valid 10-digit Indian mobile number for delivery.',
+          });
+        }
+        if (country.toLowerCase() === 'india' && !/^\d{6}$/.test(pincode)) {
+          return res.status(400).json({
+            success: false,
+            message: 'Please provide a valid 6-digit Indian PIN code.',
+          });
+        }
+
+        nextCustomer = {
+          ...nextCustomer,
+          name,
+          mobile: deliveryPhone,
+          phone: deliveryPhone,
+          house,
+          address: house,
+          street,
+          landmark,
+          city,
+          state,
+          pincode,
+          country,
+        };
+        changes.push(`Updated delivery address (${city}, ${state} - ${pincode})`);
+      }
+
+      const nextItems = Array.isArray(target.items) ? target.items.map((it: any) => ({ ...it })) : [];
+      if (Array.isArray(incomingItems) && incomingItems.length > 0) {
+        const serverProducts = readServerProducts();
+        for (const patch of incomingItems) {
+          const itemIdx = Number(patch?.index);
+          if (!Number.isInteger(itemIdx) || itemIdx < 0 || itemIdx >= nextItems.length) continue;
+          const orig = nextItems[itemIdx];
+          const newSize = String(patch.size || orig.size || '').trim().slice(0, 40);
+          const newColor =
+            patch.color !== undefined ? String(patch.color || '').trim().slice(0, 60) : orig.color;
+
+          const sizeChanged = newSize && newSize !== orig.size;
+          const colorChanged =
+            String(newColor || '').toLowerCase() !== String(orig.color || '').toLowerCase();
+
+          if (!sizeChanged && !colorChanged) continue;
+
+          // Validate against server product catalog if available & keep price/qty immutable
+          const catalogProd = serverProducts.find((p) => p.id === orig.productId);
+          let resolvedImage = orig.image;
+          if (catalogProd && newColor && Array.isArray(catalogProd.colorOptions)) {
+            const matchedVar = catalogProd.colorOptions.find(
+              (c: any) => String(c.name || '').toLowerCase() === String(newColor).toLowerCase()
+            );
+            if (matchedVar?.image) resolvedImage = matchedVar.image;
+            else if (Array.isArray(matchedVar?.images) && matchedVar.images[0]) {
+              resolvedImage = matchedVar.images[0];
+            }
+          } else if (typeof patch.image === 'string' && patch.image.trim()) {
+            resolvedImage = patch.image.trim();
+          }
+
+          const diffParts: string[] = [];
+          if (sizeChanged) diffParts.push(`Size ${orig.size} → ${newSize}`);
+          if (colorChanged) diffParts.push(`Color ${orig.color || 'Default'} → ${newColor}`);
+          changes.push(`${orig.name}: ${diffParts.join(', ')}`);
+
+          nextItems[itemIdx] = {
+            ...orig,
+            size: newSize || orig.size,
+            color: newColor || undefined,
+            image: resolvedImage,
+          };
+        }
+      }
+
+      if (changes.length === 0) {
+        return res.status(400).json({
+          success: false,
+          message: 'No valid changes detected.',
+        });
+      }
+
+      const nowIso = new Date().toISOString();
+      const summary = changes.join(' | ');
+      const updatedOrder = {
+        ...target,
+        accountMobile: target.accountMobile || orderOwnerPhone || requesterPhone,
+        customer: nextCustomer,
+        items: nextItems,
+        customerModifiedBeforeDispatch: true,
+        lastCustomerEditAt: nowIso,
+        lastCustomerEditSummary: summary,
+        updatedAt: nowIso,
+        syncVersion: Number(target.syncVersion || 0) + 1,
+        activityLog: [
+          {
+            id: `act-${Date.now()}`,
+            timestamp: nowIso,
+            title: 'Order Updated by Customer (Pre-Dispatch)',
+            description: summary,
+            source: 'customer',
+          },
+          ...(Array.isArray(target.activityLog) ? target.activityLog : []),
+        ],
+      };
+
+      existing[idx] = updatedOrder;
+      writeServerOrders(existing);
+      if (isServerFirestoreEnabled()) {
+        await persistOrderToFirestore(updatedOrder);
+      }
+
+      return res.json({
+        success: true,
+        order: updatedOrder,
+        message: `Order ${target.id} updated successfully before dispatch.`,
+      });
+    } catch (err: any) {
+      return res.status(500).json({
         success: false,
-        error: 'UNAUTHORIZED_ADMIN_SESSION',
-        message: 'Access Denied: Valid administrator or staff session token required.',
+        message: err?.message || 'Failed to update order.',
       });
     }
-    (req as any).adminUser = verified;
-    next();
-  };
+  });
+
+  // Authenticated Customer Order Lookup (Strictly scoped to OTP-verified customer's own mobile number)
+  app.get('/api/customer/orders', (req: Request, res: Response) => {
+    const verifiedCustomer = extractVerifiedCustomerFromRequest(req);
+    if (!verifiedCustomer) {
+      return res.status(401).json({
+        success: false,
+        message: 'OTP-verified customer session required.',
+      });
+    }
+    const normalizePhone10 = (v: any) => {
+      const d = String(v || '').replace(/\D/g, '');
+      if (d.length === 12 && d.startsWith('91')) return d.slice(2);
+      return d.slice(-10);
+    };
+    const myMobile = normalizePhone10(verifiedCustomer.mobile);
+    const myOrders = readServerOrders().filter((o) => {
+      const owner = normalizePhone10(o.accountMobile || o.customer?.mobile || o.customer?.phone || '');
+      return Boolean(owner && owner === myMobile);
+    });
+    return res.json({ success: true, mobile: myMobile, orders: myOrders });
+  });
+
+  // (requireStaffOrAdmin hoisted near top of server initialization)
 
   // Persistent Integration Credentials Endpoints (Super Admin Only)
   app.get('/api/admin/integrations-config', requireSuperAdmin, (_req: Request, res: Response) => {
@@ -1864,10 +3396,6 @@ async function startServer() {
       writeServerIntegrations(merged);
       if (merged.smsSettings) {
         dynamicSmsConfig = merged.smsSettings;
-        try {
-          const dir = path.dirname(smsConfigFile);
-          if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-        } catch {}
       }
       return res.json({ success: true, config: merged });
     } catch (e: any) {
@@ -2044,11 +3572,22 @@ async function startServer() {
         }
       }
 
+      const verifiedAt = new Date().toISOString();
+      recordVerifiedPayment({
+        referenceId: String(razorpay_payment_id),
+        gateway: 'razorpay',
+        gatewayOrderId: String(razorpay_order_id),
+        amount: expectedAmountInr ? Number(expectedAmountInr) : undefined,
+        currency: 'INR',
+        verifiedAt,
+      });
+
       return res.json({
         success: true,
         verified: true,
         paymentId: razorpay_payment_id,
         orderId: razorpay_order_id,
+        verifiedAt,
         message: 'Payment verified successfully! Order is confirmed.',
       });
     } catch (err: any) {
@@ -2110,6 +3649,46 @@ async function startServer() {
       headersSummary: sanitizeWebhookHeaders(req.headers),
       payload: req.body || {},
     });
+    const rzPayEntity = req.body?.payload?.payment?.entity;
+    if (rzPayEntity?.id && (eventName === 'payment.captured' || eventName === 'order.paid' || rzPayEntity?.status === 'captured')) {
+      const verifiedAt = new Date().toISOString();
+      recordVerifiedPayment({
+        referenceId: String(rzPayEntity.id),
+        gateway: 'razorpay',
+        gatewayOrderId: rzPayEntity.order_id ? String(rzPayEntity.order_id) : undefined,
+        amount: rzPayEntity.amount ? Number(rzPayEntity.amount) / 100 : undefined,
+        currency: rzPayEntity.currency || 'INR',
+        verifiedAt,
+      });
+      // Reconcile any existing Upcoming Prepaid order waiting for webhook verification
+      const matchingOrd = readServerOrders().find(
+        (o) =>
+          (o.razorpayPaymentId && o.razorpayPaymentId === rzPayEntity.id) ||
+          (o.razorpayOrderId && rzPayEntity.order_id && o.razorpayOrderId === rzPayEntity.order_id)
+      );
+      if (matchingOrd && !matchingOrd.paymentVerified) {
+        const updated = updateServerOrderById(matchingOrd.id, (prev) => ({
+          ...prev,
+          paymentStatus: 'Paid',
+          paymentVerified: true,
+          paymentVerifiedAt: verifiedAt,
+          paymentGateway: 'razorpay',
+          paymentReferenceId: String(rzPayEntity.id),
+          codVerificationStatus: 'CONFIRMED',
+          activityLog: appendOrderActivity(
+            prev,
+            'Payment Verified (Razorpay Webhook)',
+            `Server verified Razorpay webhook "${eventName}" (Ref: ${rzPayEntity.id}). Eligible for 8:00 AM IST auto-confirmation.`,
+            'system',
+            'PAYMENT_VERIFIED'
+          ),
+        }));
+        if (updated && isServerFirestoreEnabled()) {
+          void persistOrderToFirestore(updated).catch(() => {});
+        }
+      }
+    }
+
     return res.json({
       success: true,
       event: req.body?.event || 'verified',
@@ -2681,11 +4260,23 @@ async function startServer() {
         }
       }
 
+      const captureRefId = String(captureUnit?.id || captureData.id);
+      const verifiedAt = new Date().toISOString();
+      recordVerifiedPayment({
+        referenceId: captureRefId,
+        gateway: 'paypal',
+        gatewayOrderId: String(captureData.id),
+        amount: captureUnit?.amount?.value ? Number(captureUnit.amount.value) : undefined,
+        currency: captureUnit?.amount?.currency_code || 'USD',
+        verifiedAt,
+      });
+
       return res.json({
         success: true,
         verified: true,
         orderId: captureData.id,
-        captureId: captureUnit?.id || captureData.id,
+        captureId: captureRefId,
+        verifiedAt,
         status: captureData.status,
         message: 'International PayPal payment captured and verified.',
       });
@@ -2950,7 +4541,7 @@ async function startServer() {
   });
 
   // Delhivery Live Waybill Allocator
-  app.post('/api/delhivery/fetch-waybill', async (req: Request, res: Response) => {
+  app.post('/api/delhivery/fetch-waybill', requireStaffOrAdmin, async (req: Request, res: Response) => {
     const dCfg = getEffectiveDelhiveryConfig({
       apiToken: req.body?.token,
       clientName: req.body?.client,
@@ -3281,7 +4872,7 @@ async function startServer() {
     eventType: string;
     previousStatus: string;
     newStatus: string;
-    confirmationMethod?: 'WhatsApp' | 'Manual' | 'System';
+    confirmationMethod?: 'WhatsApp' | 'Manual' | 'System' | 'Auto-8AM-Prepaid';
     adminId?: string;
     adminName?: string;
     whatsappMessageId?: string;
@@ -3289,6 +4880,28 @@ async function startServer() {
     errorDetails?: string;
     notes?: string;
   }
+
+  /**
+   * Computes the exact daily 8:00 AM IST (UTC+05:30) auto-confirmation cutoff for a Prepaid (PPD) order:
+   * - Placed strictly before 08:00 AM IST -> auto-confirms SAME DAY at 08:00 AM IST.
+   * - Placed at or after 08:00 AM IST -> stays in Upcoming and auto-confirms NEXT DAY at 08:00 AM IST.
+   */
+  const IST_OFFSET_MS = 330 * 60 * 1000;
+  function computeNextPrepaid8AmCutoffIso(createdAtIso?: string): string {
+    const baseMs = createdAtIso ? new Date(createdAtIso).getTime() : Date.now();
+    const safeMs = Number.isFinite(baseMs) ? baseMs : Date.now();
+    const istDate = new Date(safeMs + IST_OFFSET_MS);
+    const y = istDate.getUTCFullYear();
+    const m = istDate.getUTCMonth();
+    const d = istDate.getUTCDate();
+    const hr = istDate.getUTCHours();
+    const targetDay = hr >= 8 ? d + 1 : d;
+    const targetUtcMs = Date.UTC(y, m, targetDay, 8, 0, 0, 0) - IST_OFFSET_MS;
+    return new Date(targetUtcMs).toISOString();
+  }
+
+  const COD_AUTO_CANCEL_HOURS = 48;
+  const COD_AUTO_CANCEL_MS = COD_AUTO_CANCEL_HOURS * 60 * 60 * 1000;
 
   const whatsappLogsDbPath = path.join(dataDir, 'whatsapp-logs.json');
   const whatsappProcessedDbPath = path.join(dataDir, 'whatsapp-processed-events.json');
@@ -3705,18 +5318,27 @@ async function startServer() {
     return new Date(Date.now() + mins * 60 * 1000).toISOString();
   }
 
-  function appendOrderActivity(order: any, title: string, description: string, source: 'whatsapp' | 'system' | 'admin' | 'customer' = 'whatsapp') {
+  function appendOrderActivity(
+    order: any,
+    title: string,
+    description: string,
+    source: 'whatsapp' | 'delhivery' | 'system' | 'admin' | 'customer' = 'whatsapp',
+    eventType?: string,
+    actorName?: string
+  ) {
     const prevLog = Array.isArray(order.activityLog) ? order.activityLog : [];
     return [
       {
         id: `act_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         timestamp: new Date().toISOString(),
+        eventType,
         title,
         description,
+        actorName,
         source,
       },
       ...prevLog,
-    ].slice(0, 60);
+    ].slice(0, 80);
   }
 
   async function dispatchWhatsAppUtilityTemplate(params: {
@@ -4466,8 +6088,10 @@ async function startServer() {
 
     waConfirmationInFlight.add(normId);
     try {
-      // Prepaid orders in modern 7-template mode receive immediate transactional payment confirmation (`redmode_prepaid_payment`)
-      if (mode === 'Prepaid' && !policy.isLegacyTemplateMode) {
+      // Prepaid (PPD) orders NEVER receive a COD YES/NO prompt.
+      // They receive immediate transactional payment receipt (`redmode_prepaid_payment`) if Meta API is live,
+      // stay safely in Upcoming until daily 8:00 AM IST auto-confirm (never flagged as manual follow-up on Meta failure).
+      if (mode === 'Prepaid') {
         const prepaidRes = await dispatchLifecycleWhatsAppTemplate({
           order,
           messageType: 'prepaid_payment',
@@ -4486,21 +6110,22 @@ async function startServer() {
             whatsappMessageId: prepaidRes.wamid,
             whatsappSentAt: nowIso,
             confirmationSentAt: nowIso,
+            autoConfirmScheduledAt: prev.autoConfirmScheduledAt || computeNextPrepaid8AmCutoffIso(prev.createdAt || nowIso),
             scheduledConfirmationTime: undefined,
             whatsappError: undefined,
             needsManualFollowUp: false,
             manualFollowUpReason: undefined,
             confirmationTask: {
-              status: 'sent',
+              status: 'prepaid_scheduled_8am',
               createdAt: prev.confirmationTask?.createdAt || nowIso,
               updatedAt: nowIso,
               lastAttemptAt: nowIso,
-              method: 'WhatsApp',
+              method: 'Auto-8AM-Prepaid',
             },
             activityLog: appendOrderActivity(
               prev,
-              'WhatsApp Prepaid Payment Confirmation Sent',
-              `Approved Utility Template (${policy.prepaidPaymentTemplateName}) sent with payment receipt details (WAMID: ${prepaidRes.wamid}).`,
+              'WhatsApp Prepaid Payment Receipt Sent',
+              `Approved Utility Template (${policy.prepaidPaymentTemplateName}) sent with payment receipt details (WAMID: ${prepaidRes.wamid}). Order stays in Upcoming and will auto-confirm at 8:00 AM IST.`,
               'whatsapp'
             ),
           }));
@@ -4512,22 +6137,22 @@ async function startServer() {
             newStatus: 'Upcoming',
             confirmationMethod: 'WhatsApp',
             whatsappMessageId: prepaidRes.wamid,
-            notes: `Utility template ${policy.prepaidPaymentTemplateName} sent for prepaid order.`,
+            notes: `Utility template ${policy.prepaidPaymentTemplateName} sent for prepaid order. Scheduled for 8:00 AM IST auto-confirm.`,
           });
 
           return { status: 'sent', wamid: prepaidRes.wamid, logId: prepaidRes.log?.id };
         }
 
-        const failureReason = prepaidRes.error || 'WhatsApp prepaid payment confirmation delivery failed.';
+        const failureReason = prepaidRes.error || 'WhatsApp prepaid payment receipt delivery failed.';
         updateServerOrderById(order.id, (prev) => ({
           ...prev,
           orderStatus: prev.orderStatus === 'NEW' || !prev.orderStatus ? 'NEW' : prev.orderStatus,
+          autoConfirmScheduledAt: prev.autoConfirmScheduledAt || computeNextPrepaid8AmCutoffIso(prev.createdAt || nowIso),
           whatsappStatus: 'Failed',
           whatsappDeliveryStatus: 'failed',
           whatsappError: failureReason,
-          needsManualFollowUp: true,
-          manualFollowUpFlaggedAt: nowIso,
-          manualFollowUpReason: failureReason,
+          // Prepaid auto-confirms at 8:00 AM IST automatically regardless of Meta API status
+          needsManualFollowUp: false,
         }));
         return { status: 'failed', error: failureReason, errorCode: prepaidRes.errorCode };
       }
@@ -4691,7 +6316,8 @@ async function startServer() {
    */
   async function confirmOrderAtomically(params: {
     orderId: string;
-    method: 'WhatsApp' | 'Manual';
+    method: 'WhatsApp' | 'Manual' | 'Auto-8AM-Prepaid';
+    confirmationSource?: string;
     adminId?: string;
     adminName?: string;
     wamid?: string;
@@ -4794,6 +6420,10 @@ async function startServer() {
 
       const nowIso = new Date().toISOString();
       const isManual = params.method === 'Manual';
+      const isAutoPrepaid8Am = params.method === 'Auto-8AM-Prepaid';
+      const resolvedSource =
+        params.confirmationSource ||
+        (isManual ? 'Phone Call' : isAutoPrepaid8Am ? 'Auto 8 AM Prepaid' : 'WhatsApp YES');
 
       // Atomic status transition: Upcoming -> Confirmed (STRICTLY NOT RTD!)
       const confirmedOrder = updateServerOrderById(targetOrder.id, (prev) => ({
@@ -4802,20 +6432,28 @@ async function startServer() {
         customerConfirmed: true,
         customerConfirmedAt: nowIso,
         confirmationMethod: params.method,
+        confirmationSource: resolvedSource,
         confirmedByAdminId: isManual ? params.adminId || 'admin' : prev.confirmedByAdminId,
         confirmedByAdminName: isManual ? params.adminName || 'Admin' : prev.confirmedByAdminName,
         codVerificationStatus: 'CONFIRMED',
-        codVerifiedBy: isManual ? `Manual (${params.adminName || params.adminId || 'Admin'})` : 'WhatsApp Reply',
+        codVerifiedBy: isManual
+          ? `${resolvedSource} (${params.adminName || params.adminId || 'Admin'})`
+          : isAutoPrepaid8Am
+          ? 'Auto 8:00 AM IST (Prepaid)'
+          : 'WhatsApp Reply',
         codVerifiedAt: nowIso,
-        // Preserve actual WhatsApp delivery status on manual confirmation (e.g. 'Failed' stays 'Failed')
-        whatsappStatus: isManual ? prev.whatsappStatus || 'Pending' : 'Confirmed',
-        whatsappReply: isManual ? prev.whatsappReply || 'MANUAL_ADMIN_CONFIRMED' : params.customerReply || 'YES',
-        whatsappReplyAt: isManual ? prev.whatsappReplyAt : nowIso,
+        whatsappStatus: isManual || isAutoPrepaid8Am ? prev.whatsappStatus || 'Sent' : 'Confirmed',
+        whatsappReply: isManual
+          ? prev.whatsappReply || 'MANUAL_ADMIN_CONFIRMED'
+          : isAutoPrepaid8Am
+          ? prev.whatsappReply || 'PREPAID_AUTO_8AM'
+          : params.customerReply || 'YES',
+        whatsappReplyAt: isManual || isAutoPrepaid8Am ? prev.whatsappReplyAt : nowIso,
         needsManualFollowUp: false,
         manualFollowUpReason: undefined,
         isExpired: false,
-        confirmationAckSent: isManual ? prev.confirmationAckSent : true,
-        confirmationAckSentAt: isManual ? prev.confirmationAckSentAt : nowIso,
+        confirmationAckSent: isManual || isAutoPrepaid8Am ? prev.confirmationAckSent : true,
+        confirmationAckSentAt: isManual || isAutoPrepaid8Am ? prev.confirmationAckSentAt : nowIso,
         confirmationTask: {
           status: 'confirmed',
           createdAt: prev.confirmationTask?.createdAt || nowIso,
@@ -4834,12 +6472,18 @@ async function startServer() {
         activityLog: appendOrderActivity(
           prev,
           isManual
-            ? `Manually Confirmed by Admin (${params.adminName || params.adminId || 'Admin'})`
+            ? `Manually Confirmed (${resolvedSource})`
+            : isAutoPrepaid8Am
+            ? 'Auto-Confirmed at 8:00 AM IST (Prepaid Batch)'
             : 'Customer Confirmed via WhatsApp (YES)',
           isManual
-            ? `Order ${prev.id} manually confirmed by ${params.adminName || params.adminId || 'Admin'} after verifying customer agreement.${params.note ? ` Note: ${params.note}` : ''} Moved Upcoming → Confirmed and triggered Delhivery AWB creation (stays Confirmed until label download).`
-            : `Order ${prev.id} confirmed via WhatsApp (${params.wamid || 'YES'}). Moved Upcoming → Confirmed and triggered automatic real Delhivery AWB creation (awaiting manual label download for RTD).`,
-          isManual ? 'admin' : 'whatsapp'
+            ? `Order ${prev.id} manually confirmed via ${resolvedSource} by ${params.adminName || params.adminId || 'Admin'}.${params.note ? ` Note: ${params.note}` : ''} Moved Upcoming → Confirmed.`
+            : isAutoPrepaid8Am
+            ? `Verified Prepaid order ${prev.id} automatically moved Upcoming → Confirmed at daily 8:00 AM IST batch cutoff.`
+            : `Order ${prev.id} confirmed via WhatsApp (${params.wamid || 'YES'}). Moved Upcoming → Confirmed.`,
+          isManual ? 'admin' : isAutoPrepaid8Am ? 'system' : 'whatsapp',
+          isManual ? 'MANUAL_CONFIRMATION' : isAutoPrepaid8Am ? 'AUTO_CONFIRMATION_8AM' : 'WHATSAPP_CONFIRMED',
+          isManual ? params.adminName || params.adminId || 'Admin' : isAutoPrepaid8Am ? 'System Scheduler (IST)' : 'Customer'
         ),
       }));
 
@@ -4849,18 +6493,28 @@ async function startServer() {
 
       recordConfirmationAuditLog({
         orderId: confirmedOrder.id,
-        eventType: isManual ? 'ORDER_CONFIRMED_MANUAL' : 'ORDER_CONFIRMED_WHATSAPP',
+        eventType: isManual
+          ? 'ORDER_CONFIRMED_MANUAL'
+          : isAutoPrepaid8Am
+          ? 'ORDER_CONFIRMED_PREPAID_8AM'
+          : 'ORDER_CONFIRMED_WHATSAPP',
         previousStatus: prevStatusLabel === 'NEW' ? 'Upcoming' : prevStatusLabel,
         newStatus: 'Confirmed',
         confirmationMethod: params.method,
         adminId: isManual ? params.adminId || 'admin' : undefined,
         adminName: isManual ? params.adminName || 'Admin' : undefined,
         whatsappMessageId: params.wamid,
-        notes: params.note || (isManual ? 'Admin explicitly confirmed customer contact and agreement.' : 'Customer replied YES.'),
+        notes:
+          params.note ||
+          (isManual
+            ? `Manual confirmation via ${resolvedSource} by ${params.adminName || 'Admin'}.`
+            : isAutoPrepaid8Am
+            ? 'Automatic daily 8:00 AM IST batch confirmation for verified Prepaid order.'
+            : 'Customer replied YES.'),
       });
 
       // Best-effort confirmation notification:
-      // - Modern 7-template mode: send approved `redmode_order_confirmed` (2 vars) for BOTH WhatsApp YES and Manual Admin confirmations (once per order), falling back to 24h text on WhatsApp YES failure.
+      // - Modern 7-template mode: send approved `redmode_order_confirmed` (2 vars) once per order (never blocks confirmation if Meta is down).
       // - Legacy mode: send 24h session text ack on WhatsApp YES only.
       const waPolicyConfirm = getEffectiveWhatsAppPolicy();
       if (!waPolicyConfirm.isLegacyTemplateMode) {
@@ -4868,7 +6522,7 @@ async function startServer() {
           order: confirmedOrder,
           messageType: 'order_confirmed',
         }).catch(() => ({ success: false } as any));
-        if (!tplRes?.success && !isManual) {
+        if (!tplRes?.success && !isManual && !isAutoPrepaid8Am) {
           const customerName = confirmedOrder.customer?.name || 'Customer';
           const totalStr = Math.round(Number(confirmedOrder.total || 0)).toLocaleString('en-IN');
           await dispatchWhatsAppSessionText({
@@ -4877,7 +6531,7 @@ async function startServer() {
             textBody: `Thank you ${customerName}! Your RedMode order ${confirmedOrder.id} (Rs ${totalStr}, ${confirmedOrder.paymentMode}) is CONFIRMED. We are preparing your parcel for Delhivery dispatch and will share tracking details once handed over.`,
           }).catch(() => {});
         }
-      } else if (!isManual) {
+      } else if (!isManual && !isAutoPrepaid8Am) {
         const customerName = confirmedOrder.customer?.name || 'Customer';
         const totalStr = Math.round(Number(confirmedOrder.total || 0)).toLocaleString('en-IN');
         await dispatchWhatsAppSessionText({
@@ -4955,7 +6609,14 @@ async function startServer() {
    */
   async function cancelOrderAtomically(params: {
     orderId: string;
-    source: 'whatsapp_customer' | 'admin' | 'system';
+    source: 'whatsapp_customer' | 'admin' | 'system' | 'system_48h_timeout';
+    cancellationCategory?:
+      | 'customer_requested'
+      | 'customer_replied_no'
+      | 'timeout_48h'
+      | 'payment_failure'
+      | 'admin_cancelled'
+      | 'other';
     adminId?: string;
     adminName?: string;
     wamid?: string;
@@ -5035,23 +6696,34 @@ async function startServer() {
 
       const nowIso = new Date().toISOString();
       const isWa = params.source === 'whatsapp_customer';
+      const is48hTimeout = params.source === 'system_48h_timeout';
+      const resolvedCategory =
+        params.cancellationCategory ||
+        (isWa ? 'customer_replied_no' : is48hTimeout ? 'timeout_48h' : 'admin_cancelled');
       const cancelReason =
         params.reason ||
-        (isWa ? 'Customer cancelled via WhatsApp (CANCEL)' : `Cancelled manually by ${params.adminName || 'Admin'}`);
+        (isWa
+          ? 'Customer replied NO via WhatsApp'
+          : is48hTimeout
+          ? 'Auto-cancelled – No customer confirmation within 48 hours.'
+          : `Cancelled manually by ${params.adminName || 'Admin'}`);
 
       const cancelledOrder = updateServerOrderById(targetOrder.id, (prev) => ({
         ...prev,
         orderStatus: 'Cancelled',
         customerConfirmed: false,
         codVerificationStatus: 'REJECTED',
-        whatsappStatus: isWa ? 'Cancelled' : prev.whatsappStatus || 'Cancelled',
+        whatsappStatus: isWa ? 'Cancelled' : is48hTimeout ? 'Expired' : prev.whatsappStatus || 'Cancelled',
         whatsappReply: isWa ? params.customerReply || 'CANCEL' : prev.whatsappReply,
         whatsappReplyAt: isWa ? nowIso : prev.whatsappReplyAt,
+        cancellationCategory: resolvedCategory,
         cancellationSource: params.source,
         cancelledByAdminId: params.source === 'admin' ? params.adminId || 'admin' : prev.cancelledByAdminId,
         cancelledByAdminName: params.source === 'admin' ? params.adminName || 'Admin' : prev.cancelledByAdminName,
         cancellationReason: cancelReason,
         cancelledAt: nowIso,
+        isExpired: is48hTimeout ? true : prev.isExpired,
+        expiredAt: is48hTimeout ? nowIso : prev.expiredAt,
         needsManualFollowUp: false,
         manualFollowUpReason: undefined,
         delhiveryShipmentStatus: 'idle',
@@ -5072,10 +6744,14 @@ async function startServer() {
         activityLog: appendOrderActivity(
           prev,
           isWa
-            ? 'Order Cancelled by Customer via WhatsApp (CANCEL)'
-            : `Order Cancelled Manually by ${params.adminName || 'Admin'}`,
-          `${cancelReason}. Stock restoration triggered atomically once and Delhivery dispatch blocked.`,
-          isWa ? 'whatsapp' : 'admin'
+            ? 'Order Cancelled by Customer (WhatsApp NO)'
+            : is48hTimeout
+            ? 'Auto-Cancelled (48h Confirmation Timeout)'
+            : `Order Cancelled by ${params.adminName || 'Admin'}`,
+          `${cancelReason}. Reserved stock restored atomically once and courier dispatch blocked.`,
+          isWa ? 'whatsapp' : is48hTimeout ? 'system' : 'admin',
+          is48hTimeout ? 'AUTO_CANCEL_48H' : 'ORDER_CANCELLED',
+          isWa ? 'Customer' : is48hTimeout ? 'System Scheduler' : params.adminName || 'Admin'
         ),
       }));
 
@@ -5085,10 +6761,14 @@ async function startServer() {
 
       recordConfirmationAuditLog({
         orderId: targetOrder.id,
-        eventType: isWa ? 'ORDER_CANCELLED_WHATSAPP' : 'ORDER_CANCELLED_MANUAL',
+        eventType: isWa
+          ? 'ORDER_CANCELLED_WHATSAPP'
+          : is48hTimeout
+          ? 'ORDER_AUTO_CANCELLED_48H_COD'
+          : 'ORDER_CANCELLED_MANUAL',
         previousStatus: prevStatusLabel === 'NEW' ? 'Upcoming' : prevStatusLabel,
         newStatus: 'Cancelled',
-        confirmationMethod: isWa ? 'WhatsApp' : 'Manual',
+        confirmationMethod: isWa ? 'WhatsApp' : is48hTimeout ? 'System' : 'Manual',
         adminId: params.source === 'admin' ? params.adminId || 'admin' : undefined,
         adminName: params.source === 'admin' ? params.adminName || 'Admin' : undefined,
         whatsappMessageId: params.wamid,
@@ -5894,6 +7574,8 @@ async function startServer() {
     waSchedulerTickRunning = true;
     const summary = {
       ranAt: new Date(options?.nowMs || Date.now()).toISOString(),
+      prepaidAutoConfirmed: 0,
+      codAutoCancelled48h: 0,
       scheduledDispatched: 0,
       retriesAttempted: 0,
       remindersSent: 0,
@@ -5909,6 +7591,83 @@ async function startServer() {
       const windowStatus = options?.ignoreWindowForTest
         ? { withinWindow: true, istHour: 12, istMinute: 0 }
         : evaluateIstSendingWindow(nowDate, policy.sendingWindowStartHour, policy.sendingWindowEndHour);
+
+      // Hydrate from Firestore if local cache is empty (handles Cloud Run overnight cold starts seamlessly)
+      if (isServerFirestoreEnabled() && readServerOrders().length === 0) {
+        const remoteOrders = await fetchAllOrdersFromFirestore().catch(() => null);
+        if (Array.isArray(remoteOrders) && remoteOrders.length > 0) {
+          writeServerOrders(remoteOrders);
+        }
+      }
+
+      // =========================================================================
+      // STEP 0A (ALWAYS RUNS — 100% INDEPENDENT OF META WHATSAPP API):
+      // Daily 8:00 AM IST Batch Auto-Confirm for Prepaid (PPD) Upcoming Orders
+      //   - Placed before 8:00 AM IST -> auto-confirms SAME DAY at 8:00 AM IST
+      //   - Placed at/after 8:00 AM IST -> auto-confirms NEXT DAY at 8:00 AM IST
+      //   - Moves Upcoming -> Confirmed (NEVER RTD) & auto-creates Delhivery AWB
+      // =========================================================================
+      const initialOrdersSnapshot = readServerOrders();
+      for (const order of initialOrdersSnapshot) {
+        const rawSt = String(order?.orderStatus || '').toLowerCase();
+        const isUpcoming =
+          !order?.customerConfirmed &&
+          !order?.isExpired &&
+          (rawSt === 'new' || rawSt === 'pending' || rawSt === 'cod verification' || rawSt === '');
+        if (!isUpcoming) continue;
+
+        const isPrepaidOrder = String(order?.paymentMode || '').toUpperCase() === 'PREPAID';
+        if (isPrepaidOrder) {
+          // STRICT PAYMENT VERIFICATION GATE: Only server-verified Paid Prepaid orders are eligible for 8:00 AM IST auto-confirm!
+          const isPaymentVerifiedPaid =
+            order.paymentVerified === true && String(order.paymentStatus || '').toLowerCase() === 'paid';
+          if (!isPaymentVerifiedPaid) {
+            continue;
+          }
+          const cutoffIso = order.autoConfirmScheduledAt || computeNextPrepaid8AmCutoffIso(order.createdAt);
+          const cutoffMs = new Date(cutoffIso).getTime();
+          if (Number.isFinite(cutoffMs) && cutoffMs <= nowMs) {
+            const confRes = await confirmOrderAtomically({
+              orderId: order.id,
+              method: 'Auto-8AM-Prepaid',
+              confirmationSource: 'Auto 8 AM Prepaid',
+              note: 'Automatic daily 8:00 AM IST batch confirmation for verified Prepaid order.',
+            }).catch((err: any) => {
+              summary.errors.push(`Prepaid 8AM auto-confirm error (${order.id}): ${err?.message || 'unknown'}`);
+              return null;
+            });
+            if (confRes?.confirmed) {
+              summary.prepaidAutoConfirmed++;
+            }
+          }
+          continue;
+        }
+
+        // =========================================================================
+        // STEP 0B (ALWAYS RUNS — 100% INDEPENDENT OF META WHATSAPP API):
+        // 48-Hour Unconfirmed COD Auto-Cancel (Strictly COD Only — NEVER Prepaid!)
+        //   - Restores reserved inventory atomically once & persists to Firestore
+        // =========================================================================
+        const deadlineMs = order.confirmationDeadlineAt
+          ? new Date(order.confirmationDeadlineAt).getTime()
+          : order.createdAt
+          ? new Date(order.createdAt).getTime() + COD_AUTO_CANCEL_MS
+          : NaN;
+        if (Number.isFinite(deadlineMs) && nowMs >= deadlineMs) {
+          const cancelRes = await cancelOrderAtomically({
+            orderId: order.id,
+            source: 'system_48h_timeout',
+            cancellationCategory: 'timeout_48h',
+            reason: 'Auto-cancelled – No customer confirmation within 48 hours.',
+          }).catch((err: any) => {
+            summary.errors.push(`COD 48h auto-cancel error (${order.id}): ${err?.message || 'unknown'}`);
+            return null;
+          });
+          if (cancelRes?.cancelled) {
+            summary.codAutoCancelled48h++;
+          }
+        }
+      }
 
       // 1. Dispatch scheduled confirmations once inside 10 AM - 9 PM IST window (only when Automation is ON)
       const allOrders = readServerOrders();
@@ -6002,7 +7761,7 @@ async function startServer() {
         }
       }
 
-      // 3 & 4. 23-Hour Reminder (atomic once-only) & Manual Follow-Up Flagging
+      // 3 & 4. 23-Hour Reminder (COD only, atomic once-only) & Manual Follow-Up Flagging (COD only)
       const latestOrders = readServerOrders();
       for (const order of latestOrders) {
         const normId = normalizeWaOrderId(order?.id);
@@ -6013,6 +7772,9 @@ async function startServer() {
           (rawSt === 'new' || rawSt === 'pending' || rawSt === 'cod verification' || rawSt === '');
         if (!isUpcoming) continue;
 
+        const isPrepaidOrder = String(order?.paymentMode || '').toUpperCase() === 'PREPAID';
+        if (isPrepaidOrder) continue; // Prepaid auto-confirms at 8:00 AM IST — never send COD YES/NO reminders
+
         const referenceIso = order.confirmationSentAt || order.whatsappSentAt || order.createdAt;
         if (!referenceIso) continue;
         const elapsedHours = (nowMs - new Date(referenceIso).getTime()) / (1000 * 60 * 60);
@@ -6021,22 +7783,18 @@ async function startServer() {
         const processed = readProcessedWhatsAppEvents();
         const alreadyReminded = Boolean(order.reminder23hSent || processed.remindersSent[normId]);
 
-        const isPrepaidOrder = String(order?.paymentMode || '').toUpperCase() === 'PREPAID';
         if (
           policy.enabled &&
           policy.reminder23hEnabled &&
           !alreadyReminded &&
           !waReminderInFlight.has(normId) &&
           elapsedHours >= policy.reminderDelayHours &&
-          order.confirmationSentAt &&
-          (policy.isLegacyTemplateMode || !isPrepaidOrder)
+          order.confirmationSentAt
         ) {
           waReminderInFlight.add(normId);
           try {
-            // Re-verify atomic lock right before sending
             const freshProcessed = readProcessedWhatsAppEvents();
             if (!freshProcessed.remindersSent[normId]) {
-              // Claim reminder slot atomically so concurrent ticks can never send twice
               freshProcessed.remindersSent[normId] = nowIso;
               writeProcessedWhatsAppEvents(freshProcessed);
 
@@ -6069,7 +7827,7 @@ async function startServer() {
           continue;
         }
 
-        // 4. Still no response after follow-up period -> Flag needsManualFollowUp = true (NEVER auto-ship!)
+        // 4. Still no response after follow-up period -> Flag needsManualFollowUp = true (NEVER auto-ship; auto-cancels at 48h!)
         const refreshedOrder = readServerOrders().find((o) => normalizeWaOrderId(o?.id) === normId) || order;
         if (
           refreshedOrder.reminder23hSent &&
@@ -6085,7 +7843,7 @@ async function startServer() {
             activityLog: appendOrderActivity(
               prev,
               'Flagged for Manual Follow-Up',
-              `No customer reply after ${Math.round(elapsedHours)}h (including 23h reminder). Flagged for manual admin follow-up; shipment NOT auto-created.`,
+              `No customer reply after ${Math.round(elapsedHours)}h (including 23h reminder). Flagged for manual admin follow-up; auto-cancels at 48h if still unconfirmed.`,
               'system'
             ),
           }));
@@ -6101,10 +7859,264 @@ async function startServer() {
     return summary;
   }
 
-  // Start real background scheduler (runs every 60 seconds)
+  // =========================================================================
+  // AUTOMATED COURIER TRACKING SYNC (Delhivery Live Poll -> RTD/In Transit/Completed)
+  // Maps real courier scans to: Shipped, In Transit, Out for Delivery,
+  // Delivery Attempted, Delivered (-> Completed), RTO, Lost / Damaged.
+  // =========================================================================
+  let courierTrackingTickRunning = false;
+
+  function mapDelhiveryStatusToSubStatus(
+    rawStatus: string,
+    scans: Array<{ status?: string; note?: string }>
+  ): {
+    subStatus:
+      | 'Manifested'
+      | 'Shipped'
+      | 'In Transit'
+      | 'Out for Delivery'
+      | 'Delivery Attempted'
+      | 'Delivered'
+      | 'RTO'
+      | 'Lost / Damaged';
+    isPickedUp: boolean;
+    isDelivered: boolean;
+    isRto: boolean;
+    isNdr: boolean;
+  } {
+    const combined = `${rawStatus || ''} ${scans[0]?.status || ''} ${scans[0]?.note || ''}`.toLowerCase();
+    if (/\blost\b|\bdamaged\b|\bmissing\b/.test(combined)) {
+      return { subStatus: 'Lost / Damaged', isPickedUp: true, isDelivered: false, isRto: false, isNdr: true };
+    }
+    if (/\brto\b|return to origin|returned to shipper/.test(combined)) {
+      return { subStatus: 'RTO', isPickedUp: true, isDelivered: false, isRto: true, isNdr: false };
+    }
+    if (/\bdelivered\b/.test(combined) && !/undelivered|not delivered/.test(combined)) {
+      return { subStatus: 'Delivered', isPickedUp: true, isDelivered: true, isRto: false, isNdr: false };
+    }
+    if (/out for delivery|\bofd\b|dispatched for delivery/.test(combined)) {
+      return { subStatus: 'Out for Delivery', isPickedUp: true, isDelivered: false, isRto: false, isNdr: false };
+    }
+    if (/undelivered|delivery attempted|\bndr\b|customer unavailable|refused|rescheduled/.test(combined)) {
+      return { subStatus: 'Delivery Attempted', isPickedUp: true, isDelivered: false, isRto: false, isNdr: true };
+    }
+    if (/in transit|hub|bagged|reached|arrived|connected/.test(combined)) {
+      return { subStatus: 'In Transit', isPickedUp: true, isDelivered: false, isRto: false, isNdr: false };
+    }
+    if (/picked up|pickup|shipped|dispatched|handed over/.test(combined)) {
+      return { subStatus: 'Shipped', isPickedUp: true, isDelivered: false, isRto: false, isNdr: false };
+    }
+    return { subStatus: 'Manifested', isPickedUp: false, isDelivered: false, isRto: false, isNdr: false };
+  }
+
+  async function runCourierTrackingSyncTick() {
+    if (courierTrackingTickRunning) {
+      return { skipped: true, reason: 'tracking_sync_in_progress' };
+    }
+    courierTrackingTickRunning = true;
+    const summary = {
+      ranAt: new Date().toISOString(),
+      checked: 0,
+      movedToInTransit: 0,
+      movedToCompleted: 0,
+      updatedSubStatus: 0,
+      errors: [] as string[],
+    };
+
+    try {
+      const dCfg = getEffectiveDelhiveryConfig({});
+      if (!dCfg.apiToken) {
+        return { ...summary, skipped: true, reason: 'delhivery_token_not_configured' };
+      }
+
+      if (isServerFirestoreEnabled() && readServerOrders().length === 0) {
+        const remoteOrders = await fetchAllOrdersFromFirestore().catch(() => null);
+        if (Array.isArray(remoteOrders) && remoteOrders.length > 0) {
+          writeServerOrders(remoteOrders);
+        }
+      }
+
+      const activeOrders = readServerOrders().filter((o) => {
+        const st = String(o?.orderStatus || '').toLowerCase();
+        const awb = String(o?.awb_number || o?.shipmozo?.awb || '').trim();
+        if (!awb || isPlaceholderAwbValue(awb, o?.awbSource)) return false;
+        return (
+          st === 'rtd' ||
+          st.includes('ready to') ||
+          st.includes('transit') ||
+          st.includes('shipped') ||
+          st.includes('dispatched')
+        );
+      });
+
+      const nowIso = new Date().toISOString();
+      const waPolicy = getEffectiveWhatsAppPolicy();
+
+      for (const order of activeOrders.slice(0, 60)) {
+        const awb = String(order.awb_number || order.shipmozo?.awb || '').trim();
+        summary.checked++;
+        try {
+          const trackRes = await fetch(
+            `${dCfg.baseUrl}/api/v1/packages/json/?waybill=${encodeURIComponent(awb)}&token=${encodeURIComponent(dCfg.apiToken)}`,
+            { headers: { Accept: 'application/json' } }
+          );
+          if (!trackRes.ok) continue;
+          const trackData: any = await trackRes.json().catch(() => null);
+          const shipment = trackData?.ShipmentData?.[0]?.Shipment;
+          if (!shipment) continue;
+
+          const scans = (Array.isArray(shipment.Scans) ? shipment.Scans : []).map((s: any) => ({
+            status: String(s?.ScanDetail?.Scan || s?.ScanDetail?.Instructions || 'In Transit'),
+            location: String(s?.ScanDetail?.ScannedLocation || 'En Route'),
+            timestamp: String(s?.ScanDetail?.ScanDateTime || nowIso),
+            note: String(s?.ScanDetail?.Instructions || s?.ScanDetail?.Comment || ''),
+          }));
+          const rawStatus = String(shipment.Status?.Status || scans[0]?.status || 'Manifested');
+          const mapped = mapDelhiveryStatusToSubStatus(rawStatus, scans);
+          const prevStatusLower = String(order.orderStatus || '').toLowerCase();
+          const wasRtd = prevStatusLower === 'rtd' || prevStatusLower.includes('ready to');
+
+          let nextOrderStatus = order.orderStatus;
+          let movedToTransitNow = false;
+          let movedToCompletedNow = false;
+
+          if (mapped.isDelivered) {
+            nextOrderStatus = 'Delivered';
+            movedToCompletedNow = !prevStatusLower.includes('deliver') && prevStatusLower !== 'completed';
+          } else if (mapped.isRto) {
+            nextOrderStatus = 'RTO';
+          } else if (mapped.isPickedUp && wasRtd) {
+            nextOrderStatus = 'In Transit';
+            movedToTransitNow = true;
+          }
+
+          const subChanged = order.trackingSubStatus !== mapped.subStatus || nextOrderStatus !== order.orderStatus;
+          if (!subChanged && order.lastTrackingSyncAt) continue;
+
+          const updated = updateServerOrderById(order.id, (prev) => ({
+            ...prev,
+            orderStatus: nextOrderStatus,
+            trackingSubStatus: mapped.subStatus,
+            lastTrackingSyncAt: nowIso,
+            courierScans: scans.slice(0, 25),
+            dispatchStatus: mapped.isPickedUp ? 'Handed Over' : prev.dispatchStatus || 'Awaiting Pickup Scan',
+            pickedUpAt: mapped.isPickedUp ? prev.pickedUpAt || nowIso : prev.pickedUpAt,
+            deliveredAt: mapped.isDelivered ? prev.deliveredAt || nowIso : prev.deliveredAt,
+            rtoInfo: mapped.isRto
+              ? {
+                  isRto: true,
+                  reason: shipment.Status?.Instructions || 'Returned to Origin (RTO)',
+                  markedAt: prev.rtoInfo?.markedAt || nowIso,
+                  courierRemarks: rawStatus,
+                }
+              : prev.rtoInfo,
+            ndrInfo: mapped.isNdr
+              ? {
+                  hasNdr: true,
+                  reason: shipment.Status?.Instructions || rawStatus,
+                  timestamp: nowIso,
+                  attemptCount: (prev.ndrInfo?.attemptCount || 0) + 1,
+                }
+              : prev.ndrInfo,
+            activityLog: appendOrderActivity(
+              prev,
+              movedToCompletedNow
+                ? 'Order Delivered (Moved to Completed)'
+                : movedToTransitNow
+                ? 'Courier Handover Scan Confirmed (Moved to In Transit)'
+                : `Courier Tracking Update: ${mapped.subStatus}`,
+              `Delhivery AWB ${awb}: ${rawStatus}${scans[0]?.location ? ` at ${scans[0].location}` : ''}.`,
+              'delhivery',
+              movedToCompletedNow ? 'DELIVERED' : movedToTransitNow ? 'COURIER_HANDOVER' : 'TRACKING_SYNC',
+              'Delhivery API'
+            ),
+          }));
+
+          if (updated) {
+            summary.updatedSubStatus++;
+            if (isServerFirestoreEnabled()) {
+              await persistOrderToFirestore(updated).catch(() => {});
+            }
+            if (movedToTransitNow) {
+              summary.movedToInTransit++;
+              if (!waPolicy.isLegacyTemplateMode && waPolicy.orderDispatchTrackingEnabled) {
+                await dispatchLifecycleWhatsAppTemplate({
+                  order: updated,
+                  messageType: 'order_shipped',
+                  awb,
+                  courierName: updated.courier_name || 'Delhivery',
+                }).catch(() => {});
+              }
+            }
+            if (movedToCompletedNow) {
+              summary.movedToCompleted++;
+              if (!waPolicy.isLegacyTemplateMode && waPolicy.deliveredReviewEnabled) {
+                await dispatchLifecycleWhatsAppTemplate({
+                  order: updated,
+                  messageType: 'order_delivered',
+                }).catch(() => {});
+              }
+            }
+          }
+        } catch (err: any) {
+          summary.errors.push(`AWB ${awb}: ${err?.message || 'sync error'}`);
+        }
+      }
+    } catch (err: any) {
+      summary.errors.push(err?.message || 'Courier tracking sync failed');
+    } finally {
+      courierTrackingTickRunning = false;
+    }
+
+    return summary;
+  }
+
+  // Run once 5s after boot (handles Cloud Run overnight cold starts cleanly), every 60s for OMS lifecycle, and every 15m for Delhivery tracking sync
+  setTimeout(() => {
+    void runWhatsAppAutomationTick().catch(() => {});
+  }, 5 * 1000);
   setInterval(() => {
     void runWhatsAppAutomationTick().catch(() => {});
   }, 60 * 1000);
+  setInterval(() => {
+    void runCourierTrackingSyncTick().catch(() => {});
+  }, 15 * 60 * 1000);
+
+  // Authenticated External Cron Endpoint for Google Cloud Scheduler (0 8 * * * & */15 * * * * Asia/Kolkata)
+  app.post('/api/cron/order-lifecycle', async (req: Request, res: Response) => {
+    const cronSecret = (process.env.CRON_SECRET || '').trim();
+    const providedHeader = String(
+      req.headers['x-cron-secret'] ||
+        (String(req.headers.authorization || '').startsWith('Bearer ')
+          ? String(req.headers.authorization || '').slice(7)
+          : '')
+    ).trim();
+
+    let authorized = false;
+    if (cronSecret && providedHeader) {
+      const a = Buffer.from(cronSecret, 'utf-8');
+      const b = Buffer.from(providedHeader, 'utf-8');
+      if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+        authorized = true;
+      }
+    }
+    if (!authorized) {
+      return res.status(401).json({
+        success: false,
+        message: 'Unauthorized cron request. Configure CRON_SECRET and send X-Cron-Secret header.',
+      });
+    }
+
+    const lifecycle = await runWhatsAppAutomationTick();
+    const tracking = await runCourierTrackingSyncTick();
+    return res.json({
+      success: true,
+      ranAt: new Date().toISOString(),
+      timezone: 'Asia/Kolkata',
+      lifecycle,
+      tracking,
+    });
+  });
 
   // Official Meta WhatsApp Cloud API Connectivity Test Endpoint (Restricted to Super Admin)
   const handleWhatsAppTest = async (req: Request, res: Response) => {
@@ -6398,9 +8410,11 @@ async function startServer() {
     });
   });
 
-  app.post('/api/admin/whatsapp/scheduler/run', requireSuperAdmin, async (req: Request, res: Response) => {
-    const nowMs = req.body?.simulatedNowMs ? Number(req.body.simulatedNowMs) : Date.now();
-    const ignoreWindowForTest = Boolean(req.body?.ignoreWindowForTest);
+  app.post('/api/admin/whatsapp/scheduler/run', requireStaffOrAdmin, async (req: Request, res: Response) => {
+    const adminRole = String((req as any).adminUser?.role || '').toLowerCase();
+    const isSuper = adminRole === 'super admin' || adminRole === 'superadmin';
+    const nowMs = isSuper && req.body?.simulatedNowMs ? Number(req.body.simulatedNowMs) : Date.now();
+    const ignoreWindowForTest = isSuper ? Boolean(req.body?.ignoreWindowForTest) : false;
     const result = await runWhatsAppAutomationTick({ nowMs, ignoreWindowForTest });
     return res.json({ success: true, result });
   });
@@ -6546,7 +8560,7 @@ async function startServer() {
   // 2. Manual Order Confirmation by Authorized Admin (Works 100% independently of Meta API)
   app.post('/api/admin/orders/:orderId/confirm-manual', requireStaffOrAdmin, async (req: Request, res: Response) => {
     const orderId = decodeURIComponent(String(req.params.orderId || ''));
-    const { adminConfirmedCustomerContact, note } = req.body || {};
+    const { adminConfirmedCustomerContact, note, confirmationSource } = req.body || {};
 
     if (adminConfirmedCustomerContact !== true) {
       return res.status(400).json({
@@ -6555,10 +8569,22 @@ async function startServer() {
       });
     }
 
+    const allowedSources = [
+      'Phone Call',
+      'WhatsApp Direct',
+      'SMS / Callback',
+      'Repeat Verified Customer',
+      'Other',
+    ];
+    const safeSource = allowedSources.includes(String(confirmationSource || '').trim())
+      ? String(confirmationSource).trim()
+      : 'Phone Call';
+
     const adminUser = (req as any).adminUser || {};
     const result = await confirmOrderAtomically({
       orderId,
       method: 'Manual',
+      confirmationSource: safeSource,
       adminId: String(adminUser.uid || adminUser.email || 'admin'),
       adminName: String(adminUser.name || adminUser.email || 'Admin'),
       note: typeof note === 'string' ? note.trim().slice(0, 300) : undefined,
@@ -6578,10 +8604,10 @@ async function startServer() {
       alreadyConfirmed: Boolean(result.alreadyConfirmed),
       message: result.alreadyConfirmed
         ? result.blockedReason
-        : `Order ${result.order?.id} manually confirmed. ${
+        : `Order ${result.order?.id} manually confirmed (${safeSource}). ${
             result.awb
-              ? `Real Delhivery AWB #${result.awb} generated (remains Confirmed until label download).`
-              : 'Order is Confirmed — you can generate/retry Real Delhivery AWB from the Confirmed tab.'
+              ? `Real Delhivery AWB #${result.awb} generated (stays Confirmed until shipping label generation).`
+              : 'Order is Confirmed — generate shipping label from Confirmed tab to move to RTD.'
           }`,
       order: result.order,
       delhiverySuccess: result.delhiverySuccess,
@@ -6590,15 +8616,527 @@ async function startServer() {
     });
   });
 
+  // 2B. Atomic Bulk Order Confirmation by Authorized Admin (Upcoming -> Confirmed + Delhivery AWB; works independently of Meta API)
+  app.post('/api/admin/orders/confirm-bulk', requireStaffOrAdmin, async (req: Request, res: Response) => {
+    const rawIds = Array.isArray(req.body?.orderIds) ? req.body.orderIds : [];
+    const uniqueIds: string[] = Array.from(
+      new Set<string>(
+        rawIds
+          .map((id: any) => String(id || '').trim())
+          .filter(Boolean)
+      )
+    ).slice(0, 100);
+
+    if (uniqueIds.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please select at least one Upcoming order to confirm.',
+      });
+    }
+
+    const adminUser = (req as any).adminUser || {};
+    const note = typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 300) : 'Bulk confirmed by Admin from Upcoming queue';
+    const confirmationSource = typeof req.body?.confirmationSource === 'string' ? req.body.confirmationSource.trim() : 'Phone Call';
+    const updatedOrders: any[] = [];
+    const results: Array<{ orderId: string; confirmed: boolean; alreadyConfirmed?: boolean; awb?: string | null; error?: string }> = [];
+    let confirmedCount = 0;
+    let alreadyConfirmedCount = 0;
+    let awbGeneratedCount = 0;
+    let failedCount = 0;
+
+    for (const orderId of uniqueIds) {
+      const r = await confirmOrderAtomically({
+        orderId,
+        method: 'Manual',
+        confirmationSource,
+        adminId: String(adminUser.uid || adminUser.email || 'admin'),
+        adminName: String(adminUser.name || adminUser.email || 'Admin'),
+        note,
+      }).catch((err: any) => ({
+        success: false,
+        confirmed: false,
+        blockedReason: err?.message || 'Confirmation error',
+        order: undefined,
+        awb: null,
+        alreadyConfirmed: false,
+      }));
+
+      if (r.order) updatedOrders.push(r.order);
+      if (r.success && r.confirmed) {
+        confirmedCount++;
+        if (r.awb) awbGeneratedCount++;
+        results.push({ orderId, confirmed: true, awb: r.awb || null });
+      } else if (r.success && r.alreadyConfirmed) {
+        alreadyConfirmedCount++;
+        results.push({ orderId, confirmed: false, alreadyConfirmed: true, awb: r.awb || null });
+      } else {
+        failedCount++;
+        results.push({ orderId, confirmed: false, error: r.blockedReason || 'Unable to confirm order' });
+      }
+    }
+
+    return res.json({
+      success: confirmedCount > 0 || alreadyConfirmedCount > 0,
+      confirmedCount,
+      alreadyConfirmedCount,
+      awbGeneratedCount,
+      failedCount,
+      orders: updatedOrders,
+      results,
+      message: `${confirmedCount} order(s) confirmed${awbGeneratedCount > 0 ? ` (${awbGeneratedCount} Delhivery AWB generated)` : ''}${
+        alreadyConfirmedCount > 0 ? `, ${alreadyConfirmedCount} already confirmed` : ''
+      }${failedCount > 0 ? `, ${failedCount} skipped/failed` : ''}. Orders stay in Confirmed until shipping label generation.`,
+    });
+  });
+
+  // 2C. Atomic Individual & Bulk Shipping Label Generation -> Auto-Move to RTD (Prevents duplicate AWB & duplicate labels)
+  const labelGenerationInFlight = new Set<string>();
+
+  async function generateShippingLabelAndMoveToRtd(params: {
+    orderId: string;
+    adminId: string;
+    adminName: string;
+  }): Promise<{
+    success: boolean;
+    alreadyLabeled?: boolean;
+    order?: any;
+    awb?: string;
+    labelFormat?: 'delhivery_official_pdf' | 'thermal_code128';
+    error?: string;
+  }> {
+    const normId = normalizeWaOrderId(params.orderId);
+    if (!normId) return { success: false, error: 'Invalid Order ID.' };
+    if (labelGenerationInFlight.has(normId)) {
+      return { success: false, error: 'Label generation already in progress for this order.' };
+    }
+
+    labelGenerationInFlight.add(normId);
+    try {
+      let targetOrder = readServerOrders().find((o) => normalizeWaOrderId(o?.id) === normId);
+      if (!targetOrder && isServerFirestoreEnabled()) {
+        const remote = await fetchOrderFromFirestore(params.orderId);
+        if (remote?.id) {
+          const all = readServerOrders();
+          all.unshift(remote);
+          writeServerOrders(all);
+          targetOrder = remote;
+        }
+      }
+      if (!targetOrder) {
+        return { success: false, error: `Order ${params.orderId} not found.` };
+      }
+
+      const rawSt = String(targetOrder.orderStatus || '').toLowerCase();
+      if (rawSt.includes('cancel') || rawSt.includes('expire')) {
+        return { success: false, error: `Order ${targetOrder.id} is Cancelled and cannot generate a shipping label.`, order: targetOrder };
+      }
+      const isCod = String(targetOrder.paymentMode || 'COD').toUpperCase() !== 'PREPAID';
+      const isConfirmed =
+        targetOrder.customerConfirmed === true ||
+        rawSt === 'confirmed' ||
+        rawSt === 'rtd' ||
+        rawSt.includes('ready to');
+      if (!isConfirmed || (isCod && targetOrder.customerConfirmed !== true && rawSt !== 'confirmed' && rawSt !== 'rtd')) {
+        return {
+          success: false,
+          error: `Order ${targetOrder.id} is unconfirmed. COD/Upcoming orders MUST be confirmed before generating a shipping label.`,
+          order: targetOrder,
+        };
+      }
+
+      // Duplicate prevention: if already labeled & RTD with real AWB, return existing cleanly
+      const existingAwb = String(targetOrder.awb_number || targetOrder.shipmozo?.awb || '').trim();
+      if (
+        targetOrder.labelGenerated &&
+        existingAwb &&
+        !isPlaceholderAwbValue(existingAwb, targetOrder.awbSource) &&
+        (rawSt === 'rtd' || rawSt.includes('ready to'))
+      ) {
+        return {
+          success: true,
+          alreadyLabeled: true,
+          order: targetOrder,
+          awb: existingAwb,
+          labelFormat: targetOrder.labelFormat || 'thermal_code128',
+        };
+      }
+
+      // Step 1: Reuse existing real Delhivery AWB or create once via Delhivery API
+      let awb = existingAwb && !isPlaceholderAwbValue(existingAwb, targetOrder.awbSource) ? existingAwb : '';
+      let sortCode = targetOrder.delhiverySortCode || '';
+      if (!awb) {
+        const dlvRes = await createDelhiveryShipmentInternal({ order: targetOrder }).catch((err: any) => ({
+          httpStatus: 500,
+          body: { success: false, message: err?.message || 'Delhivery AWB creation failed.' },
+        }));
+        if (!dlvRes?.body?.success || !(dlvRes?.body as any)?.waybill) {
+          const errMsg = dlvRes?.body?.message || 'Delhivery AWB generation failed. Order stays in Confirmed.';
+          updateServerOrderById(targetOrder.id, (prev) => ({
+            ...prev,
+            orderStatus: prev.orderStatus === 'RTD' ? prev.orderStatus : 'Confirmed',
+            delhiveryShipmentStatus: 'failed',
+            delhiveryShipmentError: errMsg,
+          }));
+          return { success: false, error: errMsg, order: readServerOrders().find((o) => o.id === targetOrder.id) || targetOrder };
+        }
+        awb = String((dlvRes.body as any).waybill).trim();
+        sortCode = String((dlvRes.body as any).sortCode || sortCode).trim();
+        targetOrder = readServerOrders().find((o) => normalizeWaOrderId(o?.id) === normId) || targetOrder;
+      }
+
+      // Step 2: Try Official Delhivery Packing Slip PDF link (falls back cleanly to ISO Code-128 thermal label)
+      const dCfg = getEffectiveDelhiveryConfig({});
+      let labelFormat: 'delhivery_official_pdf' | 'thermal_code128' = 'thermal_code128';
+      let savedLabelUrl: string | undefined = targetOrder.label_url_or_data;
+      if (dCfg.apiToken) {
+        try {
+          const slipRes = await fetch(
+            `${dCfg.baseUrl}/api/p/packing_slip?wbns=${encodeURIComponent(awb)}&pdf=true&pdf_size=4R`,
+            { headers: { Authorization: `Token ${dCfg.apiToken}`, Accept: 'application/json' } }
+          );
+          if (slipRes.ok) {
+            const slipJson: any = await slipRes.json().catch(() => null);
+            const slipPkg = Array.isArray(slipJson?.packages) ? slipJson.packages[0] : null;
+            if (slipPkg?.sort_code) sortCode = String(slipPkg.sort_code).trim();
+            if (typeof slipPkg?.pdf_download_link === 'string' && isSafeDelhiveryLabelUrl(slipPkg.pdf_download_link)) {
+              savedLabelUrl = slipPkg.pdf_download_link.trim();
+              labelFormat = 'delhivery_official_pdf';
+            }
+          }
+        } catch {}
+      }
+
+      // Step 3: Atomically save AWB + Label metadata AND transition Confirmed -> RTD
+      const nowIso = new Date().toISOString();
+      const updatedOrder = updateServerOrderById(targetOrder.id, (prev) => {
+        const prevSt = String(prev.orderStatus || '').toLowerCase();
+        const shouldMoveToRtd = prevSt === 'confirmed' || prevSt === 'new' || prevSt === 'rtd';
+        let logs = appendOrderActivity(
+          prev,
+          'Shipping Label Generated & Saved',
+          `Real Delhivery AWB #${awb} (${labelFormat === 'delhivery_official_pdf' ? 'Official Delhivery PDF' : 'ISO Code-128 Thermal Label'}) generated by ${params.adminName}.`,
+          'delhivery',
+          'LABEL_GENERATED',
+          params.adminName
+        );
+        if (shouldMoveToRtd && prevSt !== 'rtd') {
+          logs = [
+            {
+              id: `act_rtd_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              timestamp: nowIso,
+              eventType: 'MOVED_TO_RTD',
+              title: 'Transferred to RTD (Ready To Dispatch)',
+              description: `Order automatically moved from Confirmed → RTD after shipping label generation. Awaiting packing & courier handover scan.`,
+              actorName: params.adminName,
+              source: 'system' as const,
+            },
+            ...logs,
+          ].slice(0, 80);
+        }
+        return {
+          ...prev,
+          awb_number: awb,
+          awbSource: prev.awbSource || 'delhivery_live',
+          delhiverySortCode: sortCode || prev.delhiverySortCode,
+          delhiveryShipmentStatus: 'created',
+          delhiveryShipmentError: undefined,
+          courier_name: prev.courier_name || 'Delhivery Surface Logistics',
+          selected_courier_name: prev.selected_courier_name || 'Delhivery Surface Logistics',
+          labelGenerated: true,
+          labelGeneratedAt: prev.labelGeneratedAt || nowIso,
+          labelDownloaded: true,
+          labelDownloadedAt: nowIso,
+          labelFormat,
+          label_url_or_data: savedLabelUrl || prev.label_url_or_data,
+          orderStatus: shouldMoveToRtd ? 'RTD' : prev.orderStatus,
+          rtdAt: prev.rtdAt || nowIso,
+          packingStatus: prev.packingStatus || 'Unpacked',
+          dispatchStatus: prev.dispatchStatus || 'Awaiting Pickup Scan',
+          trackingSubStatus: prev.trackingSubStatus || 'Manifested',
+          activityLog: logs,
+        };
+      });
+
+      if (updatedOrder && isServerFirestoreEnabled()) {
+        await persistOrderToFirestore(updatedOrder).catch(() => {});
+      }
+
+      recordConfirmationAuditLog({
+        orderId: targetOrder.id,
+        eventType: 'LABEL_GENERATED_MOVED_RTD',
+        previousStatus: 'Confirmed',
+        newStatus: 'RTD',
+        confirmationMethod: 'Manual',
+        adminId: params.adminId,
+        adminName: params.adminName,
+        notes: `Shipping label generated (AWB: ${awb}, format: ${labelFormat}) and moved to RTD.`,
+      });
+
+      return { success: true, order: updatedOrder, awb, labelFormat };
+    } finally {
+      labelGenerationInFlight.delete(normId);
+    }
+  }
+
+  app.post('/api/admin/orders/:orderId/generate-label', requireStaffOrAdmin, async (req: Request, res: Response) => {
+    const orderId = decodeURIComponent(String(req.params.orderId || ''));
+    const adminUser = (req as any).adminUser || {};
+    const result = await generateShippingLabelAndMoveToRtd({
+      orderId,
+      adminId: String(adminUser.uid || adminUser.email || 'admin'),
+      adminName: String(adminUser.name || adminUser.email || 'Admin'),
+    });
+    if (!result.success) {
+      return res.status(400).json({ success: false, message: result.error, order: result.order });
+    }
+    return res.json({
+      success: true,
+      alreadyLabeled: Boolean(result.alreadyLabeled),
+      awb: result.awb,
+      labelFormat: result.labelFormat,
+      order: result.order,
+      message: result.alreadyLabeled
+        ? `Label already exists for Order ${orderId} (AWB: ${result.awb}).`
+        : `Label generated (AWB: ${result.awb}) and Order ${orderId} moved to RTD!`,
+    });
+  });
+
+  app.post('/api/admin/orders/labels/generate-bulk', requireStaffOrAdmin, async (req: Request, res: Response) => {
+    const rawIds = Array.isArray(req.body?.orderIds) ? req.body.orderIds : [];
+    const uniqueIds: string[] = Array.from(new Set<string>(rawIds.map((id: any) => String(id || '').trim()).filter(Boolean))).slice(0, 100);
+    if (uniqueIds.length === 0) {
+      return res.status(400).json({ success: false, message: 'Select at least one Confirmed order to generate labels.' });
+    }
+
+    const adminUser = (req as any).adminUser || {};
+    const updatedOrders: any[] = [];
+    const results: Array<{ orderId: string; success: boolean; awb?: string; alreadyLabeled?: boolean; error?: string }> = [];
+    let generatedCount = 0;
+    let alreadyLabeledCount = 0;
+    let failedCount = 0;
+
+    for (const orderId of uniqueIds) {
+      const r = await generateShippingLabelAndMoveToRtd({
+        orderId,
+        adminId: String(adminUser.uid || adminUser.email || 'admin'),
+        adminName: String(adminUser.name || adminUser.email || 'Admin'),
+      });
+      if (r.order) updatedOrders.push(r.order);
+      if (r.success) {
+        if (r.alreadyLabeled) alreadyLabeledCount++;
+        else generatedCount++;
+        results.push({ orderId, success: true, awb: r.awb, alreadyLabeled: r.alreadyLabeled });
+      } else {
+        failedCount++;
+        results.push({ orderId, success: false, error: r.error || 'Label generation failed' });
+      }
+    }
+
+    return res.json({
+      success: generatedCount > 0 || alreadyLabeledCount > 0,
+      generatedCount,
+      alreadyLabeledCount,
+      failedCount,
+      orders: updatedOrders,
+      results,
+      message: `${generatedCount} shipping label(s) generated & moved to RTD${
+        alreadyLabeledCount > 0 ? `, ${alreadyLabeledCount} already had labels` : ''
+      }${failedCount > 0 ? `, ${failedCount} failed (remained in Confirmed)` : ''}.`,
+    });
+  });
+
+  app.post('/api/admin/orders/labels/download-batch', requireStaffOrAdmin, async (req: Request, res: Response) => {
+    const rawIds = Array.isArray(req.body?.orderIds) ? req.body.orderIds : [];
+    const uniqueIds: string[] = Array.from(new Set<string>(rawIds.map((id: any) => String(id || '').trim()).filter(Boolean))).slice(0, 100);
+    const allOrders = readServerOrders();
+    const targets = allOrders.filter((o) => {
+      if (!uniqueIds.includes(o.id)) return false;
+      const awb = String(o.awb_number || o.shipmozo?.awb || '').trim();
+      return Boolean(awb) && !isPlaceholderAwbValue(awb, o.awbSource);
+    });
+
+    if (targets.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'No selected orders have a real Delhivery AWB yet. Generate labels first.',
+      });
+    }
+
+    const dCfg = getEffectiveDelhiveryConfig({});
+    const labelPages = targets.map((order) => {
+      const awb = String(order.awb_number || order.shipmozo?.awb || '').trim();
+      const cust = order.customer || {};
+      const address = [cust.house, cust.address || cust.street, cust.landmark].filter(Boolean).join(', ') || 'Delivery Address';
+      const items = Array.isArray(order.items) ? order.items : [];
+      const itemsSummary =
+        items.length > 0
+          ? items.map((it: any) => `${it.name || 'Apparel'} (${it.size || 'Free'}) x${it.quantity || 1}`).join(', ')
+          : 'RedMode Apparel';
+      const totalQty = items.reduce((acc: number, it: any) => acc + (Number(it.quantity) || 1), 0) || 1;
+      const totalAmount = Number(order.total || 0);
+      const paymentMode = String(order.paymentMode || 'COD').toUpperCase() === 'PREPAID' ? 'Prepaid' : 'COD';
+      const fullHtml = buildDelhiveryThermalLabelHtml({
+        awb,
+        orderId: String(order.id),
+        customerName: String(cust.name || 'Customer'),
+        address,
+        city: String(cust.city || ''),
+        state: String(cust.state || ''),
+        pincode: String(cust.pincode || ''),
+        phone: String(cust.phone || cust.mobile || ''),
+        shippingMode: 'Delhivery Surface',
+        paymentMode,
+        codAmount: paymentMode === 'COD' ? totalAmount : 0,
+        totalAmount,
+        itemsSummary,
+        totalQty,
+        weightKg: Number(order.final_package_weight || 0.45),
+        dimensionsText: `${Number(order.final_package_length || 25)} x ${Number(order.final_package_width || 20)} x ${Number(order.final_package_height || 4)} cm`,
+        sortCode: order.delhiverySortCode || undefined,
+        warehouseName: dCfg.warehouseName || 'REDMODE B2C',
+        pickupAddress: dCfg.pickupAddress || '1807, Zakir Hussain Colony, Meerut, UP',
+        pickupPincode: dCfg.pickupPincode || '250002',
+        pickupPhone: dCfg.pickupPhone || '+91 73027 97464',
+        clientName: dCfg.clientName || 'Redmode',
+        orderDateText: new Date(order.createdAt || Date.now()).toLocaleDateString('en-IN'),
+        autoPrint: false,
+      });
+      const bodyMatch = fullHtml.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
+      return `<div class="batch-label-page">${bodyMatch ? bodyMatch[1] : fullHtml}</div>`;
+    });
+
+    const combinedHtml = `<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>RedMode Batch Shipping Labels (${targets.length})</title>
+  <style>
+    @page { size: 4in 6in; margin: 0; }
+    body { margin: 0; padding: 0; font-family: Arial, Helvetica, sans-serif; background: #f8fafc; }
+    .batch-toolbar { padding: 12px 16px; background: #0f172a; color: #fff; display: flex; justify-content: space-between; align-items: center; font-size: 13px; }
+    .batch-toolbar button { background: #10b981; color: #fff; border: 0; padding: 8px 16px; border-radius: 6px; font-weight: bold; cursor: pointer; }
+    .batch-label-page { page-break-after: always; break-after: page; display: flex; justify-content: center; padding: 12px 0; }
+    .batch-label-page:last-child { page-break-after: auto; break-after: auto; }
+    @media print { .batch-toolbar { display: none !important; } body { background: #fff; } .batch-label-page { padding: 0; } }
+  </style>
+</head>
+<body>
+  <div class="batch-toolbar">
+    <span><strong>REDMODE</strong> • Batch Shipping Labels (${targets.length} Label${targets.length > 1 ? 's' : ''})</span>
+    <button onclick="window.print()">Print / Save as PDF</button>
+  </div>
+  ${labelPages.join('\n')}
+</body>
+</html>`;
+
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="RedMode-Batch-Labels-${targets.length}.html"`);
+    res.setHeader('X-Batch-Label-Count', String(targets.length));
+    return res.send(combinedHtml);
+  });
+
+  // 2D. Update RTD Packing & Dispatch Status (Audit-Logged)
+  app.patch('/api/admin/orders/:orderId/rtd-status', requireStaffOrAdmin, async (req: Request, res: Response) => {
+    const orderId = decodeURIComponent(String(req.params.orderId || ''));
+    const { packingStatus, dispatchStatus } = req.body || {};
+    const adminUser = (req as any).adminUser || {};
+    const adminName = String(adminUser.name || adminUser.email || 'Admin');
+    const nowIso = new Date().toISOString();
+
+    const target = readServerOrders().find((o) => normalizeWaOrderId(o?.id) === normalizeWaOrderId(orderId));
+    if (!target) {
+      return res.status(404).json({ success: false, message: `Order ${orderId} not found.` });
+    }
+
+    const validPacking = packingStatus === 'Packed' || packingStatus === 'Unpacked' ? packingStatus : undefined;
+    const validDispatch =
+      dispatchStatus === 'Awaiting Pickup Scan' ||
+      dispatchStatus === 'Pickup Scheduled' ||
+      dispatchStatus === 'Handed Over'
+        ? dispatchStatus
+        : undefined;
+
+    if (!validPacking && !validDispatch) {
+      return res.status(400).json({ success: false, message: 'Provide valid packingStatus or dispatchStatus.' });
+    }
+
+    const updated = updateServerOrderById(target.id, (prev) => {
+      const nextOrderStatus =
+        validDispatch === 'Handed Over' && String(prev.orderStatus || '').toLowerCase() === 'rtd'
+          ? 'In Transit'
+          : prev.orderStatus;
+      return {
+        ...prev,
+        packingStatus: validPacking || prev.packingStatus || 'Unpacked',
+        packedAt: validPacking === 'Packed' ? nowIso : prev.packedAt,
+        packedBy: validPacking === 'Packed' ? adminName : prev.packedBy,
+        dispatchStatus: validDispatch || prev.dispatchStatus || 'Awaiting Pickup Scan',
+        orderStatus: nextOrderStatus,
+        pickedUpAt: validDispatch === 'Handed Over' ? prev.pickedUpAt || nowIso : prev.pickedUpAt,
+        trackingSubStatus:
+          validDispatch === 'Handed Over' && (!prev.trackingSubStatus || prev.trackingSubStatus === 'Manifested')
+            ? 'Shipped'
+            : prev.trackingSubStatus,
+        activityLog: appendOrderActivity(
+          prev,
+          validDispatch === 'Handed Over'
+            ? 'Courier Handover Confirmed (Moved to In Transit)'
+            : validPacking
+            ? `Packing Status Updated: ${validPacking}`
+            : `Dispatch Status Updated: ${validDispatch}`,
+          `Updated by ${adminName}${validPacking ? ` • Packing: ${validPacking}` : ''}${validDispatch ? ` • Dispatch: ${validDispatch}` : ''}.`,
+          'admin',
+          validDispatch === 'Handed Over' ? 'COURIER_HANDOVER' : 'RTD_UPDATE',
+          adminName
+        ),
+      };
+    });
+
+    if (updated && isServerFirestoreEnabled()) {
+      await persistOrderToFirestore(updated).catch(() => {});
+    }
+
+    return res.json({
+      success: true,
+      order: updated,
+      message:
+        validDispatch === 'Handed Over'
+          ? `Order ${target.id} marked Handed Over and moved to In Transit.`
+          : `Order ${target.id} RTD status updated.`,
+    });
+  });
+
+  // 2E. On-Demand Courier Tracking Sync (RTD -> In Transit -> Delivered/Completed)
+  app.post('/api/admin/orders/sync-tracking', requireStaffOrAdmin, async (_req: Request, res: Response) => {
+    const result = await runCourierTrackingSyncTick();
+    return res.json({
+      success: true,
+      result,
+      orders: readServerOrders(),
+    });
+  });
+
   // 3. Atomic Admin Order Cancellation (Restores stock exactly once, blocks Delhivery)
   app.post('/api/admin/orders/:orderId/cancel', requireStaffOrAdmin, async (req: Request, res: Response) => {
     const orderId = decodeURIComponent(String(req.params.orderId || ''));
     const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 240) : undefined;
+    const allowedCategories = [
+      'customer_requested',
+      'customer_replied_no',
+      'timeout_48h',
+      'payment_failure',
+      'admin_cancelled',
+      'other',
+    ];
+    const cancellationCategory = allowedCategories.includes(String(req.body?.cancellationCategory || ''))
+      ? (String(req.body.cancellationCategory) as any)
+      : 'admin_cancelled';
     const adminUser = (req as any).adminUser || {};
 
     const result = await cancelOrderAtomically({
       orderId,
       source: 'admin',
+      cancellationCategory,
       adminId: String(adminUser.uid || adminUser.email || 'admin'),
       adminName: String(adminUser.name || adminUser.email || 'Admin'),
       reason,
@@ -6840,17 +9378,18 @@ async function startServer() {
   // LIVE OTP AUTHENTICATION & SMS DISPATCH
   // ==========================================
   interface StoredOtpRecord {
-    code: string;
+    challengeId: string;
+    codeHash: string;
     expiresAt: number;
     attempts: number;
-    purpose: 'customer' | 'admin';
+    purpose: 'customer' | 'admin' | 'admin_test';
     sessionId?: string;
   }
 
   const activeOtpStore: Record<string, StoredOtpRecord> = {};
   const DEFAULT_TWOFACTOR_KEY = (process.env.TWOFACTOR_API_KEY || '').trim();
 
-  // Clean expired OTPs every 5 minutes
+  // Clean expired OTPs and replay/attempt caches every 5 minutes
   setInterval(() => {
     const now = Date.now();
     for (const [phone, record] of Object.entries(activeOtpStore)) {
@@ -6858,18 +9397,48 @@ async function startServer() {
         delete activeOtpStore[phone];
       }
     }
+    for (const [jti, exp] of consumedOtpChallengeIds.entries()) {
+      if (exp < now) consumedOtpChallengeIds.delete(jti);
+    }
+    for (const [jti, rec] of otpChallengeAttempts.entries()) {
+      if (rec.expiresAt < now) otpChallengeAttempts.delete(jti);
+    }
+    for (const [jti, exp] of revokedAdminTokenIds.entries()) {
+      if (exp < now) revokedAdminTokenIds.delete(jti);
+    }
+    for (const [jti, exp] of revokedCustomerTokenIds.entries()) {
+      if (exp < now) revokedCustomerTokenIds.delete(jti);
+    }
   }, 5 * 60 * 1000);
 
-  // Dynamic SMS & OTP Gateway Configuration Cache (Initialized from private data/integrations-config.json)
-  const smsConfigFile = path.join(__dirname, 'public', 'sms-config.json');
+  // Dynamic SMS & OTP Gateway Configuration Cache (Initialized strictly from private data/integrations-config.json)
   let dynamicSmsConfig: any = readServerIntegrations().smsSettings || null;
-  if (!dynamicSmsConfig) {
-    try {
-      if (fs.existsSync(smsConfigFile)) {
-        dynamicSmsConfig = JSON.parse(fs.readFileSync(smsConfigFile, 'utf-8'));
-      }
-    } catch {}
-  }
+
+  // Sliding-window rate limiters for OTP send, resend cooldown & verify endpoints
+  const otpIpRateMap: Record<string, { count: number; resetAt: number }> = {};
+  const otpMobileRateMap: Record<string, { count: number; resetAt: number }> = {};
+  const otpResendCooldownMap: Record<string, number> = {};
+  const otpVerifyRateMap: Record<string, { count: number; resetAt: number }> = {};
+  const otpVerifyMobileRateMap: Record<string, { count: number; resetAt: number }> = {};
+
+  const checkRateLimit = (
+    bucket: Record<string, { count: number; resetAt: number }>,
+    key: string,
+    maxRequests: number,
+    windowMs: number
+  ): { allowed: boolean; retryAfterSec: number } => {
+    const now = Date.now();
+    const rec = bucket[key];
+    if (!rec || now >= rec.resetAt) {
+      bucket[key] = { count: 1, resetAt: now + windowMs };
+      return { allowed: true, retryAfterSec: 0 };
+    }
+    if (rec.count >= maxRequests) {
+      return { allowed: false, retryAfterSec: Math.max(1, Math.ceil((rec.resetAt - now) / 1000)) };
+    }
+    rec.count += 1;
+    return { allowed: true, retryAfterSec: 0 };
+  };
 
   // 1. Get Saved SMS & OTP Settings + Environment Connection Status
   app.get('/api/admin/sms-settings', requireSuperAdmin, async (_req: Request, res: Response) => {
@@ -6903,13 +9472,15 @@ async function startServer() {
         }
       : null;
 
+    const effectiveWa = getEffectiveWhatsAppCreds(undefined, undefined, undefined, true);
+
     return res.json({
       success: true,
       settings: safeSettings,
       twoFactorBalance,
       envConnected: {
         fast2sms: Boolean(process.env.FAST2SMS_API_KEY && process.env.FAST2SMS_API_KEY.trim().length >= 8),
-        meta_whatsapp: Boolean(process.env.WHATSAPP_CLOUD_TOKEN && process.env.WHATSAPP_PHONE_NUMBER_ID),
+        meta_whatsapp: Boolean(effectiveWa.token && effectiveWa.phoneNumberId),
         twofactor: Boolean(DEFAULT_TWOFACTOR_KEY && DEFAULT_TWOFACTOR_KEY.length >= 8),
       },
     });
@@ -6962,8 +9533,155 @@ async function startServer() {
     return false;
   };
 
-  // 3. Live Test OTP Dispatcher Tool
-  app.post('/api/sms/test-send', async (req: Request, res: Response) => {
+  // Unified Official Meta WhatsApp Cloud API OTP Dispatcher
+  // Automatically inherits credentials from WhatsApp Integration / Cloud Run Env / SMS Gateway settings
+  const dispatchMetaWhatsAppOtp = async (
+    cleanMobile: string,
+    otpCode: string,
+    expiryMinutes: number,
+    gwOverride?: any
+  ): Promise<{
+    ok: boolean;
+    needsCredentials?: boolean;
+    phoneNumberId?: string;
+    messageId?: string;
+    templateUsed?: string;
+    waData?: any;
+    error?: string;
+  }> => {
+    const tokenOverride = !isPlaceholderCredential(gwOverride?.accessToken) ? gwOverride.accessToken : undefined;
+    const phoneIdOverride = !isPlaceholderCredential(gwOverride?.phoneNumberId) ? gwOverride.phoneNumberId : undefined;
+    const wabaIdOverride = !isPlaceholderCredential(gwOverride?.wabaId) ? gwOverride.wabaId : undefined;
+    const creds = getEffectiveWhatsAppCreds(tokenOverride, phoneIdOverride, wabaIdOverride, true);
+    const waToken = creds.token;
+    const waPhoneId = creds.phoneNumberId;
+
+    if (!waToken || waToken.length < 15 || !waPhoneId) {
+      return {
+        ok: false,
+        needsCredentials: true,
+        error: 'Meta WhatsApp Cloud API credentials are missing.',
+      };
+    }
+
+    const tplName = (
+      gwOverride?.templateName ||
+      process.env.WHATSAPP_OTP_TEMPLATE ||
+      'redmode_otp_verification'
+    ).trim();
+    const preferredLang = (
+      gwOverride?.languageCode ||
+      process.env.WHATSAPP_TEMPLATE_LANGUAGE ||
+      'en'
+    ).trim();
+    const langCandidates = Array.from(
+      new Set([preferredLang, preferredLang === 'en' ? 'en_US' : 'en'])
+    );
+
+    let lastData: any = null;
+    let lastStatus = 400;
+
+    for (const langCode of langCandidates) {
+      // 1. Official Meta Authentication Template with Copy Code button (url button index 0)
+      let waRes = await fetch(`https://graph.facebook.com/v21.0/${waPhoneId}/messages`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${waToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          messaging_product: 'whatsapp',
+          recipient_type: 'individual',
+          to: `91${cleanMobile}`,
+          type: 'template',
+          template: {
+            name: tplName,
+            language: { code: langCode },
+            components: [
+              {
+                type: 'body',
+                parameters: [{ type: 'text', text: otpCode }],
+              },
+              {
+                type: 'button',
+                sub_type: 'url',
+                index: '0',
+                parameters: [{ type: 'text', text: otpCode }],
+              },
+            ],
+          },
+        }),
+      });
+      lastStatus = waRes.status;
+      lastData = await waRes.json().catch(() => ({}));
+      if (waRes.ok && lastData?.messages) {
+        return {
+          ok: true,
+          phoneNumberId: waPhoneId,
+          messageId: lastData.messages[0]?.id,
+          templateUsed: `${tplName} (${langCode})`,
+          waData: lastData,
+        };
+      }
+
+      // 2. Fallback to Body-only Template if Authentication template was created without Copy Code button
+      const errCode = Number(lastData?.error?.code || 0);
+      if (errCode !== 132001) {
+        waRes = await fetch(`https://graph.facebook.com/v21.0/${waPhoneId}/messages`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${waToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            messaging_product: 'whatsapp',
+            recipient_type: 'individual',
+            to: `91${cleanMobile}`,
+            type: 'template',
+            template: {
+              name: tplName,
+              language: { code: langCode },
+              components: [
+                {
+                  type: 'body',
+                  parameters: [{ type: 'text', text: otpCode }],
+                },
+              ],
+            },
+          }),
+        });
+        lastStatus = waRes.status;
+        lastData = await waRes.json().catch(() => ({}));
+        if (waRes.ok && lastData?.messages) {
+          return {
+            ok: true,
+            phoneNumberId: waPhoneId,
+            messageId: lastData.messages[0]?.id,
+            templateUsed: `${tplName} (${langCode})`,
+            waData: lastData,
+          };
+        }
+      }
+    }
+
+    // Do NOT silently fall back to free-form text for OTPs: Meta returns HTTP 200 OK
+    // for text messages outside the 24h window and then silently drops delivery (131047).
+    const metaErrCode = Number(lastData?.error?.code || 0);
+    const metaErrMsg =
+      metaErrCode === 132001
+        ? `Meta template "${tplName}" not found or not yet approved for language (${langCandidates.join(' / ')}). Create & approve it in Meta WhatsApp Manager.`
+        : lastData?.error?.error_user_msg || lastData?.error?.message || `HTTP ${lastStatus}`;
+
+    return {
+      ok: false,
+      phoneNumberId: waPhoneId,
+      waData: lastData,
+      error: metaErrMsg,
+    };
+  };
+
+  // 3. Live Test OTP Dispatcher Tool (Super Admin Only)
+  app.post('/api/sms/test-send', requireSuperAdmin, async (req: Request, res: Response) => {
     const { mobile, providerId, gatewayConfig, simulate } = req.body || {};
     if (!mobile) {
       return res.status(400).json({ success: false, message: 'Recipient mobile number is required.' });
@@ -6973,13 +9691,16 @@ async function startServer() {
       return res.status(400).json({ success: false, message: 'Please enter a valid 10-digit Indian mobile number.' });
     }
     let testOtp = Math.floor(100000 + crypto.randomInt(0, 900000)).toString();
+    const testChallengeId = crypto.randomBytes(16).toString('hex');
+    const testExpiresAt = Date.now() + 10 * 60 * 1000;
 
-    // Store test OTP in activeOtpStore so it can also be verified immediately
-    activeOtpStore[cleanMobile] = {
-      code: testOtp,
-      expiresAt: Date.now() + 10 * 60 * 1000,
+    // Isolate admin test OTPs under a separate key so they never overwrite a real customer's active OTP
+    activeOtpStore[`test:${cleanMobile}`] = {
+      challengeId: testChallengeId,
+      codeHash: hashOtpCode(testChallengeId, cleanMobile, testOtp, testExpiresAt, 'admin_test'),
+      expiresAt: testExpiresAt,
       attempts: 0,
-      purpose: 'customer',
+      purpose: 'admin_test',
     };
 
     if (simulate) {
@@ -6989,138 +9710,46 @@ async function startServer() {
         testOtp,
         channel: 'sandbox',
         message: `Sandbox Test OTP generated for +91 ${cleanMobile}: ${testOtp}`,
-        details: `Use code ${testOtp} in the Customer Sign-In modal to test verification immediately.`,
+        details: `Sandbox test code generated for admin diagnostics only (isolated from customer login sessions).`,
       });
     }
 
     const gw = gatewayConfig || dynamicSmsConfig?.gateways?.find((g: any) => g.id === providerId);
-    const prov = gw?.provider || providerId || 'twofactor';
+    const prov = gw?.provider || providerId || 'meta_whatsapp';
 
     if (prov === 'meta_whatsapp') {
-      const waToken = (
-        !isPlaceholderCredential(gw?.accessToken)
-          ? gw.accessToken
-          : process.env.WHATSAPP_CLOUD_TOKEN || ''
-      ).trim();
-      const waPhoneId = (
-        !isPlaceholderCredential(gw?.phoneNumberId)
-          ? gw.phoneNumberId
-          : process.env.WHATSAPP_PHONE_NUMBER_ID || ''
-      ).trim();
-
-      if (!waToken || waToken.length < 15 || !waPhoneId) {
-        return res.status(400).json({
-          success: false,
-          needsCredentials: true,
-          testOtp,
-          message: 'Meta WhatsApp Cloud API credentials are missing.',
-          error: `Please provide a valid Phone Number ID and System Access Token in settings. (Generated Sandbox OTP for testing: ${testOtp})`,
-        });
-      }
       try {
-        const tplName = (gw?.templateName || 'redmode_otp_verification').trim();
-        const tplLang = (gw?.languageCode || 'en_US').trim();
-
-        // 1. Try Official Meta Authentication Template (with Copy Code button parameter)
-        let waRes = await fetch(`https://graph.facebook.com/v21.0/${waPhoneId}/messages`, {
-          method: 'POST',
-          headers: {
-            'Authorization': `Bearer ${waToken}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            messaging_product: 'whatsapp',
-            to: `91${cleanMobile}`,
-            type: 'template',
-            template: {
-              name: tplName,
-              language: { code: tplLang },
-              components: [
-                {
-                  type: 'body',
-                  parameters: [{ type: 'text', text: testOtp }],
-                },
-                {
-                  type: 'button',
-                  sub_type: 'url',
-                  index: '0',
-                  parameters: [{ type: 'text', text: testOtp }],
-                },
-              ],
-            },
-          }),
-        });
-        let waData: any = await waRes.json();
-
-        // 2. Fallback to Body-only Template if template doesn't have a URL/Copy button
-        if (!waRes.ok) {
-          waRes = await fetch(`https://graph.facebook.com/v21.0/${waPhoneId}/messages`, {
-            method: 'POST',
-            headers: {
-              'Authorization': `Bearer ${waToken}`,
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({
-              messaging_product: 'whatsapp',
-              to: `91${cleanMobile}`,
-              type: 'template',
-              template: {
-                name: tplName,
-                language: { code: tplLang },
-                components: [
-                  {
-                    type: 'body',
-                    parameters: [{ type: 'text', text: testOtp }],
-                  },
-                ],
-              },
-            }),
+        const result = await dispatchMetaWhatsAppOtp(cleanMobile, testOtp, 10, gw);
+        if (result.needsCredentials) {
+          return res.status(400).json({
+            success: false,
+            needsCredentials: true,
+            testOtp,
+            message: 'Meta WhatsApp Cloud API credentials are missing.',
+            error: `Please provide a valid Phone Number ID and System Access Token in WhatsApp or OTP settings. (Generated Sandbox OTP for testing: ${testOtp})`,
           });
-          waData = await waRes.json();
         }
-
-        // 3. Also send direct text message (delivers immediately if customer messaged within 24h)
-        if (!waRes.ok) {
-          waRes = await fetch(`https://graph.facebook.com/v21.0/${waPhoneId}/messages`, {
-            method: 'POST',
-            headers: {
-              'Authorization': `Bearer ${waToken}`,
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({
-              messaging_product: 'whatsapp',
-              recipient_type: 'individual',
-              to: `91${cleanMobile}`,
-              type: 'text',
-              text: {
-                body: `[REDMODE]: Your verification OTP is ${testOtp}. Valid for 10 minutes.`,
-              },
-            }),
-          });
-          waData = await waRes.json();
-        }
-
-        if (waRes.ok && waData?.messages) {
+        if (result.ok) {
           return res.json({
             success: true,
             channel: 'whatsapp',
             testOtp,
-            message: `Official Meta WhatsApp OTP (${testOtp}) sent to +91 ${cleanMobile} successfully! Message ID: ${waData.messages[0]?.id}`,
-            details: `Dispatched via Live RedMode WhatsApp Cloud API (Phone ID: ${waPhoneId}).`,
-          });
-        } else {
-          const isSelfNumber = cleanMobile === '7302797464' && waData?.error?.code === 100;
-          return res.status(400).json({
-            success: false,
-            testOtp,
-            message: isSelfNumber
-              ? `Cannot send WhatsApp message to +91 7302797464 because +91 7302797464 is your own Meta WhatsApp Business Sender Number!`
-              : `Meta API returned an error: ${waData?.error?.message || 'Check Access Token & Phone Number ID'}`,
-            error: isSelfNumber
-              ? `Meta WhatsApp Cloud API does not allow a business sender number (+91 7302797464) to send messages to itself. Please enter any other 10-digit mobile number in "Recipient Mobile Number" to test live WhatsApp OTP delivery! (Fallback Test OTP: ${testOtp})`
-              : `${waData?.error?.error_user_msg || waData?.error?.message || 'Invalid credentials'}. (Fallback Test OTP: ${testOtp})`,
+            message: `Official Meta WhatsApp OTP (${testOtp}) sent to +91 ${cleanMobile} successfully! Message ID: ${result.messageId}`,
+            details: `Dispatched via Live RedMode WhatsApp Cloud API (Phone ID: ${result.phoneNumberId}, Template: ${result.templateUsed}).`,
           });
         }
+        const waData = result.waData;
+        const isSelfNumber = cleanMobile === '7302797464' && waData?.error?.code === 100;
+        return res.status(400).json({
+          success: false,
+          testOtp,
+          message: isSelfNumber
+            ? `Cannot send WhatsApp message to +91 7302797464 because +91 7302797464 is your own Meta WhatsApp Business Sender Number!`
+            : `Meta API returned an error: ${waData?.error?.message || result.error || 'Check Access Token & Phone Number ID'}`,
+          error: isSelfNumber
+            ? `Meta WhatsApp Cloud API does not allow a business sender number (+91 7302797464) to send messages to itself. Please enter any other 10-digit mobile number in "Recipient Mobile Number" to test live WhatsApp OTP delivery! (Fallback Test OTP: ${testOtp})`
+            : `${result.error || 'Invalid credentials'}. (Fallback Test OTP: ${testOtp})`,
+        });
       } catch (err: any) {
         return res.status(500).json({ success: false, message: `Meta WhatsApp request failed: ${err.message}` });
       }
@@ -7146,9 +9775,15 @@ async function startServer() {
         if (tfRes.ok && tfData.Status === 'Success') {
           if (tfData.OTP) {
             testOtp = String(tfData.OTP).trim();
-            activeOtpStore[cleanMobile].code = testOtp;
+            activeOtpStore[`test:${cleanMobile}`].codeHash = hashOtpCode(
+              testChallengeId,
+              cleanMobile,
+              testOtp,
+              testExpiresAt,
+              'admin_test'
+            );
           }
-          activeOtpStore[cleanMobile].sessionId = tfData.Details;
+          activeOtpStore[`test:${cleanMobile}`].sessionId = tfData.Details;
           return res.json({
             success: true,
             channel: '2factor',
@@ -7274,27 +9909,55 @@ async function startServer() {
     return res.status(400).json({ success: false, message: `Unsupported provider: ${prov}` });
   });
 
-  // 4. Send Real OTP (via Active Provider: 2Factor.in, Meta WhatsApp, Fast2SMS, or MSG91)
+  // 4. Send Real OTP (Primary: Official Meta WhatsApp Cloud API, with optional SMS fallback)
   app.post('/api/otp/send-otp', async (req: Request, res: Response) => {
-    const { mobile, purpose = 'customer', smsSettings } = req.body || {};
+    const clientIp =
+      String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'local')
+        .split(',')[0]
+        .trim();
+    const ipLimit = checkRateLimit(otpIpRateMap, clientIp, 5, 10 * 60 * 1000);
+    if (!ipLimit.allowed) {
+      return res.status(429).json({
+        success: false,
+        message: `Too many OTP requests. Please wait ${Math.ceil(ipLimit.retryAfterSec / 60)} minute(s) and try again.`,
+      });
+    }
+
+    const { mobile, purpose = 'customer' } = req.body || {};
     if (!mobile) {
       return res.status(400).json({ success: false, message: 'Mobile number is required.' });
     }
 
-    // Merge incoming smsSettings safely while strictly preserving server-stored secrets (never write secrets to public/)
+    // Strictly load SMS/OTP configuration from server-side storage; never allow unauthenticated callers to mutate it
     const serverCfg = readServerIntegrations();
-    const baseSms = serverCfg.smsSettings || dynamicSmsConfig;
-    if (smsSettings && typeof smsSettings === 'object' && Array.isArray(smsSettings.gateways)) {
-      const merged = mergeIntegrationsConfigPreservingSecrets({ smsSettings: baseSms }, { smsSettings });
-      dynamicSmsConfig = merged.smsSettings;
-    } else if (baseSms) {
-      dynamicSmsConfig = baseSms;
+    if (serverCfg.smsSettings) {
+      dynamicSmsConfig = serverCfg.smsSettings;
     }
 
     const cleanMobile = String(mobile).replace(/\D/g, '').slice(-10);
-    if (cleanMobile.length !== 10) {
+    if (cleanMobile.length !== 10 || !/^[6-9]\d{9}$/.test(cleanMobile)) {
       return res.status(400).json({ success: false, message: 'Please enter a valid 10-digit Indian mobile number.' });
     }
+
+    // Enforce 30-second resend cooldown per mobile number
+    const cooldownUntil = otpResendCooldownMap[cleanMobile] || 0;
+    if (Date.now() < cooldownUntil) {
+      const waitSec = Math.max(1, Math.ceil((cooldownUntil - Date.now()) / 1000));
+      return res.status(429).json({
+        success: false,
+        retryAfterSec: waitSec,
+        message: `Please wait ${waitSec} seconds before requesting another OTP for +91 ${cleanMobile}.`,
+      });
+    }
+
+    const mobileLimit = checkRateLimit(otpMobileRateMap, cleanMobile, 3, 10 * 60 * 1000);
+    if (!mobileLimit.allowed) {
+      return res.status(429).json({
+        success: false,
+        message: `OTP already sent recently to +91 ${cleanMobile}. Please wait a few minutes before requesting again.`,
+      });
+    }
+    otpResendCooldownMap[cleanMobile] = Date.now() + 30 * 1000;
 
     if (dynamicSmsConfig?.enabled === false) {
       return res.status(503).json({
@@ -7303,14 +9966,26 @@ async function startServer() {
       });
     }
 
-    const expiryMinutes = Number(dynamicSmsConfig?.otpExpiryMinutes) || 10;
-    // Generate cryptographic 6-digit OTP
-    let generatedOtp = Math.floor(100000 + crypto.randomInt(0, 900000)).toString();
+    const expiryMinutes = Math.min(15, Math.max(2, Number(dynamicSmsConfig?.otpExpiryMinutes) || 10));
+    const otpPurpose: 'customer' | 'admin' = purpose === 'admin' ? 'admin' : 'customer';
+    const challengeId = crypto.randomBytes(16).toString('hex');
+    const expiresAt = Date.now() + expiryMinutes * 60 * 1000;
+
+    // Invalidate any previous unexpired challenge for this mobile number so only the newest OTP works
+    const prevRecord = activeOtpStore[cleanMobile];
+    if (prevRecord?.challengeId) {
+      consumedOtpChallengeIds.set(prevRecord.challengeId, prevRecord.expiresAt);
+      otpChallengeAttempts.delete(prevRecord.challengeId);
+    }
+
+    // Generate cryptographic 6-digit OTP and store ONLY its HMAC hash
+    let generatedOtp = crypto.randomInt(100000, 1000000).toString();
     activeOtpStore[cleanMobile] = {
-      code: generatedOtp,
-      expiresAt: Date.now() + expiryMinutes * 60 * 1000,
+      challengeId,
+      codeHash: hashOtpCode(challengeId, cleanMobile, generatedOtp, expiresAt, otpPurpose),
+      expiresAt,
       attempts: 0,
-      purpose: purpose === 'admin' ? 'admin' : 'customer',
+      purpose: otpPurpose,
     };
 
     let deliveredVia = 'sandbox';
@@ -7321,111 +9996,19 @@ async function startServer() {
     // Helper functions for providers
     const tryMetaWhatsApp = async () => {
       const waGw = dynamicSmsConfig?.gateways?.find((g: any) => g.provider === 'meta_whatsapp');
-      if (hasExplicitGateways && (!waGw || waGw.enabled === false)) return false;
       if (waGw && waGw.enabled === false) return false;
-      const waToken = (
-        !isPlaceholderCredential(waGw?.accessToken)
-          ? waGw.accessToken
-          : process.env.WHATSAPP_CLOUD_TOKEN || ''
-      ).trim();
-      const waPhoneId = (
-        !isPlaceholderCredential(waGw?.phoneNumberId)
-          ? waGw.phoneNumberId
-          : process.env.WHATSAPP_PHONE_NUMBER_ID || ''
-      ).trim();
-
-      if (waToken && waPhoneId && waToken.length >= 15) {
-        try {
-          const tplName = (waGw?.templateName || 'redmode_otp_verification').trim();
-          const tplLang = (waGw?.languageCode || 'en_US').trim();
-
-          // 1. Try Official Meta Authentication Template (with Copy Code button parameter)
-          let waRes = await fetch(`https://graph.facebook.com/v21.0/${waPhoneId}/messages`, {
-            method: 'POST',
-            headers: {
-              'Authorization': `Bearer ${waToken}`,
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({
-              messaging_product: 'whatsapp',
-              to: `91${cleanMobile}`,
-              type: 'template',
-              template: {
-                name: tplName,
-                language: { code: tplLang },
-                components: [
-                  {
-                    type: 'body',
-                    parameters: [{ type: 'text', text: generatedOtp }],
-                  },
-                  {
-                    type: 'button',
-                    sub_type: 'url',
-                    index: '0',
-                    parameters: [{ type: 'text', text: generatedOtp }],
-                  },
-                ],
-              },
-            }),
-          });
-
-          // 2. Fallback to Body-only Template if template doesn't have a button
-          if (!waRes.ok) {
-            waRes = await fetch(`https://graph.facebook.com/v21.0/${waPhoneId}/messages`, {
-              method: 'POST',
-              headers: {
-                'Authorization': `Bearer ${waToken}`,
-                'Content-Type': 'application/json',
-              },
-              body: JSON.stringify({
-                messaging_product: 'whatsapp',
-                to: `91${cleanMobile}`,
-                type: 'template',
-                template: {
-                  name: tplName,
-                  language: { code: tplLang },
-                  components: [
-                    {
-                      type: 'body',
-                      parameters: [{ type: 'text', text: generatedOtp }],
-                    },
-                  ],
-                },
-              }),
-            });
-          }
-
-          // 3. Fallback to direct text message (delivers if customer messaged within 24h)
-          if (!waRes.ok) {
-            waRes = await fetch(`https://graph.facebook.com/v21.0/${waPhoneId}/messages`, {
-              method: 'POST',
-              headers: {
-                'Authorization': `Bearer ${waToken}`,
-                'Content-Type': 'application/json',
-              },
-              body: JSON.stringify({
-                messaging_product: 'whatsapp',
-                recipient_type: 'individual',
-                to: `91${cleanMobile}`,
-                type: 'text',
-                text: {
-                  body: `Your REDMODE verification code is: ${generatedOtp}. Valid for ${expiryMinutes} minutes. Do not share this code with anyone.`,
-                },
-              }),
-            });
-          }
-
-          if (waRes.ok) {
-            deliveredVia = 'whatsapp';
-            deliverySuccess = true;
-            return true;
-          } else {
-            const errJson: any = await waRes.json().catch(() => ({}));
-            providerDiagnostics.push(`WhatsApp: ${errJson?.error?.message || waRes.status}`);
-          }
-        } catch (e: any) {
-          providerDiagnostics.push(`WhatsApp: ${e?.message || 'network error'}`);
+      try {
+        const result = await dispatchMetaWhatsAppOtp(cleanMobile, generatedOtp, expiryMinutes, waGw);
+        if (result.ok) {
+          deliveredVia = 'whatsapp';
+          deliverySuccess = true;
+          return true;
         }
+        if (result.error) {
+          providerDiagnostics.push(`WhatsApp: ${result.error}`);
+        }
+      } catch (e: any) {
+        providerDiagnostics.push(`WhatsApp: ${e?.message || 'network error'}`);
       }
       return false;
     };
@@ -7447,7 +10030,13 @@ async function startServer() {
           if (tfRes.ok && tfData.Status === 'Success') {
             if (tfData.OTP) {
               generatedOtp = String(tfData.OTP).trim();
-              activeOtpStore[cleanMobile].code = generatedOtp;
+              activeOtpStore[cleanMobile].codeHash = hashOtpCode(
+                challengeId,
+                cleanMobile,
+                generatedOtp,
+                expiresAt,
+                otpPurpose
+              );
             }
             activeOtpStore[cleanMobile].sessionId = tfData.Details;
             deliveredVia = '2factor';
@@ -7553,24 +10142,25 @@ async function startServer() {
       return false;
     };
 
-    // Dispatch via active gateway + configured fallback channel
+    // Dispatch via active gateway (Default: Official Meta WhatsApp Cloud API) + optional fallback
     const activeProv =
-      dynamicSmsConfig?.activeProviderId !== undefined
+      dynamicSmsConfig?.activeProviderId !== undefined && dynamicSmsConfig?.activeProviderId !== ''
         ? dynamicSmsConfig.activeProviderId
-        : 'twofactor';
+        : 'meta_whatsapp';
     const fallbackProv =
       dynamicSmsConfig?.fallbackProviderId !== undefined
         ? dynamicSmsConfig.fallbackProviderId
-        : activeProv === 'twofactor'
-        ? 'meta_whatsapp'
-        : activeProv === 'meta_whatsapp'
-        ? 'twofactor'
         : 'none';
 
     if (activeProv) {
       const primaryOk = await runProvider(activeProv);
       if (!primaryOk && fallbackProv && fallbackProv !== 'none' && fallbackProv !== activeProv) {
         await runProvider(fallbackProv);
+      }
+      // Safety net: if a legacy SMS provider (e.g., 2Factor with no key) was still saved as primary,
+      // automatically attempt Meta WhatsApp Cloud OTP if enabled & configured.
+      if (!deliverySuccess && activeProv !== 'meta_whatsapp' && fallbackProv !== 'meta_whatsapp') {
+        await tryMetaWhatsApp();
       }
     }
 
@@ -7580,21 +10170,22 @@ async function startServer() {
         success: false,
         diagnostics: providerDiagnostics.length > 0 ? providerDiagnostics : undefined,
         message:
-          'Unable to dispatch OTP at the moment. Please verify that at least one active SMS or WhatsApp OTP gateway is enabled and configured in Admin Settings.',
+          'Unable to dispatch OTP at the moment. Please verify that Meta WhatsApp Cloud API (and template redmode_otp_verification) is enabled and configured in Admin Settings.',
       });
     }
 
     const challengeToken = createSignedOtpChallengeToken({
+      challengeId,
       mobile: cleanMobile,
       otp: generatedOtp,
-      expiresAt: activeOtpStore[cleanMobile].expiresAt,
-      purpose: purpose === 'admin' ? 'admin' : 'customer',
+      expiresAt,
+      purpose: otpPurpose,
       sessionId: activeOtpStore[cleanMobile].sessionId,
     });
 
     res.setHeader(
       'Set-Cookie',
-      `redmode_otp_challenge=${encodeURIComponent(challengeToken)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${expiryMinutes * 60}`
+      buildCookieHeader(req, 'redmode_otp_challenge', challengeToken, expiryMinutes * 60)
     );
 
     return res.json({
@@ -7608,76 +10199,132 @@ async function startServer() {
     });
   });
 
-  // 5. Verify Real OTP (Strict — No Hardcoded Master Codes)
+  // 5. Verify Real OTP (Strict — Single-Use, Requester-Bound Challenge Token, Rate Limited by IP & Mobile)
   app.post('/api/otp/verify-otp', (req: Request, res: Response) => {
-    const { mobile, otp, purpose = 'customer', challengeToken: bodyToken } = req.body || {};
+    const clientIp =
+      String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'local')
+        .split(',')[0]
+        .trim();
+    const verifyLimit = checkRateLimit(otpVerifyRateMap, clientIp, 15, 10 * 60 * 1000);
+    if (!verifyLimit.allowed) {
+      return res.status(429).json({
+        success: false,
+        verified: false,
+        message: 'Too many verification attempts. Please wait a few minutes and try again.',
+      });
+    }
+
+    const { mobile, otp, purpose = 'customer', challengeToken: bodyToken, saveForThisDevice = true } = req.body || {};
     if (!mobile || !otp) {
       return res.status(400).json({ success: false, message: 'Mobile number and OTP code are required.' });
     }
 
     const cleanMobile = String(mobile).replace(/\D/g, '').slice(-10);
     const cleanOtp = String(otp).replace(/\D/g, '').trim();
-    const record = activeOtpStore[cleanMobile];
-    const cookies = parseCookiesHeader(req.headers.cookie || '');
-    const tokenToVerify = bodyToken || cookies.redmode_otp_challenge || '';
+    const otpPurpose: 'customer' | 'admin' = purpose === 'admin' ? 'admin' : 'customer';
 
-    // Check signed HMAC challenge token first (stateless + tamper-proof)
-    if (tokenToVerify) {
-      const tokenCheck = verifySignedOtpChallengeToken(tokenToVerify, cleanMobile, cleanOtp, purpose);
-      if (tokenCheck.valid) {
-        delete activeOtpStore[cleanMobile];
-        res.setHeader('Set-Cookie', 'redmode_otp_challenge=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0');
-        return res.json({
-          success: true,
-          verified: true,
-          mobile: cleanMobile,
-          message: 'Mobile number verified successfully.',
-        });
-      }
+    if (cleanMobile.length !== 10 || !/^[6-9]\d{9}$/.test(cleanMobile)) {
+      return res.status(400).json({ success: false, verified: false, message: 'Valid 10-digit mobile number required.' });
+    }
+    if (cleanOtp.length !== 6) {
+      return res.status(400).json({ success: false, verified: false, message: 'Please enter a valid 6-digit OTP code.' });
     }
 
-    // Check in-memory record
-    if (!record || Date.now() > record.expiresAt) {
-      return res.status(400).json({
-        success: false,
-        verified: false,
-        message: 'OTP has expired or was not requested. Please request a new OTP.',
-      });
-    }
-
-    if (record.attempts >= 5) {
-      delete activeOtpStore[cleanMobile];
+    const mobileVerifyLimit = checkRateLimit(otpVerifyMobileRateMap, cleanMobile, 8, 10 * 60 * 1000);
+    if (!mobileVerifyLimit.allowed) {
       return res.status(429).json({
         success: false,
         verified: false,
-        message: 'Too many incorrect attempts. Please request a new OTP.',
+        message: 'Too many OTP verification attempts for this mobile number. Please wait a few minutes and request a new OTP.',
       });
     }
 
-    if (cleanOtp === record.code) {
+    const cookies = parseCookiesHeader(req.headers.cookie || '');
+    const tokenToVerify = String(cookies.redmode_otp_challenge || bodyToken || '').trim();
+
+    // Enforce requester-bound verification: caller MUST possess the signed challenge issued when requesting the OTP
+    if (!tokenToVerify) {
+      return res.status(400).json({
+        success: false,
+        verified: false,
+        message: 'OTP session missing or expired. Please request a fresh OTP from this device.',
+      });
+    }
+
+    const tokenCheck = verifySignedOtpChallengeToken(tokenToVerify, cleanMobile, cleanOtp, otpPurpose);
+    if (tokenCheck.valid) {
       delete activeOtpStore[cleanMobile];
-      res.setHeader('Set-Cookie', 'redmode_otp_challenge=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0');
+      const customerToken = signCustomerSessionToken(cleanMobile);
+      res.setHeader('Set-Cookie', [
+        buildCookieHeader(req, 'redmode_otp_challenge', '', 0),
+        buildCookieHeader(
+          req,
+          'redmode_customer_session',
+          customerToken,
+          saveForThisDevice ? 30 * 24 * 3600 : undefined
+        ),
+      ]);
       return res.json({
         success: true,
         verified: true,
         mobile: cleanMobile,
+        customerToken,
         message: 'Mobile number verified successfully.',
       });
     }
 
-    record.attempts += 1;
+    if (tokenCheck.locked) {
+      delete activeOtpStore[cleanMobile];
+      res.setHeader('Set-Cookie', buildCookieHeader(req, 'redmode_otp_challenge', '', 0));
+      return res.status(429).json({
+        success: false,
+        verified: false,
+        message: tokenCheck.reason || 'Too many incorrect attempts. Please request a new OTP.',
+      });
+    }
+
     return res.status(400).json({
       success: false,
       verified: false,
-      message: `Invalid OTP code. Please enter the correct 6-digit code (${5 - record.attempts} attempts remaining).`,
+      message: tokenCheck.reason || 'Invalid or expired OTP code. Please try again.',
     });
+  });
+
+  // 6. Verify / Hydrate OTP-Verified Customer Session & Logout
+  app.get('/api/otp/session', (req: Request, res: Response) => {
+    const verified = extractVerifiedCustomerFromRequest(req);
+    if (!verified) {
+      return res.status(401).json({ success: false, authenticated: false });
+    }
+    const freshToken = signCustomerSessionToken(verified.mobile);
+    return res.json({
+      success: true,
+      authenticated: true,
+      mobile: verified.mobile,
+      customerToken: freshToken,
+    });
+  });
+
+  app.post('/api/otp/logout', (req: Request, res: Response) => {
+    const verifiedCustomer = extractVerifiedCustomerFromRequest(req);
+    if (verifiedCustomer?.jti) {
+      revokedCustomerTokenIds.set(
+        verifiedCustomer.jti,
+        verifiedCustomer.exp || Date.now() + 30 * 24 * 3600 * 1000
+      );
+    }
+    res.setHeader('Set-Cookie', [
+      buildCookieHeader(req, 'redmode_customer_session', '', 0),
+      buildCookieHeader(req, 'redmode_otp_challenge', '', 0),
+    ]);
+    return res.json({ success: true, message: 'Customer session revoked.' });
   });
 
   // In-memory store for verified Delhivery pickup scans (Webhook or Agent Scan)
   const delhiveryScannedWaybills: Record<string, { status: string; location: string; timestamp: string; note: string }> = {};
 
-  // Record Delhivery Pickup Scan (Called by Courier Agent / Barcode Scanner / Webhook)
-  app.post('/api/delhivery/scan-pickup', (req: Request, res: Response) => {
+  // Record Delhivery Pickup Scan (Staff/Admin Authenticated)
+  app.post('/api/delhivery/scan-pickup', requireStaffOrAdmin, (req: Request, res: Response) => {
     const { awb, location = 'REDMODE B2C, Meerut Hub', note = 'Courier pickup scan verified by Delhivery dispatch van' } = req.body || {};
     if (!awb) {
       return res.status(400).json({ success: false, message: 'AWB number is required.' });
@@ -8779,6 +11426,50 @@ async function startServer() {
         message: `Error tracking Delhivery shipment: ${err.message}`,
       });
     }
+  });
+
+  // Dynamic SEO Sitemap (includes core storefront categories, All Products, policy pages, and live published products)
+  app.get('/sitemap.xml', (req: Request, res: Response) => {
+    const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+    const host = String(req.headers['x-forwarded-host'] || req.headers.host || 'redmode.in').split(',')[0].trim();
+    const baseUrl = `${proto}://${host}`;
+    const today = new Date().toISOString().slice(0, 10);
+
+    const staticPaths = [
+      { path: '/', priority: '1.0', changefreq: 'daily' },
+      { path: '/all-products', priority: '0.95', changefreq: 'daily' },
+      { path: '/kurti', priority: '0.9', changefreq: 'daily' },
+      { path: '/kurti-set', priority: '0.9', changefreq: 'daily' },
+      { path: '/trouser', priority: '0.9', changefreq: 'daily' },
+      { path: '/jewellery', priority: '0.85', changefreq: 'daily' },
+      { path: '/size-guide', priority: '0.5', changefreq: 'monthly' },
+      { path: '/faqs', priority: '0.5', changefreq: 'monthly' },
+      { path: '/shipping-delivery', priority: '0.4', changefreq: 'monthly' },
+      { path: '/returns-exchange', priority: '0.4', changefreq: 'monthly' },
+      { path: '/contact', priority: '0.5', changefreq: 'monthly' },
+      { path: '/stitching-services', priority: '0.6', changefreq: 'monthly' },
+    ];
+
+    const escapeXml = (s: string) =>
+      s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;');
+
+    const liveProducts = readServerProducts().filter((p: any) => p && p.published !== false && (p.slug || p.id));
+    const urlEntries = [
+      ...staticPaths.map(
+        (u) =>
+          `  <url>\n    <loc>${escapeXml(baseUrl + u.path)}</loc>\n    <lastmod>${today}</lastmod>\n    <changefreq>${u.changefreq}</changefreq>\n    <priority>${u.priority}</priority>\n  </url>`
+      ),
+      ...liveProducts.map((p: any) => {
+        const slug = encodeURIComponent(String(p.slug || p.id).trim());
+        const lastmod = p.updatedAt ? String(p.updatedAt).slice(0, 10) : today;
+        return `  <url>\n    <loc>${escapeXml(`${baseUrl}/product/${slug}`)}</loc>\n    <lastmod>${lastmod}</lastmod>\n    <changefreq>weekly</changefreq>\n    <priority>0.8</priority>\n  </url>`;
+      }),
+    ];
+
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urlEntries.join('\n')}\n</urlset>\n`;
+    res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    return res.status(200).send(xml);
   });
 
   // Vite Middleware for development, or static files for production

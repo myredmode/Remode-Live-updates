@@ -1,4 +1,5 @@
 import React, { useState, useMemo, useEffect, useCallback } from 'react';
+import { getAdminAuthHeaders as buildAdminAuthHeaders } from '../../utils/authSession';
 import {
   Search,
   Filter,
@@ -31,6 +32,12 @@ import {
   WifiOff,
   ShieldAlert,
   UserCheck,
+  ChevronRight,
+  ChevronLeft,
+  ArrowUpDown,
+  PauseCircle,
+  Layers,
+  CheckSquare,
 } from 'lucide-react';
 import { Order, WhatsAppHealthState } from '../../types';
 import { useStore } from '../../context/StoreContext';
@@ -51,11 +58,18 @@ export const OrderManagementPanel: React.FC<OrderManagementPanelProps> = ({ init
     orders,
     confirmCustomerOrder,
     confirmOrderManually,
+    confirmOrdersBulk,
     cancelOrderAtomically,
     retryOrderWhatsApp,
     markOrderForFollowUp,
     generateDelhiveryAwbForConfirmedOrder,
     downloadShippingLabelForOrder,
+    generateShippingLabelAndMoveToRtd,
+    generateShippingLabelsBulk,
+    downloadBatchShippingLabels,
+    updateOrderRtdStatus,
+    runOrderLifecycleSync,
+    runCourierTrackingSync,
     bulkCancelOrders,
     updateOrderStatus,
     updateWhatsAppSettings,
@@ -69,20 +83,57 @@ export const OrderManagementPanel: React.FC<OrderManagementPanelProps> = ({ init
   // Primary Status Tab
   const [activeStatus, setActiveStatus] = useState<PrimaryOrderStatus>(initialStatus);
 
-  // Search & Filters
+  // Live 60s clock for accurate 48-hour COD confirmation countdowns
+  const [nowTick, setNowTick] = useState<number>(() => Date.now());
+  useEffect(() => {
+    const id = window.setInterval(() => setNowTick(Date.now()), 60000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  // Search, Multi-Select Filters, Date, Sort, Export Dropdowns & Pagination
   const [searchQuery, setSearchQuery] = useState('');
-  const [isFilterOpen, setIsFilterOpen] = useState(false);
-  const [dateFilter, setDateFilter] = useState<'ALL' | 'TODAY' | 'YESTERDAY' | 'LAST_7_DAYS'>('ALL');
-  const [paymentFilter, setPaymentFilter] = useState<'ALL' | 'COD' | 'Prepaid'>('ALL');
-  const [confirmationFilter, setConfirmationFilter] = useState<
-    | 'ALL'
-    | 'ALL_UPCOMING'
-    | 'WAITING_YES'
-    | 'WA_FAILED'
-    | 'MANUAL_FOLLOWUP'
-    | 'MANUALLY_CONFIRMED'
-    | 'WHATSAPP_CONFIRMED'
+  const [searchScope, setSearchScope] = useState<'SECTION' | 'ALL'>('SECTION');
+  const [openMenu, setOpenMenu] = useState<'filters' | 'date' | 'sort' | 'export' | null>(null);
+  const [selectedFilters, setSelectedFilters] = useState<string[]>([]);
+  const [dateFilter, setDateFilter] = useState<
+    'ALL' | 'TODAY' | 'YESTERDAY' | 'LAST_7_DAYS' | 'LAST_30_DAYS' | 'CUSTOM'
   >('ALL');
+  const [customDateFrom, setCustomDateFrom] = useState<string>('');
+  const [customDateTo, setCustomDateTo] = useState<string>('');
+  const [sortBy, setSortBy] = useState<'NEWEST' | 'OLDEST' | 'AMOUNT_HIGH' | 'AMOUNT_LOW'>('NEWEST');
+  const [currentPage, setCurrentPage] = useState<number>(1);
+  const PAGE_SIZE = 20;
+
+  const toggleFilterOption = (filterKey: string) => {
+    setSelectedFilters((prev) =>
+      prev.includes(filterKey) ? prev.filter((k) => k !== filterKey) : [...prev, filterKey]
+    );
+  };
+
+  const clearAllFilters = () => {
+    setSelectedFilters([]);
+    setDateFilter('ALL');
+    setCustomDateFrom('');
+    setCustomDateTo('');
+    setSearchQuery('');
+    setSearchScope('SECTION');
+    setCurrentPage(1);
+  };
+
+  // Close toolbar dropdowns on Escape key
+  useEffect(() => {
+    if (!openMenu) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpenMenu(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [openMenu]);
+
+  // Reset pagination whenever active section, search, filters, date, or sort changes
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [activeStatus, searchQuery, searchScope, selectedFilters, dateFilter, customDateFrom, customDateTo, sortBy]);
 
   // Real Backend WhatsApp API Health Indicator & Automation Toggle
   const [waHealth, setWaHealth] = useState<WhatsAppHealthState | null>(null);
@@ -92,23 +143,33 @@ export const OrderManagementPanel: React.FC<OrderManagementPanelProps> = ({ init
   // Hybrid Confirmation Action States & Modals
   const [manualConfirmOrder, setManualConfirmOrder] = useState<Order | null>(null);
   const [manualConfirmChecked, setManualConfirmChecked] = useState<boolean>(false);
+  const [manualConfirmSource, setManualConfirmSource] =
+    useState<NonNullable<Order['confirmationSource']>>('Phone Call');
   const [manualConfirmNote, setManualConfirmNote] = useState<string>('');
   const [isSubmittingManualConfirm, setIsSubmittingManualConfirm] = useState<boolean>(false);
 
   const [singleCancelOrder, setSingleCancelOrder] = useState<Order | null>(null);
-  const [singleCancelReason, setSingleCancelReason] = useState<string>('Customer did not confirm / Admin cancelled');
+  const [singleCancelCategory, setSingleCancelCategory] =
+    useState<NonNullable<Order['cancellationCategory']>>('admin_cancelled');
+  const [singleCancelReason, setSingleCancelReason] = useState<string>('Cancelled by admin');
   const [isSubmittingSingleCancel, setIsSubmittingSingleCancel] = useState<boolean>(false);
 
   const [retryingWaOrderId, setRetryingWaOrderId] = useState<string | null>(null);
   const [togglingFollowUpOrderId, setTogglingFollowUpOrderId] = useState<string | null>(null);
 
-  // Bulk Selection & Delhivery Label/AWB Loading States
+  // Bulk Selection, Label Automation, RTD & Tracking Loading States
   const [selectedOrderIds, setSelectedOrderIds] = useState<string[]>([]);
   const [verifyingAwb, setVerifyingAwb] = useState<string | null>(null);
   const [isSyncingAllScans, setIsSyncingAllScans] = useState(false);
   const [downloadingLabelOrderId, setDownloadingLabelOrderId] = useState<string | null>(null);
   const [generatingAwbOrderId, setGeneratingAwbOrderId] = useState<string | null>(null);
+  const [generatingLabelOrderId, setGeneratingLabelOrderId] = useState<string | null>(null);
   const [isBulkDownloadingLabels, setIsBulkDownloadingLabels] = useState(false);
+  const [isBulkGeneratingLabels, setIsBulkGeneratingLabels] = useState(false);
+  const [isBulkConfirming, setIsBulkConfirming] = useState(false);
+  const [isRunningLifecycleSync, setIsRunningLifecycleSync] = useState(false);
+  const [isRunningTrackingSync, setIsRunningTrackingSync] = useState(false);
+  const [updatingRtdOrderId, setUpdatingRtdOrderId] = useState<string | null>(null);
   const [isBulkModalOpen, setIsBulkModalOpen] = useState(false);
   const [bulkActionType, setBulkActionType] = useState<'CANCEL'>('CANCEL');
 
@@ -122,11 +183,7 @@ export const OrderManagementPanel: React.FC<OrderManagementPanelProps> = ({ init
   const [isRtoDropdownOpen, setIsRtoDropdownOpen] = useState(false);
 
   const getAdminAuthHeaders = (): Record<string, string> => {
-    const token =
-      sessionStorage.getItem('redmode_admin_token') ||
-      localStorage.getItem('redmode_admin_token') ||
-      '';
-    return token ? { Authorization: `Bearer ${token}` } : {};
+    return buildAdminAuthHeaders(false);
   };
 
   const fetchWhatsAppHealth = useCallback(async (forceRefresh = false) => {
@@ -277,21 +334,38 @@ export const OrderManagementPanel: React.FC<OrderManagementPanelProps> = ({ init
     return counts;
   }, [orders]);
 
-  // Filtered Orders for Current Tab
+  // Filtered & Sorted Orders for Current Section (or All Orders when scope is ALL)
   const filteredOrders = useMemo(() => {
-    return orders.filter((order) => {
-      // 1. Status check
-      if (activeStatus !== 'ALL') {
-        const orderCat = mapOrderToPrimaryStatus(order);
-        if (orderCat !== activeStatus) return false;
+    const paymentSelections = selectedFilters.filter((f) => f === 'COD' || f === 'Prepaid');
+    const confirmSelections = selectedFilters.filter((f) =>
+      [
+        'WHATSAPP_CONFIRMED',
+        'WA_FAILED',
+        'WAITING_CONFIRMATION',
+        'MANUALLY_CONFIRMED',
+        'AUTO_CONFIRMED',
+      ].includes(f)
+    );
+    const paymentVerifSelections = selectedFilters.filter(
+      (f) => f === 'PAYMENT_VERIFIED' || f === 'PAYMENT_PENDING'
+    );
+
+    const effectiveScopeAll = activeStatus === 'ALL' || (Boolean(searchQuery.trim()) && searchScope === 'ALL');
+
+    const matches = orders.filter((order) => {
+      const orderCat = mapOrderToPrimaryStatus(order);
+
+      // 1. Section check
+      if (!effectiveScopeAll && orderCat !== activeStatus) {
+        return false;
       }
 
-      // 2. Global search
+      // 2. Search (Order ID, Customer Name, Phone, City, Item, AWB)
       if (searchQuery.trim()) {
         const q = searchQuery.toLowerCase().trim();
         const idMatch = order.id.toLowerCase().includes(q);
         const nameMatch = (order.customer?.name || '').toLowerCase().includes(q);
-        const phoneMatch = (order.customer?.phone || order.customer?.mobile || '').includes(q);
+        const phoneMatch = (order.customer?.phone || order.customer?.mobile || '').toLowerCase().includes(q);
         const cityMatch = (order.customer?.city || '').toLowerCase().includes(q);
         const itemsMatch = (order.items || []).some((item) => item.name.toLowerCase().includes(q));
         const awbMatch = (order.awb_number || '').toLowerCase().includes(q);
@@ -301,16 +375,14 @@ export const OrderManagementPanel: React.FC<OrderManagementPanelProps> = ({ init
         }
       }
 
-      // 3. Payment Filter
-      if (paymentFilter !== 'ALL') {
-        const mode = order.paymentMode || 'COD';
-        if (paymentFilter === 'COD' && mode !== 'COD') return false;
-        if (paymentFilter === 'Prepaid' && mode === 'COD') return false;
+      // 3. Multi-select Payment Mode Filter (OR within group)
+      if (paymentSelections.length > 0) {
+        const mode = order.paymentMode === 'Prepaid' ? 'Prepaid' : 'COD';
+        if (!paymentSelections.includes(mode)) return false;
       }
 
-      // 4. Hybrid Confirmation Filter (6 dedicated views)
-      if (confirmationFilter !== 'ALL') {
-        const orderCat = mapOrderToPrimaryStatus(order);
+      // 4. Multi-select Confirmation & WhatsApp Status Filter (OR within group)
+      if (confirmSelections.length > 0) {
         const isConfirmedOrd =
           order.customerConfirmed === true ||
           orderCat === 'Confirmed' ||
@@ -319,55 +391,162 @@ export const OrderManagementPanel: React.FC<OrderManagementPanelProps> = ({ init
           orderCat === 'Completed';
         const isWaFailed =
           order.whatsappStatus === 'Failed' || order.whatsappDeliveryStatus === 'failed';
+        const isAutoPrepaidConfirmed =
+          isConfirmedOrd && order.confirmationMethod === 'Auto-8AM-Prepaid';
         const isManualConfirmed =
           isConfirmedOrd &&
+          !isAutoPrepaidConfirmed &&
           (order.confirmationMethod === 'Manual' ||
             String(order.codVerifiedBy || '').toLowerCase().includes('manual') ||
             String(order.codVerifiedBy || '').toLowerCase().includes('phone') ||
             String(order.codVerifiedBy || '').toLowerCase().includes('admin'));
         const isWhatsAppConfirmed =
-          isConfirmedOrd && !isManualConfirmed &&
+          isConfirmedOrd &&
+          !isManualConfirmed &&
+          !isAutoPrepaidConfirmed &&
           (order.confirmationMethod === 'WhatsApp' ||
             order.whatsappReply === 'YES' ||
             order.whatsappStatus === 'Confirmed' ||
             order.customerConfirmed === true);
+        const isWaitingConfirmation = orderCat === 'Upcoming' && !isConfirmedOrd;
 
-        if (confirmationFilter === 'ALL_UPCOMING' && orderCat !== 'Upcoming') return false;
-        if (confirmationFilter === 'WAITING_YES') {
-          if (orderCat !== 'Upcoming' || isWaFailed || order.needsManualFollowUp) return false;
-        }
-        if (confirmationFilter === 'WA_FAILED') {
-          if (!isWaFailed) return false;
-        }
-        if (confirmationFilter === 'MANUAL_FOLLOWUP') {
-          if (orderCat !== 'Upcoming' || (!order.needsManualFollowUp && !isWaFailed)) return false;
-        }
-        if (confirmationFilter === 'MANUALLY_CONFIRMED' && !isManualConfirmed) return false;
-        if (confirmationFilter === 'WHATSAPP_CONFIRMED' && !isWhatsAppConfirmed) return false;
+        const matchesAnyConfirm = confirmSelections.some((key) => {
+          if (key === 'WHATSAPP_CONFIRMED') return isWhatsAppConfirmed;
+          if (key === 'WA_FAILED') return isWaFailed;
+          if (key === 'WAITING_CONFIRMATION') return isWaitingConfirmation;
+          if (key === 'MANUALLY_CONFIRMED') return isManualConfirmed;
+          if (key === 'AUTO_CONFIRMED') return isAutoPrepaidConfirmed;
+          return false;
+        });
+
+        if (!matchesAnyConfirm) return false;
       }
 
-      // 5. Date Filter
+      // 5. Multi-select Payment Verification Filter (OR within group)
+      if (paymentVerifSelections.length > 0) {
+        const isVerified = order.paymentVerified === true || order.paymentStatus === 'Paid';
+        const matchesVerif = paymentVerifSelections.some((key) => {
+          if (key === 'PAYMENT_VERIFIED') return isVerified;
+          if (key === 'PAYMENT_PENDING') return !isVerified;
+          return false;
+        });
+        if (!matchesVerif) return false;
+      }
+
+      // 6. Date Filter (including Last 30 Days & Custom Range)
       if (dateFilter !== 'ALL') {
-        const orderDate = new Date(order.createdAt);
+        const orderTime = new Date(order.createdAt).getTime();
+        if (isNaN(orderTime)) return false;
         const now = new Date();
-        const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+        const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+        const oneDayMs = 24 * 60 * 60 * 1000;
 
         if (dateFilter === 'TODAY') {
-          if (orderDate < startOfToday) return false;
+          if (orderTime < startOfToday) return false;
         } else if (dateFilter === 'YESTERDAY') {
-          const startOfYesterday = new Date(startOfToday);
-          startOfYesterday.setDate(startOfYesterday.getDate() - 1);
-          if (orderDate < startOfYesterday || orderDate >= startOfToday) return false;
+          if (orderTime < startOfToday - oneDayMs || orderTime >= startOfToday) return false;
         } else if (dateFilter === 'LAST_7_DAYS') {
-          const sevenDaysAgo = new Date(startOfToday);
-          sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
-          if (orderDate < sevenDaysAgo) return false;
+          if (orderTime < startOfToday - 7 * oneDayMs) return false;
+        } else if (dateFilter === 'LAST_30_DAYS') {
+          if (orderTime < startOfToday - 30 * oneDayMs) return false;
+        } else if (dateFilter === 'CUSTOM') {
+          if (customDateFrom) {
+            const fromTs = new Date(customDateFrom).setHours(0, 0, 0, 0);
+            if (orderTime < fromTs) return false;
+          }
+          if (customDateTo) {
+            const toTs = new Date(customDateTo).setHours(23, 59, 59, 999);
+            if (orderTime > toTs) return false;
+          }
         }
       }
 
       return true;
     });
-  }, [orders, activeStatus, searchQuery, paymentFilter, confirmationFilter, dateFilter]);
+
+    // 7. Sort
+    return [...matches].sort((a, b) => {
+      if (sortBy === 'OLDEST') {
+        return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
+      }
+      if (sortBy === 'AMOUNT_HIGH') {
+        return (b.total || 0) - (a.total || 0);
+      }
+      if (sortBy === 'AMOUNT_LOW') {
+        return (a.total || 0) - (b.total || 0);
+      }
+      // Default: NEWEST
+      return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+    });
+  }, [
+    orders,
+    activeStatus,
+    searchQuery,
+    searchScope,
+    selectedFilters,
+    dateFilter,
+    customDateFrom,
+    customDateTo,
+    sortBy,
+  ]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredOrders.length / PAGE_SIZE));
+  const safeCurrentPage = Math.min(currentPage, totalPages);
+  const paginatedOrders = useMemo(() => {
+    const startIdx = (safeCurrentPage - 1) * PAGE_SIZE;
+    return filteredOrders.slice(startIdx, startIdx + PAGE_SIZE);
+  }, [filteredOrders, safeCurrentPage]);
+
+  const activeSectionTitle = useMemo(() => {
+    switch (activeStatus) {
+      case 'ALL':
+        return 'All Orders';
+      case 'Upcoming':
+        return 'Upcoming Orders';
+      case 'Confirmed':
+        return 'Confirmed Orders';
+      case 'RTD':
+        return 'RTD Orders';
+      case 'In Transit':
+        return 'In Transit Orders';
+      case 'Completed':
+        return 'Completed Orders';
+      case 'Cancelled':
+        return 'Cancelled Orders';
+      default:
+        return 'Orders';
+    }
+  }, [activeStatus]);
+
+  const dateFilterLabel = useMemo(() => {
+    switch (dateFilter) {
+      case 'TODAY':
+        return 'Today';
+      case 'YESTERDAY':
+        return 'Yesterday';
+      case 'LAST_7_DAYS':
+        return 'Last 7 Days';
+      case 'LAST_30_DAYS':
+        return 'Last 30 Days';
+      case 'CUSTOM':
+        return customDateFrom || customDateTo ? 'Custom Range' : 'Date';
+      default:
+        return 'Date';
+    }
+  }, [dateFilter, customDateFrom, customDateTo]);
+
+  const sortLabel = useMemo(() => {
+    switch (sortBy) {
+      case 'OLDEST':
+        return 'Oldest First';
+      case 'AMOUNT_HIGH':
+        return 'Highest Amount';
+      case 'AMOUNT_LOW':
+        return 'Lowest Amount';
+      default:
+        return 'Newest First';
+    }
+  }, [sortBy]);
 
   // Compute matching orders and stats specifically for the Date Range Export Modal
   const matchingOrdersForExport = useMemo(() => {
@@ -519,6 +698,188 @@ export const OrderManagementPanel: React.FC<OrderManagementPanelProps> = ({ init
     }
   };
 
+  // Live 48-hour COD confirmation countdown helper
+  const getCodCountdownInfo = (order: Order): { text: string; isUrgent: boolean; isExpired: boolean } => {
+    const createdMs = new Date(order.createdAt).getTime();
+    const deadlineMs = order.confirmationDeadlineAt
+      ? new Date(order.confirmationDeadlineAt).getTime()
+      : Number.isFinite(createdMs)
+      ? createdMs + 48 * 60 * 60 * 1000
+      : nowTick + 48 * 60 * 60 * 1000;
+    const remainingMs = deadlineMs - nowTick;
+    if (remainingMs <= 0) {
+      return { text: '48h Deadline Reached • Auto-cancelling', isUrgent: true, isExpired: true };
+    }
+    const totalMinutes = Math.floor(remainingMs / 60000);
+    const hours = Math.floor(totalMinutes / 60);
+    const mins = totalMinutes % 60;
+    return {
+      text: `${hours} ${hours === 1 ? 'Hour' : 'Hours'} ${mins} ${mins === 1 ? 'Minute' : 'Minutes'} Remaining`,
+      isUrgent: hours < 6,
+      isExpired: false,
+    };
+  };
+
+  // Format Prepaid 8:00 AM IST scheduled auto-confirm date
+  const formatPrepaidAutoConfirmTime = (order: Order): string => {
+    const iso = order.autoConfirmScheduledAt;
+    if (iso) {
+      try {
+        const d = new Date(iso);
+        return (
+          d.toLocaleString('en-IN', {
+            timeZone: 'Asia/Kolkata',
+            day: 'numeric',
+            month: 'short',
+            hour: 'numeric',
+            minute: '2-digit',
+            hour12: true,
+          }) + ' IST'
+        );
+      } catch {
+        // fallback below
+      }
+    }
+    return 'Next 8:00 AM IST';
+  };
+
+  const getCancellationCategoryLabel = (cat?: Order['cancellationCategory']): string => {
+    switch (cat) {
+      case 'customer_requested':
+        return 'Customer Requested';
+      case 'customer_replied_no':
+        return 'Customer Replied NO';
+      case 'timeout_48h':
+        return '48-Hour Timeout';
+      case 'payment_failure':
+        return 'Payment Failure';
+      case 'admin_cancelled':
+        return 'Admin Cancellation';
+      case 'other':
+        return 'Other';
+      default:
+        return 'Cancelled';
+    }
+  };
+
+  // 1-Click Atomic Generate Shipping Label & Move to RTD (Confirmed -> RTD only on success)
+  const handleGenerateLabelAndMoveToRtd = async (order: Order, e?: React.MouseEvent) => {
+    if (e) e.stopPropagation();
+    setGeneratingLabelOrderId(order.id);
+    try {
+      const res = await generateShippingLabelAndMoveToRtd(order.id);
+      if (res.success) {
+        showToast(res.message, 'success');
+        // Immediately trigger downloadable shipping label for convenience
+        await downloadBatchShippingLabels([order.id]);
+      } else {
+        showToast(res.message, 'error');
+      }
+    } finally {
+      setGeneratingLabelOrderId(null);
+    }
+  };
+
+  // Bulk Generate Shipping Labels (Failure-isolated: only successful labels move to RTD)
+  const handleBulkGenerateLabels = async (orderIds: string[]) => {
+    if (!orderIds || orderIds.length === 0) return;
+    setIsBulkGeneratingLabels(true);
+    try {
+      const res = await generateShippingLabelsBulk(orderIds);
+      if (res.success) {
+        showToast(res.message, res.failedCount > 0 ? 'info' : 'success');
+        const succeededIds = (res.results || [])
+          .filter((r) => r.success)
+          .map((r) => r.orderId);
+        if (succeededIds.length > 0) {
+          await downloadBatchShippingLabels(succeededIds);
+        }
+        clearSelection();
+      } else {
+        showToast(res.message, 'error');
+      }
+    } finally {
+      setIsBulkGeneratingLabels(false);
+    }
+  };
+
+  // Batch Download Selected or All Labels (Combined printable multi-page 4x6 batch)
+  const handleDownloadBatchLabels = async (orderIds: string[]) => {
+    if (!orderIds || orderIds.length === 0) return;
+    setIsBulkDownloadingLabels(true);
+    try {
+      const res = await downloadBatchShippingLabels(orderIds);
+      showToast(res.message, res.success ? 'success' : 'error');
+    } finally {
+      setIsBulkDownloadingLabels(false);
+    }
+  };
+
+  // Bulk Atomic Manual Confirmation (Upcoming -> Confirmed)
+  const handleBulkConfirmSelected = async (orderIds: string[]) => {
+    if (!orderIds || orderIds.length === 0) return;
+    setIsBulkConfirming(true);
+    try {
+      const res = await confirmOrdersBulk(orderIds, 'Bulk confirmed from Admin OMS', 'Phone Call');
+      showToast(res.message, res.success ? 'success' : 'error');
+      if (res.confirmedCount > 0 || res.alreadyConfirmedCount > 0) {
+        clearSelection();
+      }
+    } finally {
+      setIsBulkConfirming(false);
+    }
+  };
+
+  // RTD Packing & Dispatch Status Updates
+  const handleToggleRtdPacking = async (order: Order, e?: React.MouseEvent) => {
+    if (e) e.stopPropagation();
+    const nextPacking = order.packingStatus === 'Packed' ? 'Unpacked' : 'Packed';
+    setUpdatingRtdOrderId(order.id);
+    try {
+      const res = await updateOrderRtdStatus(order.id, { packingStatus: nextPacking });
+      showToast(res.message, res.success ? 'success' : 'error');
+    } finally {
+      setUpdatingRtdOrderId(null);
+    }
+  };
+
+  const handleUpdateRtdDispatch = async (
+    order: Order,
+    dispatchStatus: 'Awaiting Pickup Scan' | 'Pickup Scheduled' | 'Handed Over',
+    e?: React.ChangeEvent<HTMLSelectElement>
+  ) => {
+    if (e) e.stopPropagation();
+    setUpdatingRtdOrderId(order.id);
+    try {
+      const res = await updateOrderRtdStatus(order.id, { dispatchStatus });
+      showToast(res.message, res.success ? 'success' : 'error');
+    } finally {
+      setUpdatingRtdOrderId(null);
+    }
+  };
+
+  // On-demand Server Lifecycle Sync (8 AM IST Prepaid Auto-Confirm + 48h COD Auto-Cancel)
+  const handleRunLifecycleSync = async () => {
+    setIsRunningLifecycleSync(true);
+    try {
+      const res = await runOrderLifecycleSync();
+      showToast(res.message, res.success ? 'success' : 'error');
+    } finally {
+      setIsRunningLifecycleSync(false);
+    }
+  };
+
+  // On-demand Server Courier Tracking Sync (RTD -> In Transit -> Completed)
+  const handleRunCourierTrackingSync = async () => {
+    setIsRunningTrackingSync(true);
+    try {
+      const res = await runCourierTrackingSync();
+      showToast(res.message, res.success ? 'success' : 'error');
+    } finally {
+      setIsRunningTrackingSync(false);
+    }
+  };
+
   // Bulk Download Shipping Labels (Transitions ONLY Confirmed orders whose labels actually downloaded cleanly)
   const handleBulkDownloadShippingLabels = async (orderIds: string[]) => {
     if (!orderIds || orderIds.length === 0) return;
@@ -528,37 +889,20 @@ export const OrderManagementPanel: React.FC<OrderManagementPanelProps> = ({ init
 
     if (eligible.length === 0) {
       showToast(
-        'None of the selected orders have a real Delhivery AWB yet. Generate real Delhivery AWBs on Confirmed orders first.',
+        'None of the selected orders have a real Delhivery AWB yet. Click "Generate Selected Labels" first.',
         'error'
       );
       return;
     }
 
     setIsBulkDownloadingLabels(true);
-    let downloadedCount = 0;
-    let movedToRtdCount = 0;
-    let failedCount = 0;
-
     try {
-      for (const ord of eligible) {
-        const res = await downloadShippingLabelForOrder(ord.id);
-        if (res.success) {
-          downloadedCount++;
-          if (res.transitionedToRtd) movedToRtdCount++;
-        } else {
-          failedCount++;
-        }
-      }
-
-      if (downloadedCount > 0) {
-        const parts = [`Downloaded ${downloadedCount} label(s)`];
-        if (movedToRtdCount > 0) parts.push(`${movedToRtdCount} Confirmed order(s) moved to RTD`);
-        if (skippedCount > 0) parts.push(`${skippedCount} skipped (no real AWB)`);
-        if (failedCount > 0) parts.push(`${failedCount} failed (remained Confirmed)`);
-        showToast(parts.join(' • '), 'success');
-        clearSelection();
+      const res = await downloadBatchShippingLabels(eligible.map((o) => o.id));
+      if (res.success) {
+        const suffix = skippedCount > 0 ? ` (${skippedCount} skipped without AWB)` : '';
+        showToast(`${res.message}${suffix}`, 'success');
       } else {
-        showToast('Shipping label downloads failed. Confirmed orders remain in Confirmed.', 'error');
+        showToast(res.message, 'error');
       }
     } finally {
       setIsBulkDownloadingLabels(false);
@@ -578,7 +922,7 @@ export const OrderManagementPanel: React.FC<OrderManagementPanelProps> = ({ init
   const handleCustomerSaidYes = (order: Order, e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
     confirmCustomerOrder(order.id, 'WhatsApp Reply');
-    showToast(`Order ${order.id} confirmed! Generating real Delhivery AWB (stays Confirmed until label is downloaded).`);
+    showToast(`Order ${order.id} confirmed! Generating real Delhivery AWB (stays Confirmed until label is generated).`);
   };
 
   // Hybrid Confirmation Filter Counts
@@ -589,6 +933,7 @@ export const OrderManagementPanel: React.FC<OrderManagementPanelProps> = ({ init
     let manualFollowUp = 0;
     let manuallyConfirmed = 0;
     let whatsappConfirmed = 0;
+    let autoPrepaidConfirmed = 0;
 
     orders.forEach((order) => {
       const cat = mapOrderToPrimaryStatus(order);
@@ -599,25 +944,28 @@ export const OrderManagementPanel: React.FC<OrderManagementPanelProps> = ({ init
         cat === 'In Transit' ||
         cat === 'Completed';
       const isWaFailed = order.whatsappStatus === 'Failed' || order.whatsappDeliveryStatus === 'failed';
+      const isAutoPrepaid = isConfirmedOrd && order.confirmationMethod === 'Auto-8AM-Prepaid';
       const isManualConfirmed =
         isConfirmedOrd &&
+        !isAutoPrepaid &&
         (order.confirmationMethod === 'Manual' ||
           String(order.codVerifiedBy || '').toLowerCase().includes('manual') ||
           String(order.codVerifiedBy || '').toLowerCase().includes('phone') ||
           String(order.codVerifiedBy || '').toLowerCase().includes('admin'));
-      const isWhatsAppConfirmed = isConfirmedOrd && !isManualConfirmed;
+      const isWhatsAppConfirmed = isConfirmedOrd && !isManualConfirmed && !isAutoPrepaid;
 
       if (cat === 'Upcoming') {
         allUpcoming++;
         if (order.needsManualFollowUp || isWaFailed) {
           manualFollowUp++;
-        } else {
+        } else if (order.paymentMode !== 'Prepaid') {
           waitingYes++;
         }
       }
       if (isWaFailed) waFailed++;
       if (isManualConfirmed) manuallyConfirmed++;
       if (isWhatsAppConfirmed) whatsappConfirmed++;
+      if (isAutoPrepaid) autoPrepaidConfirmed++;
     });
 
     return {
@@ -627,6 +975,7 @@ export const OrderManagementPanel: React.FC<OrderManagementPanelProps> = ({ init
       manualFollowUp,
       manuallyConfirmed,
       whatsappConfirmed,
+      autoPrepaidConfirmed,
     };
   }, [orders]);
 
@@ -650,6 +999,7 @@ export const OrderManagementPanel: React.FC<OrderManagementPanelProps> = ({ init
     if (e) e.stopPropagation();
     setManualConfirmOrder(order);
     setManualConfirmChecked(false);
+    setManualConfirmSource('Phone Call');
     setManualConfirmNote('');
   };
 
@@ -657,7 +1007,11 @@ export const OrderManagementPanel: React.FC<OrderManagementPanelProps> = ({ init
     if (!manualConfirmOrder || !manualConfirmChecked) return;
     setIsSubmittingManualConfirm(true);
     try {
-      const res = await confirmOrderManually(manualConfirmOrder.id, manualConfirmNote);
+      const res = await confirmOrderManually(
+        manualConfirmOrder.id,
+        manualConfirmNote,
+        manualConfirmSource
+      );
       if (res.success) {
         showToast(res.message, 'success');
         setManualConfirmOrder(null);
@@ -675,14 +1029,19 @@ export const OrderManagementPanel: React.FC<OrderManagementPanelProps> = ({ init
   const openSingleCancelModal = (order: Order, e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
     setSingleCancelOrder(order);
-    setSingleCancelReason('Customer requested cancellation / did not confirm');
+    setSingleCancelCategory('admin_cancelled');
+    setSingleCancelReason('Cancelled by admin');
   };
 
   const handleSubmitSingleCancel = async () => {
     if (!singleCancelOrder) return;
     setIsSubmittingSingleCancel(true);
     try {
-      const res = await cancelOrderAtomically(singleCancelOrder.id, singleCancelReason);
+      const res = await cancelOrderAtomically(
+        singleCancelOrder.id,
+        singleCancelReason,
+        singleCancelCategory
+      );
       if (res.success) {
         showToast(res.message, 'info');
         setSingleCancelOrder(null);
@@ -831,35 +1190,313 @@ export const OrderManagementPanel: React.FC<OrderManagementPanelProps> = ({ init
     return raw.replace(/[^0-9]/g, '');
   };
 
+  const isCourierView = activeStatus === 'RTD' || activeStatus === 'In Transit';
+  const activeFilterCount = selectedFilters.length + (dateFilter !== 'ALL' ? 1 : 0);
+
+  const FILTER_LABELS: Record<string, string> = {
+    COD: 'COD',
+    Prepaid: 'Prepaid',
+    WHATSAPP_CONFIRMED: 'WhatsApp Confirmed',
+    WA_FAILED: 'WhatsApp Failed',
+    WAITING_CONFIRMATION: 'Waiting for Confirmation',
+    MANUALLY_CONFIRMED: 'Manually Confirmed',
+    AUTO_CONFIRMED: 'Auto-confirmed',
+    PAYMENT_VERIFIED: 'Payment Verified',
+    PAYMENT_PENDING: 'Payment Pending',
+  };
+
+  const renderSectionRowActions = (order: Order, orderCat: PrimaryOrderStatus) => {
+    const isWaFailed =
+      order.whatsappStatus === 'Failed' || order.whatsappDeliveryStatus === 'failed';
+    const awb = getOrderAwb(order);
+    const isPacked = order.packingStatus === 'Packed';
+    const canRestoreCancelled =
+      orderCat === 'Cancelled' &&
+      !order.rtoInfo?.isRto &&
+      order.paymentStatus !== 'Refunded';
+
+    if (orderCat === 'Upcoming') {
+      return (
+        <>
+          <button
+            type="button"
+            onClick={(e) => openManualConfirmModal(order, e)}
+            title="Confirm order manually after customer verification"
+            className="px-2.5 py-1 bg-blue-600 hover:bg-blue-700 text-white rounded-md text-[11px] font-medium transition cursor-pointer inline-flex items-center gap-1"
+          >
+            <Check className="w-3 h-3" />
+            <span>Confirm Manually</span>
+          </button>
+          <button
+            type="button"
+            onClick={(e) => void handleToggleFollowUp(order, e)}
+            disabled={togglingFollowUpOrderId === order.id}
+            title={order.needsManualFollowUp ? 'Remove Hold status' : 'Put order on hold for manual follow-up'}
+            className={`px-2 py-1 rounded-md border text-[11px] font-medium transition cursor-pointer inline-flex items-center gap-1 disabled:opacity-50 ${
+              order.needsManualFollowUp
+                ? 'bg-amber-50 text-amber-800 border-amber-300'
+                : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+            }`}
+          >
+            <PauseCircle className="w-3 h-3" />
+            <span>{order.needsManualFollowUp ? 'On Hold' : 'Hold'}</span>
+          </button>
+          {isWaFailed && (
+            <button
+              type="button"
+              onClick={(e) => void handleRetryWhatsApp(order, e)}
+              disabled={retryingWaOrderId === order.id}
+              title="Retry sending WhatsApp confirmation"
+              className="p-1 bg-white hover:bg-slate-50 text-slate-600 border border-slate-200 rounded-md transition cursor-pointer disabled:opacity-50"
+            >
+              {retryingWaOrderId === order.id ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <RotateCcw className="w-3.5 h-3.5" />
+              )}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={(e) => openSingleCancelModal(order, e)}
+            title="Cancel order and restore inventory"
+            className="px-2 py-1 bg-white hover:bg-rose-50 text-rose-600 border border-slate-200 hover:border-rose-200 rounded-md text-[11px] font-medium transition cursor-pointer"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            onClick={() => setSelectedOrderForDetails(order)}
+            title="View order details"
+            className="p-1 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-md border border-slate-200 transition cursor-pointer"
+          >
+            <Eye className="w-3.5 h-3.5" />
+          </button>
+        </>
+      );
+    }
+
+    if (orderCat === 'Confirmed') {
+      return (
+        <>
+          <button
+            type="button"
+            onClick={(e) => void handleGenerateLabelAndMoveToRtd(order, e)}
+            disabled={
+              generatingLabelOrderId === order.id ||
+              downloadingLabelOrderId === order.id ||
+              order.delhiveryShipmentStatus === 'creating'
+            }
+            title="Generate shipping label & AWB and move to RTD upon success"
+            className="px-2.5 py-1 bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white rounded-md text-[11px] font-medium transition cursor-pointer inline-flex items-center gap-1"
+          >
+            {generatingLabelOrderId === order.id ||
+            order.delhiveryShipmentStatus === 'creating' ? (
+              <Loader2 className="w-3 h-3 animate-spin" />
+            ) : (
+              <Tag className="w-3 h-3" />
+            )}
+            <span>
+              {generatingLabelOrderId === order.id
+                ? 'Generating...'
+                : hasRealDelhiveryAwb(order)
+                ? 'Download Label → RTD'
+                : 'Generate Shipping Label'}
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setSelectedOrderForDetails(order)}
+            title="View order details"
+            className="p-1 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-md border border-slate-200 transition cursor-pointer"
+          >
+            <Eye className="w-3.5 h-3.5" />
+          </button>
+        </>
+      );
+    }
+
+    if (orderCat === 'RTD') {
+      return (
+        <>
+          {hasRealDelhiveryAwb(order) && (
+            <button
+              type="button"
+              onClick={(e) => void handleDownloadShippingLabel(order, e)}
+              disabled={downloadingLabelOrderId === order.id}
+              title="Print / Download shipping label"
+              className="px-2 py-1 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-md text-[11px] font-medium transition cursor-pointer inline-flex items-center gap-1 disabled:opacity-50"
+            >
+              {downloadingLabelOrderId === order.id ? (
+                <Loader2 className="w-3 h-3 animate-spin" />
+              ) : (
+                <Printer className="w-3 h-3 text-slate-500" />
+              )}
+              <span>Print Label</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={(e) => void handleToggleRtdPacking(order, e)}
+            disabled={updatingRtdOrderId === order.id}
+            title={isPacked ? 'Unmark packed' : 'Mark parcel as packed'}
+            className={`px-2 py-1 rounded-md border text-[11px] font-medium transition cursor-pointer disabled:opacity-50 ${
+              isPacked
+                ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+                : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+            }`}
+          >
+            {isPacked ? 'Packed' : 'Mark Packed'}
+          </button>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              void handleUpdateRtdDispatch(order, 'Handed Over');
+            }}
+            disabled={updatingRtdOrderId === order.id}
+            title="Mark parcel as handed over to courier (moves to In Transit)"
+            className="px-2 py-1 bg-blue-600 hover:bg-blue-700 text-white rounded-md text-[11px] font-medium transition cursor-pointer disabled:opacity-50"
+          >
+            Mark Handed Over
+          </button>
+        </>
+      );
+    }
+
+    if (orderCat === 'In Transit') {
+      return (
+        <>
+          {awb ? (
+            <a
+              href={`https://www.delhivery.com/track/package/${encodeURIComponent(awb)}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={(e) => e.stopPropagation()}
+              className="px-2.5 py-1 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-md text-[11px] font-medium transition inline-flex items-center gap-1"
+            >
+              <span>Track Shipment</span>
+              <ExternalLink className="w-3 h-3 text-slate-400" />
+            </a>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setSelectedOrderForDetails(order)}
+              className="px-2.5 py-1 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-md text-[11px] font-medium transition cursor-pointer"
+            >
+              Track Shipment
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={(e) => void handleVerifyDelhiveryPickup(order, e)}
+            disabled={verifyingAwb === awb || !awb}
+            title="Refresh live courier tracking from Delhivery"
+            className="px-2 py-1 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-md text-[11px] font-medium transition cursor-pointer inline-flex items-center gap-1 disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3 h-3 text-slate-500 ${verifyingAwb === awb ? 'animate-spin' : ''}`} />
+            <span>Refresh Tracking</span>
+          </button>
+        </>
+      );
+    }
+
+    if (orderCat === 'Completed') {
+      return (
+        <>
+          <button
+            type="button"
+            onClick={() => setSelectedOrderForDetails(order)}
+            className="px-2.5 py-1 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-md text-[11px] font-medium transition cursor-pointer inline-flex items-center gap-1"
+          >
+            <Eye className="w-3 h-3 text-slate-500" />
+            <span>View Order</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setSelectedOrderForPrint(order);
+              setSelectedBulkOrdersForPrint(null);
+              setPrintModalTab('invoice');
+            }}
+            className="px-2.5 py-1 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-md text-[11px] font-medium transition cursor-pointer inline-flex items-center gap-1"
+          >
+            <FileText className="w-3 h-3 text-slate-500" />
+            <span>Download Invoice</span>
+          </button>
+        </>
+      );
+    }
+
+    // Cancelled
+    return (
+      <>
+        <button
+          type="button"
+          onClick={() => setSelectedOrderForDetails(order)}
+          className="px-2.5 py-1 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-md text-[11px] font-medium transition cursor-pointer"
+        >
+          View Reason
+        </button>
+        {canRestoreCancelled && (
+          <button
+            type="button"
+            onClick={(e) => openManualConfirmModal(order, e)}
+            title="Restore and confirm this cancelled order after customer verification"
+            className="px-2.5 py-1 bg-white hover:bg-blue-50 text-blue-700 border border-blue-200 rounded-md text-[11px] font-medium transition cursor-pointer inline-flex items-center gap-1"
+          >
+            <RotateCcw className="w-3 h-3" />
+            <span>Restore Order</span>
+          </button>
+        )}
+      </>
+    );
+  };
+
   return (
-    <div className="space-y-5">
-      {/* 1. HEADER: Title, Live WhatsApp API Connection Indicator & Automation ON/OFF Toggle */}
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-slate-200/80 pb-4">
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-slate-900 text-white flex items-center justify-center shadow-xs shrink-0">
-            <Package className="w-5 h-5 text-white" />
-          </div>
-          <div>
-            <h1 className="text-2xl font-bold text-slate-900 tracking-tight">Orders</h1>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Hybrid confirmation: Meta WhatsApp automation with full manual admin fallback.
-            </p>
-          </div>
+    <div className="space-y-4">
+      {/* Click-outside backdrop for open toolbar menus */}
+      {openMenu && (
+        <div
+          className="fixed inset-0 z-30"
+          onClick={() => setOpenMenu(null)}
+          aria-hidden="true"
+        />
+      )}
+
+      {/* 1. CLEAN MINIMAL HEADER + COMPACT WHATSAPP STATUS INDICATOR */}
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-semibold text-slate-900 tracking-tight">Orders</h1>
+          <p className="text-xs text-slate-500 mt-0.5">Manage and process all your orders.</p>
         </div>
 
-        {/* Live WhatsApp API Connection Indicator + Simple Automation ON/OFF Toggle */}
-        <div className="flex flex-wrap items-center gap-2.5">
-          {/* Real Backend Connection Indicator */}
+        {/* Compact Two-State WhatsApp Indicator */}
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={handleToggleWhatsAppAutomation}
+            title="Toggle automatic WhatsApp confirmation ON or OFF. Turning OFF never affects checkout, database, manual confirmation, or Delhivery."
+            className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs text-slate-700 transition cursor-pointer"
+          >
+            <span className="text-slate-500">WhatsApp Automation:</span>
+            <span
+              className={`font-semibold ${
+                isWaAutomationOn ? 'text-emerald-700' : 'text-slate-500'
+              }`}
+            >
+              {isWaAutomationOn ? 'ON' : 'OFF'}
+            </span>
+          </button>
+
           <div
-            title={waHealth?.message || 'Checking Meta WhatsApp Cloud API connection'}
-            className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs font-semibold ${
+            title={waHealth?.message || 'Meta WhatsApp Cloud API live status'}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs ${
               waHealth?.status === 'Connected'
-                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                ? 'bg-white border-slate-200 text-slate-700'
                 : waHealth?.status === 'Authentication Error'
-                ? 'bg-rose-50 border-rose-200 text-rose-800'
-                : waHealth?.status === 'Temporarily Unavailable'
-                ? 'bg-amber-50 border-amber-200 text-amber-900'
-                : 'bg-slate-100 border-slate-200 text-slate-700'
+                ? 'bg-rose-50/70 border-rose-200 text-rose-800'
+                : 'bg-amber-50/70 border-amber-200 text-amber-900'
             }`}
           >
             {waHealth?.status === 'Connected' ? (
@@ -869,406 +1506,206 @@ export const OrderManagementPanel: React.FC<OrderManagementPanelProps> = ({ init
             ) : (
               <WifiOff className="w-3.5 h-3.5 text-amber-600 shrink-0" />
             )}
-            <span>WhatsApp API:</span>
-            <span>{waHealthLoading && !waHealth ? 'Checking...' : waHealth?.status || 'Disconnected'}</span>
+            <span className="text-slate-500">WhatsApp API:</span>
+            <span className="font-semibold">
+              {waHealthLoading && !waHealth
+                ? 'Checking...'
+                : waHealth?.status === 'Connected'
+                ? 'Connected'
+                : waHealth?.status || 'Error'}
+            </span>
             <button
               type="button"
               onClick={() => void fetchWhatsAppHealth(true)}
               disabled={waHealthLoading}
-              title="Refresh live Meta WhatsApp API health check"
-              className="p-0.5 rounded hover:bg-black/5 cursor-pointer disabled:opacity-50"
+              title="Refresh live Meta WhatsApp API connection check"
+              className="p-0.5 rounded hover:bg-black/5 cursor-pointer disabled:opacity-50 ml-0.5"
             >
               <RefreshCw className={`w-3 h-3 ${waHealthLoading ? 'animate-spin' : ''}`} />
             </button>
           </div>
-
-          {/* Simple WhatsApp Automation ON / OFF Switch */}
-          <button
-            type="button"
-            onClick={handleToggleWhatsAppAutomation}
-            className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs font-semibold transition cursor-pointer ${
-              isWaAutomationOn
-                ? 'bg-white border-slate-200 text-slate-900 hover:bg-slate-50'
-                : 'bg-amber-50 border-amber-300 text-amber-950 hover:bg-amber-100'
-            }`}
-            title="Toggle automatic WhatsApp confirmation ON or OFF. Turning OFF never affects checkout, database, manual confirmation, or Delhivery."
-          >
-            <span>WhatsApp Automation:</span>
-            <span
-              className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${
-                isWaAutomationOn ? 'bg-emerald-600 text-white' : 'bg-slate-700 text-white'
-              }`}
-            >
-              {isWaAutomationOn ? 'ON' : 'OFF'}
-            </span>
-          </button>
         </div>
       </div>
 
-      {/* META API DOWNTIME / AUTOMATION OFF / FAILED WHATSAPP ALERT BANNER */}
+      {/* COMPACT SINGLE-LINE WHATSAPP WARNING (Only shown when API error / Automation OFF / Failed sends exist) */}
       {((isWaAutomationOn && waHealth && waHealth.status !== 'Connected') ||
         !isWaAutomationOn ||
         confirmationFilterCounts.waFailed > 0) && (
         <div
-          className={`rounded-xl border px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs ${
+          className={`rounded-lg border px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs ${
             waHealth?.status === 'Authentication Error' || confirmationFilterCounts.waFailed > 0
-              ? 'bg-rose-50/80 border-rose-200 text-rose-950'
-              : 'bg-amber-50/80 border-amber-200 text-amber-950'
+              ? 'bg-rose-50/60 border-rose-200/80 text-rose-900'
+              : 'bg-amber-50/60 border-amber-200/80 text-amber-900'
           }`}
         >
-          <div className="flex items-start gap-2.5">
-            <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0 text-rose-600" />
-            <div>
-              <div className="font-bold">
-                {!isWaAutomationOn
-                  ? 'WhatsApp Automation is OFF — Manual Confirmation Mode Active'
-                  : waHealth && waHealth.status !== 'Connected'
-                  ? `Meta WhatsApp API: ${waHealth.status}`
-                  : `${confirmationFilterCounts.waFailed} order(s) have failed WhatsApp confirmation`}
-              </div>
-              <p className="text-[11px] opacity-90 mt-0.5">
-                {waHealth && waHealth.status !== 'Connected' && isWaAutomationOn
-                  ? `${waHealth.message || 'Automatic WhatsApp sends may fail.'} `
-                  : ''}
-                Checkout, database order saving, <strong>Confirm Manually</strong>, and Delhivery shipping continue normally without Meta API.
-              </p>
-            </div>
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-rose-600" />
+            <span className="truncate">
+              {!isWaAutomationOn
+                ? 'WhatsApp Automation is OFF. Checkout, order saving, and manual confirmation remain active.'
+                : waHealth && waHealth.status !== 'Connected'
+                ? `WhatsApp API ${waHealth.status} — manual confirmation and order processing remain fully operational.`
+                : `${confirmationFilterCounts.waFailed} order(s) have failed WhatsApp delivery — use Confirm Manually or Retry WA.`}
+            </span>
           </div>
-
-          <div className="flex items-center gap-2 shrink-0">
-            {confirmationFilterCounts.waFailed > 0 && (
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveStatus('Upcoming');
-                  setConfirmationFilter('WA_FAILED');
-                  clearSelection();
-                }}
-                className="px-2.5 py-1.5 bg-white hover:bg-rose-50 text-rose-800 border border-rose-300 rounded-lg text-[11px] font-bold transition cursor-pointer"
-              >
-                View Failed ({confirmationFilterCounts.waFailed})
-              </button>
-            )}
-            {confirmationFilterCounts.manualFollowUp > 0 && (
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveStatus('Upcoming');
-                  setConfirmationFilter('MANUAL_FOLLOWUP');
-                  clearSelection();
-                }}
-                className="px-2.5 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-[11px] font-bold transition cursor-pointer"
-              >
-                Manual Follow-up ({confirmationFilterCounts.manualFollowUp})
-              </button>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* ACTUAL ORDER STATUS TABS (Clickable Filters) */}
-      <div className="flex items-center border-b border-slate-200 gap-6 sm:gap-8 overflow-x-auto scrollbar-none pb-px">
-        {(
-          [
-            { key: 'Upcoming', label: 'Upcoming', count: statusCounts.Upcoming },
-            { key: 'Confirmed', label: 'Confirmed', count: statusCounts.Confirmed },
-            { key: 'RTD', label: 'RTD', count: statusCounts.RTD },
-            { key: 'In Transit', label: 'In Transit', count: statusCounts['In Transit'] },
-            { key: 'Completed', label: 'Completed', count: statusCounts.Completed },
-            { key: 'Cancelled', label: 'Cancelled', count: statusCounts.Cancelled },
-          ] as const
-        ).map((tab) => {
-          const isActive = activeStatus === tab.key;
-          return (
+          {confirmationFilterCounts.waFailed > 0 && (
             <button
-              key={tab.key}
               type="button"
               onClick={() => {
-                setActiveStatus(tab.key);
-                setConfirmationFilter('ALL');
+                setActiveStatus('Upcoming');
+                setSelectedFilters(['WA_FAILED']);
                 clearSelection();
               }}
-              className={`flex items-center gap-2 py-3 text-sm font-medium transition cursor-pointer whitespace-nowrap border-b-2 -mb-px ${
-                isActive
-                  ? 'border-slate-950 text-slate-950 font-semibold'
-                  : 'border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300'
-              }`}
+              className="text-[11px] font-semibold text-rose-700 hover:text-rose-900 underline underline-offset-2 cursor-pointer shrink-0"
             >
-              <span className="whitespace-nowrap">{tab.label}</span>
-              <span
-                className={`px-2 py-0.5 rounded-full text-xs font-semibold ${
-                  isActive ? 'bg-slate-950 text-white' : 'bg-slate-100 text-slate-600'
-                }`}
-              >
-                {tab.count}
-              </span>
-            </button>
-          );
-        })}
-      </div>
-
-      {/* HYBRID CONFIRMATION QUICK FILTERS (All 6 Required Views) */}
-      <div className="flex flex-wrap items-center gap-1.5">
-        {(
-          [
-            { key: 'ALL_UPCOMING', label: 'All Upcoming', count: confirmationFilterCounts.allUpcoming, targetTab: 'Upcoming' as PrimaryOrderStatus },
-            { key: 'WAITING_YES', label: 'Waiting for WhatsApp YES', count: confirmationFilterCounts.waitingYes, targetTab: 'Upcoming' as PrimaryOrderStatus },
-            { key: 'WA_FAILED', label: 'WhatsApp Failed', count: confirmationFilterCounts.waFailed, targetTab: 'ALL' as PrimaryOrderStatus },
-            { key: 'MANUAL_FOLLOWUP', label: 'Manual Follow-up', count: confirmationFilterCounts.manualFollowUp, targetTab: 'Upcoming' as PrimaryOrderStatus },
-            { key: 'MANUALLY_CONFIRMED', label: 'Manually Confirmed', count: confirmationFilterCounts.manuallyConfirmed, targetTab: 'ALL' as PrimaryOrderStatus },
-            { key: 'WHATSAPP_CONFIRMED', label: 'WhatsApp Confirmed', count: confirmationFilterCounts.whatsappConfirmed, targetTab: 'ALL' as PrimaryOrderStatus },
-          ] as const
-        ).map((f) => {
-          const isSelected = confirmationFilter === f.key;
-          return (
-            <button
-              key={f.key}
-              type="button"
-              onClick={() => {
-                if (isSelected) {
-                  setConfirmationFilter('ALL');
-                  if (activeStatus === 'ALL') setActiveStatus('Upcoming');
-                } else {
-                  setConfirmationFilter(f.key);
-                  setActiveStatus(f.targetTab);
-                }
-                clearSelection();
-              }}
-              className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold transition cursor-pointer inline-flex items-center gap-1.5 ${
-                isSelected
-                  ? 'bg-slate-900 text-white border-slate-900'
-                  : f.key === 'WA_FAILED' && f.count > 0
-                  ? 'bg-rose-50 text-rose-800 border-rose-200 hover:bg-rose-100'
-                  : f.key === 'MANUAL_FOLLOWUP' && f.count > 0
-                  ? 'bg-amber-50 text-amber-900 border-amber-200 hover:bg-amber-100'
-                  : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
-              }`}
-            >
-              <span>{f.label}</span>
-              <span
-                className={`px-1.5 py-0.2 rounded text-[10px] font-bold ${
-                  isSelected ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-700'
-                }`}
-              >
-                {f.count}
-              </span>
-            </button>
-          );
-        })}
-        {confirmationFilter !== 'ALL' && (
-          <button
-            type="button"
-            onClick={() => {
-              setConfirmationFilter('ALL');
-              if (activeStatus === 'ALL') setActiveStatus('Upcoming');
-            }}
-            className="px-2 py-1 text-[11px] font-medium text-slate-500 hover:text-slate-900 cursor-pointer"
-          >
-            Clear filter
-          </button>
-        )}
-      </div>
-
-      {/* 4. SEARCH & FILTERS TOOLBAR */}
-      <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 pt-1">
-        <div className="relative flex-1 max-w-md">
-          <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search Order ID, customer, phone..."
-            className="w-full pl-9 pr-8 py-2 bg-white border border-slate-200 rounded-lg text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-1 focus:ring-slate-900 focus:border-slate-900 transition shadow-2xs"
-          />
-          {searchQuery && (
-            <button
-              type="button"
-              onClick={() => setSearchQuery('')}
-              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 p-0.5 cursor-pointer"
-            >
-              <X className="w-3.5 h-3.5" />
+              View Failed ({confirmationFilterCounts.waFailed})
             </button>
           )}
         </div>
+      )}
 
-        <div className="flex items-center gap-2 self-end sm:self-auto">
-          <div className="relative">
-            <button
-              type="button"
-              onClick={() => setIsFilterOpen(!isFilterOpen)}
-              className={`flex items-center gap-1.5 px-3 py-2 border rounded-lg text-xs font-medium transition cursor-pointer shadow-2xs ${
-                dateFilter !== 'ALL' || paymentFilter !== 'ALL' || confirmationFilter !== 'ALL'
-                  ? 'bg-slate-900 text-white border-slate-900'
-                  : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
-              }`}
-            >
-              <SlidersHorizontal className="w-3.5 h-3.5" />
-              <span>Filters</span>
-              {(dateFilter !== 'ALL' || paymentFilter !== 'ALL' || confirmationFilter !== 'ALL') && (
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 ml-0.5" />
-              )}
-            </button>
-
-            {/* Filter Popover */}
-            {isFilterOpen && (
-              <div className="absolute right-0 mt-2 w-72 bg-white rounded-xl border border-slate-200 shadow-xl p-4 z-40 space-y-3.5">
-                <div className="flex items-center justify-between pb-2 border-b border-slate-100">
-                  <span className="text-xs font-semibold text-slate-900">Filter Orders</span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setDateFilter('ALL');
-                      setPaymentFilter('ALL');
-                      setConfirmationFilter('ALL');
-                    }}
-                    className="text-[11px] text-slate-500 hover:text-slate-900 font-medium cursor-pointer"
-                  >
-                    Reset
-                  </button>
-                </div>
-
-                <div>
-                  <label className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider block mb-1.5">
-                    Date Range
-                  </label>
-                  <select
-                    value={dateFilter}
-                    onChange={(e: any) => setDateFilter(e.target.value)}
-                    className="w-full text-xs bg-slate-50 border border-slate-200 rounded-md px-2.5 py-1.5 text-slate-800 focus:outline-none focus:ring-1 focus:ring-slate-900"
-                  >
-                    <option value="ALL">All Dates</option>
-                    <option value="TODAY">Today Only</option>
-                    <option value="YESTERDAY">Yesterday</option>
-                    <option value="LAST_7_DAYS">Last 7 Days</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider block mb-1.5">
-                    Payment Method
-                  </label>
-                  <select
-                    value={paymentFilter}
-                    onChange={(e: any) => setPaymentFilter(e.target.value)}
-                    className="w-full text-xs bg-slate-50 border border-slate-200 rounded-md px-2.5 py-1.5 text-slate-800 focus:outline-none focus:ring-1 focus:ring-slate-900"
-                  >
-                    <option value="ALL">All Payment Types</option>
-                    <option value="COD">Cash on Delivery (COD)</option>
-                    <option value="Prepaid">Prepaid (Online)</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider block mb-1.5">
-                    Confirmation Queue
-                  </label>
-                  <select
-                    value={confirmationFilter}
-                    onChange={(e: any) => {
-                      const val = e.target.value;
-                      setConfirmationFilter(val);
-                      if (val === 'MANUALLY_CONFIRMED' || val === 'WHATSAPP_CONFIRMED' || val === 'WA_FAILED') {
-                        setActiveStatus('ALL');
-                      } else if (val === 'ALL_UPCOMING' || val === 'WAITING_YES' || val === 'MANUAL_FOLLOWUP') {
-                        setActiveStatus('Upcoming');
-                      }
-                    }}
-                    className="w-full text-xs bg-slate-50 border border-slate-200 rounded-md px-2.5 py-1.5 text-slate-800 focus:outline-none focus:ring-1 focus:ring-slate-900"
-                  >
-                    <option value="ALL">All States</option>
-                    <option value="ALL_UPCOMING">All Upcoming</option>
-                    <option value="WAITING_YES">Waiting for WhatsApp YES</option>
-                    <option value="WA_FAILED">WhatsApp Failed</option>
-                    <option value="MANUAL_FOLLOWUP">Manual Follow-up</option>
-                    <option value="MANUALLY_CONFIRMED">Manually Confirmed</option>
-                    <option value="WHATSAPP_CONFIRMED">WhatsApp Confirmed</option>
-                  </select>
-                </div>
-
-                <div className="pt-2 border-t border-slate-100 flex justify-end">
-                  <button
-                    type="button"
-                    onClick={() => setIsFilterOpen(false)}
-                    className="px-3 py-1.5 bg-slate-900 text-white rounded-md text-xs font-semibold hover:bg-slate-800 cursor-pointer"
-                  >
-                    Apply Filters
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* Export Orders to CSV Controls (With every detail) */}
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => {
-                const ordersToExport =
-                  selectedOrderIds.length > 0
-                    ? orders.filter((o) => selectedOrderIds.includes(o.id))
-                    : filteredOrders;
-                exportOrdersToCSV(ordersToExport);
-                showToast(`Exported ${ordersToExport.length} order(s) history to detailed CSV!`);
-                logAdminActivity({
-                  action: `Exported ${ordersToExport.length} orders history to CSV with full details`,
-                  type: 'manifest_download',
-                  target: 'Orders CSV',
-                });
-              }}
-              className="flex items-center gap-1.5 px-3 py-2 bg-white hover:bg-slate-50 text-slate-800 border border-slate-200 rounded-lg text-xs font-bold transition cursor-pointer shadow-2xs"
-              title="Download order history with complete customer, shipping, item and payment details"
-            >
-              <Download className="w-3.5 h-3.5 text-slate-600" />
-              <span>
-                {selectedOrderIds.length > 0
-                  ? `Export Selected (${selectedOrderIds.length}) CSV`
-                  : activeStatus !== 'ALL' || searchQuery || paymentFilter !== 'ALL' || confirmationFilter !== 'ALL' || dateFilter !== 'ALL'
-                  ? `Export Filtered (${filteredOrders.length}) CSV`
-                  : `Export Orders History (${orders.length}) CSV`}
-              </span>
-            </button>
-
-            {/* Dedicated Date Range Export Button */}
-            <button
-              type="button"
-              onClick={() => setIsDateExportModalOpen(true)}
-              className="flex items-center gap-1.5 px-3 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-xs font-bold transition cursor-pointer shadow-2xs"
-              title="Download orders CSV filtered by specific date or date range"
-            >
-              <Calendar className="w-3.5 h-3.5 text-emerald-400" />
-              <span>Export by Date</span>
-            </button>
-
-            {/* Quick button to export ALL orders history if a status/search filter is currently active */}
-            {(activeStatus !== 'ALL' || searchQuery || paymentFilter !== 'ALL' || confirmationFilter !== 'ALL' || dateFilter !== 'ALL' || selectedOrderIds.length > 0) && (
+      {/* 2. SIX COMPACT CLICKABLE SUMMARY CARDS (2 ROWS × 3 COLUMNS) */}
+      <div className="space-y-2.5">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          {(
+            [
+              {
+                key: 'ALL' as PrimaryOrderStatus,
+                label: 'Total Orders',
+                count: statusCounts.ALL,
+                icon: Layers,
+                iconBg: 'bg-slate-100 text-slate-700',
+              },
+              {
+                key: 'Upcoming' as PrimaryOrderStatus,
+                label: 'Upcoming',
+                count: statusCounts.Upcoming,
+                icon: Clock,
+                iconBg: 'bg-amber-50 text-amber-700',
+              },
+              {
+                key: 'Confirmed' as PrimaryOrderStatus,
+                label: 'Confirmed',
+                count: statusCounts.Confirmed,
+                icon: CheckCircle2,
+                iconBg: 'bg-emerald-50 text-emerald-700',
+              },
+              {
+                key: 'RTD' as PrimaryOrderStatus,
+                label: 'RTD',
+                count: statusCounts.RTD,
+                icon: Package,
+                iconBg: 'bg-indigo-50 text-indigo-700',
+              },
+              {
+                key: 'In Transit' as PrimaryOrderStatus,
+                label: 'In Transit',
+                count: statusCounts['In Transit'],
+                icon: Truck,
+                iconBg: 'bg-sky-50 text-sky-700',
+              },
+              {
+                key: 'Completed' as PrimaryOrderStatus,
+                label: 'Completed',
+                count: statusCounts.Completed,
+                icon: CheckSquare,
+                iconBg: 'bg-emerald-50 text-emerald-700',
+              },
+            ]
+          ).map((card) => {
+            const isActive = activeStatus === card.key;
+            const Icon = card.icon;
+            return (
               <button
+                key={card.key}
                 type="button"
                 onClick={() => {
-                  exportOrdersToCSV(orders);
-                  showToast(`Exported complete all-time order history (${orders.length} orders) with every detail!`);
-                  logAdminActivity({
-                    action: `Exported all-time orders history (${orders.length} orders) to CSV`,
-                    type: 'manifest_download',
-                    target: 'All Orders CSV',
-                  });
+                  setActiveStatus(card.key);
+                  setSearchScope('SECTION');
+                  clearSelection();
                 }}
-                className="hidden sm:flex items-center gap-1 px-2.5 py-2 bg-slate-900 text-white hover:bg-slate-800 rounded-lg text-xs font-bold transition cursor-pointer shadow-2xs"
-                title="Export complete all-time order history with every detail"
+                className={`text-left px-4 py-3.5 rounded-xl border transition cursor-pointer flex items-center justify-between gap-3 ${
+                  isActive
+                    ? 'border-blue-500 bg-blue-50/50 ring-1 ring-blue-500/20'
+                    : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/70'
+                }`}
               >
-                <Download className="w-3.5 h-3.5 text-slate-300" />
-                <span>All Orders ({orders.length})</span>
+                <div className="flex items-center gap-3 min-w-0">
+                  <div
+                    className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${
+                      isActive ? 'bg-blue-100/80 text-blue-700' : card.iconBg
+                    }`}
+                  >
+                    <Icon className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <div
+                      className={`text-xs font-medium truncate ${
+                        isActive ? 'text-blue-900' : 'text-slate-500'
+                      }`}
+                    >
+                      {card.label}
+                    </div>
+                    <div className="text-xl font-semibold text-slate-900 tabular-nums leading-tight mt-0.5">
+                      {card.count}
+                    </div>
+                  </div>
+                </div>
+                <ChevronRight
+                  className={`w-4 h-4 shrink-0 transition ${
+                    isActive ? 'text-blue-600' : 'text-slate-300'
+                  }`}
+                />
               </button>
-            )}
-          </div>
+            );
+          })}
         </div>
+
+        {/* 3. COMPACT HORIZONTAL CANCELLED ORDERS INDICATOR */}
+        <button
+          type="button"
+          onClick={() => {
+            setActiveStatus('Cancelled');
+            setSearchScope('SECTION');
+            clearSelection();
+          }}
+          className={`w-full flex items-center justify-between px-4 py-2.5 rounded-lg border transition cursor-pointer ${
+            activeStatus === 'Cancelled'
+              ? 'border-blue-500 bg-blue-50/50 ring-1 ring-blue-500/20'
+              : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/70'
+          }`}
+        >
+          <div className="flex items-center gap-2.5">
+            <XCircle
+              className={`w-4 h-4 shrink-0 ${
+                activeStatus === 'Cancelled' ? 'text-blue-600' : 'text-rose-500'
+              }`}
+            />
+            <span
+              className={`text-xs font-medium ${
+                activeStatus === 'Cancelled' ? 'text-blue-900' : 'text-slate-700'
+              }`}
+            >
+              Cancelled Orders
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <span className="text-xs font-semibold text-slate-900 tabular-nums">
+              {statusCounts.Cancelled}
+            </span>
+            <ChevronRight
+              className={`w-4 h-4 ${
+                activeStatus === 'Cancelled' ? 'text-blue-600' : 'text-slate-400'
+              }`}
+            />
+          </div>
+        </button>
       </div>
 
-
-
-      {/* 4. TOAST NOTIFICATION */}
+      {/* TOAST NOTIFICATION */}
       {toast && (
         <div
-          className={`px-4 py-2.5 rounded-lg border text-xs font-medium flex items-center justify-between shadow-xs transition-all ${
+          className={`px-4 py-2.5 rounded-lg border text-xs font-medium flex items-center justify-between transition-all ${
             toast.type === 'success'
               ? 'bg-emerald-50 text-emerald-900 border-emerald-200'
               : toast.type === 'error'
@@ -1284,383 +1721,814 @@ export const OrderManagementPanel: React.FC<OrderManagementPanelProps> = ({ init
             )}
             <span>{toast.message}</span>
           </div>
-          <button type="button" onClick={() => setToast(null)} className="p-0.5 hover:opacity-75 cursor-pointer ml-4">
+          <button
+            type="button"
+            onClick={() => setToast(null)}
+            className="p-0.5 hover:opacity-75 cursor-pointer ml-4"
+          >
             <X className="w-3.5 h-3.5" />
           </button>
         </div>
       )}
 
-      {/* Confirmed Workflow Banner: Real Delhivery AWB + Manual Label Download -> RTD */}
-      {activeStatus === 'Confirmed' && (
-        <div className="bg-emerald-50/80 border border-emerald-200/80 rounded-xl p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-2xs">
-          <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-lg bg-emerald-600 text-white flex items-center justify-center shrink-0 shadow-2xs">
-              <Download className="w-5 h-5" />
+      {/* 4. UNIFIED ORDERS WORKSPACE CARD: Section Heading + Search & 4 Controls + Clean Table + Pagination */}
+      <div className="bg-white rounded-xl border border-slate-200 overflow-visible">
+        {/* Section Heading & Section-Specific Controls */}
+        <div className="px-4 sm:px-5 py-3.5 border-b border-slate-100 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="flex items-baseline gap-2.5 flex-wrap">
+            <h2 className="text-sm font-semibold text-slate-900">{activeSectionTitle}</h2>
+            <span className="text-xs text-slate-500 tabular-nums">
+              {filteredOrders.length} {filteredOrders.length === 1 ? 'order' : 'orders'}
+            </span>
+            {activeStatus === 'Upcoming' && (
+              <span className="text-[11px] text-slate-400 hidden xl:inline">
+                • COD 48h mandatory confirmation • Prepaid auto-confirms 8:00 AM IST
+              </span>
+            )}
+          </div>
+
+          {/* Section-Specific Action Buttons (Only shown when relevant to active section) */}
+          <div className="flex flex-wrap items-center gap-2">
+            {activeStatus === 'Upcoming' && (
+              <>
+                {selectedOrderIds.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => void handleBulkConfirmSelected(selectedOrderIds)}
+                    disabled={isBulkConfirming}
+                    className="px-2.5 py-1.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white rounded-lg text-xs font-medium transition inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {isBulkConfirming ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Check className="w-3.5 h-3.5" />
+                    )}
+                    <span>Confirm Selected ({selectedOrderIds.length})</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void handleRunLifecycleSync()}
+                  disabled={isRunningLifecycleSync}
+                  title="Run 8:00 AM IST Prepaid auto-confirm & 48h COD auto-cancellation sync"
+                  className="px-2.5 py-1.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-lg text-xs font-medium transition inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 text-slate-500 ${isRunningLifecycleSync ? 'animate-spin' : ''}`} />
+                  <span>Run Auto-Sync</span>
+                </button>
+              </>
+            )}
+
+            {activeStatus === 'Confirmed' && (
+              <>
+                <button
+                  type="button"
+                  onClick={toggleSelectAll}
+                  disabled={filteredOrders.length === 0}
+                  className="px-2.5 py-1.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-lg text-xs font-medium transition cursor-pointer disabled:opacity-40"
+                >
+                  {isAllSelected ? 'Deselect All' : 'Select All'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleBulkGenerateLabels(selectedOrderIds)}
+                  disabled={selectedOrderIds.length === 0 || isBulkGeneratingLabels}
+                  className="px-2.5 py-1.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-45 text-white rounded-lg text-xs font-medium transition inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  {isBulkGeneratingLabels ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Tag className="w-3.5 h-3.5" />
+                  )}
+                  <span>Generate Selected Labels ({selectedOrderIds.length})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleBulkDownloadShippingLabels(selectedOrderIds)}
+                  disabled={selectedOrderIds.length === 0 || isBulkDownloadingLabels}
+                  className="px-2.5 py-1.5 bg-white hover:bg-slate-50 disabled:opacity-45 text-slate-700 border border-slate-200 rounded-lg text-xs font-medium transition inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5 text-slate-500" />
+                  <span>Download Selected Labels</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const withAwb = filteredOrders.filter((o) => hasRealDelhiveryAwb(o)).map((o) => o.id);
+                    if (withAwb.length === 0) {
+                      showToast(
+                        'No Confirmed orders have a generated AWB yet. Select orders and click Generate Selected Labels first.',
+                        'info'
+                      );
+                      return;
+                    }
+                    void handleDownloadBatchLabels(withAwb);
+                  }}
+                  disabled={filteredOrders.length === 0 || isBulkDownloadingLabels}
+                  className="px-2.5 py-1.5 bg-slate-900 hover:bg-slate-800 disabled:opacity-45 text-white rounded-lg text-xs font-medium transition inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>Download All Labels</span>
+                </button>
+              </>
+            )}
+
+            {activeStatus === 'RTD' && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const rtdIds = filteredOrders.filter((o) => hasRealDelhiveryAwb(o)).map((o) => o.id);
+                    if (rtdIds.length === 0) {
+                      showToast('No RTD orders with printable AWB found.', 'info');
+                      return;
+                    }
+                    void handleDownloadBatchLabels(rtdIds);
+                  }}
+                  disabled={filteredOrders.length === 0 || isBulkDownloadingLabels}
+                  className="px-2.5 py-1.5 bg-slate-900 hover:bg-slate-800 disabled:opacity-45 text-white rounded-lg text-xs font-medium transition inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Download All RTD Labels</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleRunCourierTrackingSync()}
+                  disabled={isRunningTrackingSync || filteredOrders.length === 0}
+                  className="px-2.5 py-1.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-lg text-xs font-medium transition inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 text-slate-500 ${isRunningTrackingSync ? 'animate-spin' : ''}`} />
+                  <span>Sync Courier Scans</span>
+                </button>
+              </>
+            )}
+
+            {activeStatus === 'In Transit' && (
+              <button
+                type="button"
+                onClick={() => void handleRunCourierTrackingSync()}
+                disabled={isRunningTrackingSync}
+                className="px-2.5 py-1.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-lg text-xs font-medium transition inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 text-slate-500 ${isRunningTrackingSync ? 'animate-spin' : ''}`} />
+                <span>Refresh Tracking</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Unified Search Bar + Exactly 4 Main Controls (Filters, Date, Sort, Export) */}
+        <div className="px-4 sm:px-5 py-3 border-b border-slate-100 flex flex-col md:flex-row items-stretch md:items-center justify-between gap-2.5 bg-slate-50/40">
+          {/* Search Input */}
+          <div className="relative flex-1 max-w-md flex items-center gap-1.5">
+            <div className="relative flex-1">
+              <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search Order ID, Customer Name, Phone Number..."
+                className="w-full pl-9 pr-8 py-2 bg-white border border-slate-200 rounded-lg text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 p-0.5 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
             </div>
-            <div>
-              <p className="text-xs font-bold text-emerald-950 flex items-center gap-1.5">
-                <span>Confirmed Orders • Real Delhivery AWB &amp; Label Download Gate</span>
-              </p>
-              <p className="text-[11px] text-emerald-800 mt-0.5">
-                Real Delhivery AWBs are auto-generated on confirmation. Orders stay in <strong>Confirmed</strong> until you click <strong>&quot;Download Shipping Label&quot;</strong> — successful download automatically moves the order to <strong>RTD</strong>.
-              </p>
+            {activeStatus !== 'ALL' && searchQuery.trim() && (
+              <button
+                type="button"
+                onClick={() => setSearchScope((prev) => (prev === 'SECTION' ? 'ALL' : 'SECTION'))}
+                title="Toggle search between current section and all orders"
+                className={`px-2.5 py-2 rounded-lg border text-[11px] font-medium whitespace-nowrap transition cursor-pointer ${
+                  searchScope === 'ALL'
+                    ? 'bg-blue-50 border-blue-300 text-blue-700'
+                    : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                }`}
+              >
+                {searchScope === 'ALL' ? 'Searching All' : `In ${activeStatus}`}
+              </button>
+            )}
+          </div>
+
+          {/* Exactly 4 Main Controls: 1. Filters, 2. Date, 3. Sort, 4. Export */}
+          <div className="flex flex-wrap items-center gap-2 relative z-40">
+            {/* 1. Filters */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setOpenMenu((m) => (m === 'filters' ? null : 'filters'))}
+                className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border text-xs font-medium transition cursor-pointer ${
+                  selectedFilters.length > 0 || openMenu === 'filters'
+                    ? 'bg-blue-50/70 border-blue-500 text-blue-700'
+                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+                <span>Filters</span>
+                {selectedFilters.length > 0 && (
+                  <span className="px-1.5 py-0.2 rounded bg-blue-600 text-white text-[10px] font-semibold tabular-nums">
+                    {selectedFilters.length}
+                  </span>
+                )}
+                <ChevronDown className="w-3.5 h-3.5 opacity-60" />
+              </button>
+
+              {openMenu === 'filters' && (
+                <div className="absolute right-0 mt-1.5 w-72 bg-white rounded-xl border border-slate-200 shadow-lg p-3.5 z-50 space-y-3">
+                  <div className="flex items-center justify-between pb-2 border-b border-slate-100">
+                    <span className="text-xs font-semibold text-slate-900">Filter Orders</span>
+                    {selectedFilters.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setSelectedFilters([])}
+                        className="text-[11px] font-medium text-blue-600 hover:text-blue-800 cursor-pointer"
+                      >
+                        Reset
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Payment Mode Group */}
+                  <div>
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 mb-1.5">
+                      Payment Mode
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {[
+                        { key: 'COD', label: 'COD' },
+                        { key: 'Prepaid', label: 'Prepaid' },
+                      ].map((opt) => (
+                        <label
+                          key={opt.key}
+                          className="flex items-center gap-2 px-2 py-1.5 rounded-md hover:bg-slate-50 text-xs text-slate-700 cursor-pointer select-none"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={selectedFilters.includes(opt.key)}
+                            onChange={() => toggleFilterOption(opt.key)}
+                            className="rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                          />
+                          <span>{opt.label}</span>
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Confirmation & WhatsApp Status Group */}
+                  <div>
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 mb-1.5">
+                      Confirmation &amp; WhatsApp
+                    </div>
+                    <div className="space-y-1">
+                      {[
+                        { key: 'WAITING_CONFIRMATION', label: 'Waiting for Confirmation' },
+                        { key: 'WHATSAPP_CONFIRMED', label: 'WhatsApp Confirmed' },
+                        { key: 'WA_FAILED', label: 'WhatsApp Failed' },
+                        { key: 'MANUALLY_CONFIRMED', label: 'Manually Confirmed' },
+                        { key: 'AUTO_CONFIRMED', label: 'Auto-confirmed' },
+                      ].map((opt) => (
+                        <label
+                          key={opt.key}
+                          className="flex items-center gap-2 px-2 py-1 rounded-md hover:bg-slate-50 text-xs text-slate-700 cursor-pointer select-none"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={selectedFilters.includes(opt.key)}
+                            onChange={() => toggleFilterOption(opt.key)}
+                            className="rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                          />
+                          <span>{opt.label}</span>
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Payment Verification Group */}
+                  <div>
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 mb-1.5">
+                      Payment Verification
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {[
+                        { key: 'PAYMENT_VERIFIED', label: 'Payment Verified' },
+                        { key: 'PAYMENT_PENDING', label: 'Payment Pending' },
+                      ].map((opt) => (
+                        <label
+                          key={opt.key}
+                          className="flex items-center gap-2 px-2 py-1.5 rounded-md hover:bg-slate-50 text-xs text-slate-700 cursor-pointer select-none"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={selectedFilters.includes(opt.key)}
+                            onChange={() => toggleFilterOption(opt.key)}
+                            className="rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                          />
+                          <span>{opt.label}</span>
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="pt-2 border-t border-slate-100 flex justify-end">
+                    <button
+                      type="button"
+                      onClick={() => setOpenMenu(null)}
+                      className="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-xs font-medium cursor-pointer"
+                    >
+                      Done
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* 2. Date */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setOpenMenu((m) => (m === 'date' ? null : 'date'))}
+                className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border text-xs font-medium transition cursor-pointer ${
+                  dateFilter !== 'ALL' || openMenu === 'date'
+                    ? 'bg-blue-50/70 border-blue-500 text-blue-700'
+                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <Calendar className="w-3.5 h-3.5" />
+                <span>{dateFilterLabel}</span>
+                <ChevronDown className="w-3.5 h-3.5 opacity-60" />
+              </button>
+
+              {openMenu === 'date' && (
+                <div className="absolute right-0 mt-1.5 w-64 bg-white rounded-xl border border-slate-200 shadow-lg p-2 z-50 space-y-1">
+                  {(
+                    [
+                      { key: 'ALL', label: 'All Dates' },
+                      { key: 'TODAY', label: 'Today' },
+                      { key: 'YESTERDAY', label: 'Yesterday' },
+                      { key: 'LAST_7_DAYS', label: 'Last 7 Days' },
+                      { key: 'LAST_30_DAYS', label: 'Last 30 Days' },
+                      { key: 'CUSTOM', label: 'Custom Date Range' },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.key}
+                      type="button"
+                      onClick={() => {
+                        setDateFilter(opt.key);
+                        if (opt.key !== 'CUSTOM') setOpenMenu(null);
+                      }}
+                      className={`w-full text-left px-2.5 py-1.5 rounded-lg text-xs flex items-center justify-between transition cursor-pointer ${
+                        dateFilter === opt.key
+                          ? 'bg-blue-50 text-blue-700 font-semibold'
+                          : 'text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      <span>{opt.label}</span>
+                      {dateFilter === opt.key && <Check className="w-3.5 h-3.5" />}
+                    </button>
+                  ))}
+
+                  {dateFilter === 'CUSTOM' && (
+                    <div className="pt-2 mt-1 border-t border-slate-100 px-1.5 space-y-2">
+                      <div>
+                        <label className="text-[10px] font-medium text-slate-500 block mb-1">From</label>
+                        <input
+                          type="date"
+                          value={customDateFrom}
+                          onChange={(e) => setCustomDateFrom(e.target.value)}
+                          className="w-full px-2 py-1 text-xs border border-slate-200 rounded-md focus:outline-none focus:border-blue-500"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[10px] font-medium text-slate-500 block mb-1">To</label>
+                        <input
+                          type="date"
+                          value={customDateTo}
+                          onChange={(e) => setCustomDateTo(e.target.value)}
+                          className="w-full px-2 py-1 text-xs border border-slate-200 rounded-md focus:outline-none focus:border-blue-500"
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setOpenMenu(null)}
+                        className="w-full py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-md text-xs font-medium cursor-pointer"
+                      >
+                        Apply Range
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* 3. Sort */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setOpenMenu((m) => (m === 'sort' ? null : 'sort'))}
+                className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border text-xs font-medium transition cursor-pointer ${
+                  sortBy !== 'NEWEST' || openMenu === 'sort'
+                    ? 'bg-blue-50/70 border-blue-500 text-blue-700'
+                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <ArrowUpDown className="w-3.5 h-3.5" />
+                <span>{sortBy === 'NEWEST' ? 'Sort' : sortLabel}</span>
+                <ChevronDown className="w-3.5 h-3.5 opacity-60" />
+              </button>
+
+              {openMenu === 'sort' && (
+                <div className="absolute right-0 mt-1.5 w-52 bg-white rounded-xl border border-slate-200 shadow-lg p-1.5 z-50 space-y-0.5">
+                  {(
+                    [
+                      { key: 'NEWEST', label: 'Newest First' },
+                      { key: 'OLDEST', label: 'Oldest First' },
+                      { key: 'AMOUNT_HIGH', label: 'Highest Order Amount' },
+                      { key: 'AMOUNT_LOW', label: 'Lowest Order Amount' },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.key}
+                      type="button"
+                      onClick={() => {
+                        setSortBy(opt.key);
+                        setOpenMenu(null);
+                      }}
+                      className={`w-full text-left px-2.5 py-1.5 rounded-lg text-xs flex items-center justify-between transition cursor-pointer ${
+                        sortBy === opt.key
+                          ? 'bg-blue-50 text-blue-700 font-semibold'
+                          : 'text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      <span>{opt.label}</span>
+                      {sortBy === opt.key && <Check className="w-3.5 h-3.5" />}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* 4. Export */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setOpenMenu((m) => (m === 'export' ? null : 'export'))}
+                className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border text-xs font-medium transition cursor-pointer ${
+                  openMenu === 'export'
+                    ? 'bg-blue-50/70 border-blue-500 text-blue-700'
+                    : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Export</span>
+                <ChevronDown className="w-3.5 h-3.5 opacity-60" />
+              </button>
+
+              {openMenu === 'export' && (
+                <div className="absolute right-0 mt-1.5 w-60 bg-white rounded-xl border border-slate-200 shadow-lg p-1.5 z-50 space-y-0.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const ordersToExport =
+                        selectedOrderIds.length > 0
+                          ? orders.filter((o) => selectedOrderIds.includes(o.id))
+                          : filteredOrders;
+                      exportOrdersToCSV(ordersToExport);
+                      showToast(`Exported ${ordersToExport.length} filtered order(s) to CSV.`);
+                      logAdminActivity({
+                        action: `Exported ${ordersToExport.length} filtered orders to CSV`,
+                        type: 'manifest_download',
+                        target: 'Orders CSV',
+                      });
+                      setOpenMenu(null);
+                    }}
+                    className="w-full text-left px-2.5 py-2 rounded-lg text-xs text-slate-700 hover:bg-slate-50 flex items-center justify-between cursor-pointer"
+                  >
+                    <span>
+                      {selectedOrderIds.length > 0
+                        ? `Export Selected CSV (${selectedOrderIds.length})`
+                        : `Export Filtered Orders CSV`}
+                    </span>
+                    <span className="text-[11px] text-slate-400 tabular-nums">
+                      {selectedOrderIds.length > 0 ? selectedOrderIds.length : filteredOrders.length}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      exportOrdersToCSV(orders);
+                      showToast(`Exported all ${orders.length} orders to CSV.`);
+                      logAdminActivity({
+                        action: `Exported all orders (${orders.length}) to CSV`,
+                        type: 'manifest_download',
+                        target: 'All Orders CSV',
+                      });
+                      setOpenMenu(null);
+                    }}
+                    className="w-full text-left px-2.5 py-2 rounded-lg text-xs text-slate-700 hover:bg-slate-50 flex items-center justify-between cursor-pointer"
+                  >
+                    <span>Export All Orders CSV</span>
+                    <span className="text-[11px] text-slate-400 tabular-nums">{orders.length}</span>
+                  </button>
+
+                  <div className="border-t border-slate-100 my-1" />
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpenMenu(null);
+                      setIsDateExportModalOpen(true);
+                    }}
+                    className="w-full text-left px-2.5 py-2 rounded-lg text-xs text-slate-700 hover:bg-slate-50 flex items-center gap-2 cursor-pointer"
+                  >
+                    <Calendar className="w-3.5 h-3.5 text-slate-400" />
+                    <span>Custom Date Range Export...</span>
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         </div>
-      )}
 
-      {/* RTD Automated Dispatch Note Banner */}
-      {activeStatus === 'RTD' && (
-        <div className="bg-indigo-50/80 border border-indigo-200/80 rounded-xl p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-2xs">
-          <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-lg bg-indigo-600 text-white flex items-center justify-center shrink-0 shadow-2xs">
-              <Truck className="w-5 h-5" />
+        {/* Active Filters Summary Strip (Only shown when filters/date are active) */}
+        {activeFilterCount > 0 && (
+          <div className="px-4 sm:px-5 py-2 border-b border-slate-100 bg-blue-50/30 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-1.5 text-slate-600">
+              <span className="text-[11px] font-medium text-slate-500">Active:</span>
+              {selectedFilters.map((fKey) => (
+                <button
+                  key={fKey}
+                  type="button"
+                  onClick={() => toggleFilterOption(fKey)}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white border border-slate-200 text-[11px] text-slate-700 hover:border-slate-300 cursor-pointer"
+                >
+                  <span>{FILTER_LABELS[fKey] || fKey}</span>
+                  <X className="w-3 h-3 text-slate-400" />
+                </button>
+              ))}
+              {dateFilter !== 'ALL' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDateFilter('ALL');
+                    setCustomDateFrom('');
+                    setCustomDateTo('');
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white border border-slate-200 text-[11px] text-slate-700 hover:border-slate-300 cursor-pointer"
+                >
+                  <span>Date: {dateFilterLabel}</span>
+                  <X className="w-3 h-3 text-slate-400" />
+                </button>
+              )}
             </div>
-            <div>
-              <p className="text-xs font-bold text-indigo-950 flex items-center gap-1.5">
-                <span>RTD (Ready to Dispatch) • Delhivery Surface Logistics</span>
-                <span className="text-[10px] font-normal px-2 py-0.2 rounded-full bg-indigo-100 text-indigo-800 border border-indigo-200">
-                  Barcode Scan Driven
-                </span>
-              </p>
-              <p className="text-[11px] text-indigo-800 mt-0.5">
-                Orders tabhi <strong>"In Transit"</strong> me move honge jab Delhivery delivery pickup partner parcel scan marega aur status Delhivery portal me update hoga.
-              </p>
-            </div>
+            <button
+              type="button"
+              onClick={clearAllFilters}
+              className="text-[11px] font-medium text-blue-600 hover:text-blue-800 cursor-pointer"
+            >
+              Clear all
+            </button>
           </div>
-          <button
-            type="button"
-            onClick={() => {
-              const rtdOrderIds = filteredOrders.map((o) => o.id);
-              handleBulkCheckDelhiveryScans(rtdOrderIds);
-            }}
-            disabled={isSyncingAllScans || filteredOrders.length === 0}
-            className="px-3 py-1.5 bg-white hover:bg-indigo-50 text-indigo-900 border border-indigo-300 rounded-lg text-xs font-bold transition flex items-center justify-center gap-1.5 shrink-0 shadow-2xs cursor-pointer disabled:opacity-50"
-          >
-            <RotateCcw className={`w-3.5 h-3.5 ${isSyncingAllScans ? 'animate-spin text-indigo-600' : ''}`} />
-            <span>Sync Delhivery Portal Scans</span>
-          </button>
-        </div>
-      )}
+        )}
 
-      {/* 5. DATA TABLE / LIST CONTAINER */}
-      <div className="bg-white rounded-xl border border-slate-200/90 shadow-2xs overflow-hidden">
+        {/* 5. CONTEXTUAL CLEAN DATA TABLE */}
         {filteredOrders.length === 0 ? (
-          /* Empty State */
           <div className="py-16 px-4 text-center">
-            <div className="w-12 h-12 rounded-full bg-slate-100 text-slate-400 flex items-center justify-center mx-auto mb-3">
+            <div className="w-11 h-11 rounded-full bg-slate-100 text-slate-400 flex items-center justify-center mx-auto mb-3">
               {activeStatus === 'Upcoming' ? (
-                <Clock className="w-6 h-6" />
+                <Clock className="w-5 h-5" />
               ) : activeStatus === 'Confirmed' ? (
-                <CheckCircle2 className="w-6 h-6" />
+                <CheckCircle2 className="w-5 h-5" />
               ) : activeStatus === 'RTD' ? (
-                <Package className="w-6 h-6" />
+                <Package className="w-5 h-5" />
+              ) : activeStatus === 'Cancelled' ? (
+                <XCircle className="w-5 h-5" />
               ) : (
-                <Truck className="w-6 h-6" />
+                <Truck className="w-5 h-5" />
               )}
             </div>
             <h3 className="text-sm font-semibold text-slate-800">
-              {activeStatus === 'ALL'
-                ? 'No orders found matching your search or filters'
-                : activeStatus === 'Upcoming'
-                ? 'No orders waiting for customer confirmation'
-                : activeStatus === 'Confirmed'
-                ? 'No confirmed orders awaiting accept'
-                : activeStatus === 'RTD'
-                ? 'No orders ready to dispatch'
-                : activeStatus === 'In Transit'
-                ? 'No orders currently in transit'
-                : activeStatus === 'Completed'
-                ? 'No completed orders'
-                : 'No cancelled or expired orders'}
+              {searchQuery || activeFilterCount > 0
+                ? 'No matching orders found'
+                : `No orders in ${activeSectionTitle}`}
             </h3>
-            <p className="text-xs text-slate-400 max-w-sm mx-auto mt-1">
-              {searchQuery || dateFilter !== 'ALL'
-                ? 'Try clearing your search query or filters to see more results.'
-                : 'All orders in this queue have been processed or moved to their next operational stage.'}
+            <p className="text-xs text-slate-500 max-w-sm mx-auto mt-1">
+              {searchQuery || activeFilterCount > 0
+                ? 'Try clearing your search or active filters to see more orders.'
+                : 'Orders will appear here automatically as they enter this stage.'}
             </p>
+            {(searchQuery || activeFilterCount > 0) && (
+              <button
+                type="button"
+                onClick={clearAllFilters}
+                className="mt-3 px-3 py-1.5 bg-white hover:bg-slate-50 border border-slate-200 rounded-lg text-xs font-medium text-slate-700 cursor-pointer"
+              >
+                Reset Search &amp; Filters
+              </button>
+            )}
           </div>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse">
               <thead>
-                <tr className="border-b border-slate-200 bg-slate-50/75 text-[11px] font-semibold text-slate-500 uppercase tracking-wider">
-                  <th className="py-3 px-3.5 w-10 text-center">
-                    <input
-                      type="checkbox"
-                      checked={isAllSelected}
-                      onChange={toggleSelectAll}
-                      className="rounded border-slate-300 text-slate-900 focus:ring-slate-900 cursor-pointer w-4 h-4"
-                      title="Select all on this page"
-                    />
-                  </th>
-                  <th className="py-3 px-3.5">Order ID &amp; Date</th>
-                  <th className="py-3 px-3.5">Customer &amp; Phone</th>
-                  <th className="py-3 px-3.5">Items</th>
-                  <th className="py-3 px-3.5">Amount &amp; Pay</th>
-                  <th className="py-3 px-3.5">
-                    {activeStatus === 'Upcoming' ? 'Confirmation Status' : 'Status'}
-                  </th>
-                  <th className="py-3 px-3.5 text-right">Actions</th>
-                </tr>
+                {isCourierView ? (
+                  <tr className="border-b border-slate-200 bg-slate-50/80 text-[11px] font-medium text-slate-500 uppercase tracking-wider">
+                    <th className="py-2.5 px-3.5 w-10 text-center">
+                      <input
+                        type="checkbox"
+                        checked={isAllSelected}
+                        onChange={toggleSelectAll}
+                        className="rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer w-4 h-4"
+                        title="Select all matching orders"
+                      />
+                    </th>
+                    <th className="py-2.5 px-3.5">Order ID</th>
+                    <th className="py-2.5 px-3.5">Customer</th>
+                    <th className="py-2.5 px-3.5">AWB Number</th>
+                    <th className="py-2.5 px-3.5">Courier Name</th>
+                    <th className="py-2.5 px-3.5">Shipping Label</th>
+                    <th className="py-2.5 px-3.5">Shipment Status</th>
+                    <th className="py-2.5 px-3.5 text-right">Action</th>
+                  </tr>
+                ) : (
+                  <tr className="border-b border-slate-200 bg-slate-50/80 text-[11px] font-medium text-slate-500 uppercase tracking-wider">
+                    <th className="py-2.5 px-3.5 w-10 text-center">
+                      <input
+                        type="checkbox"
+                        checked={isAllSelected}
+                        onChange={toggleSelectAll}
+                        className="rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer w-4 h-4"
+                        title="Select all matching orders"
+                      />
+                    </th>
+                    <th className="py-2.5 px-3.5">Order ID</th>
+                    <th className="py-2.5 px-3.5">Customer Name</th>
+                    <th className="py-2.5 px-3.5">Phone Number</th>
+                    <th className="py-2.5 px-3.5">Order Date</th>
+                    <th className="py-2.5 px-3.5">Payment Mode</th>
+                    <th className="py-2.5 px-3.5 text-right">Order Amount</th>
+                    <th className="py-2.5 px-3.5">
+                      {activeStatus === 'Cancelled'
+                        ? 'Cancel Category'
+                        : activeStatus === 'Completed'
+                        ? 'Delivery Status'
+                        : activeStatus === 'ALL'
+                        ? 'Stage & WA'
+                        : 'WhatsApp Status'}
+                    </th>
+                    <th className="py-2.5 px-3.5">
+                      {activeStatus === 'Cancelled' ? 'Cancellation Reason' : 'Confirmation Type'}
+                    </th>
+                    <th className="py-2.5 px-3.5 text-right">Action</th>
+                  </tr>
+                )}
               </thead>
+
               <tbody className="divide-y divide-slate-100 text-xs">
-                {filteredOrders.map((order) => {
+                {paginatedOrders.map((order) => {
                   const isSelected = selectedOrderIds.includes(order.id);
-                  const isConfirmed = order.customerConfirmed === true || String(order.orderStatus || '').toLowerCase() === 'confirmed';
                   const customerName = order.customer?.name || 'Guest Customer';
-                  const customerPhone = order.customer?.phone || order.customer?.mobile || '';
+                  const customerPhone = order.customer?.phone || order.customer?.mobile || '—';
                   const firstItem = order.items?.[0];
-                  const itemCount = order.items?.reduce((acc, i) => acc + (i.quantity || 1), 0) || 1;
+                  const itemCount =
+                    order.items?.reduce((acc, i) => acc + (i.quantity || 1), 0) || 1;
                   const orderCat = mapOrderToPrimaryStatus(order);
+                  const awb = getOrderAwb(order);
+                  const waBadge = getWhatsAppDisplayStatus(order);
 
-                  return (
-                    <tr
-                      key={order.id}
-                      onClick={() => setSelectedOrderForDetails(order)}
-                      className={`hover:bg-slate-50/70 transition cursor-pointer ${
-                        isSelected ? 'bg-slate-50/90' : 'bg-white'
-                      }`}
-                    >
-                      {/* Checkbox */}
-                      <td className="py-3.5 px-3.5 text-center" onClick={(e) => e.stopPropagation()}>
-                        <input
-                          type="checkbox"
-                          checked={isSelected}
-                          onChange={() => toggleSelectOrder(order.id)}
-                          className="rounded border-slate-300 text-slate-900 focus:ring-slate-900 cursor-pointer w-4 h-4"
-                        />
-                      </td>
+                  const isPrepaid = order.paymentMode === 'Prepaid';
+                  const isPaymentVerified =
+                    isPrepaid && (order.paymentVerified === true || order.paymentStatus === 'Paid');
+                  const isWaFailed =
+                    order.whatsappStatus === 'Failed' || order.whatsappDeliveryStatus === 'failed';
+                  const isAutoPrepaidConf = order.confirmationMethod === 'Auto-8AM-Prepaid';
+                  const isManualConf =
+                    !isAutoPrepaidConf &&
+                    (order.confirmationMethod === 'Manual' ||
+                      String(order.codVerifiedBy || '').toLowerCase().includes('manual') ||
+                      String(order.codVerifiedBy || '').toLowerCase().includes('phone') ||
+                      String(order.codVerifiedBy || '').toLowerCase().includes('admin'));
 
-                      {/* Order ID & Date */}
-                      <td className="py-3.5 px-3.5 font-medium text-slate-900 whitespace-nowrap">
-                        <div className="font-semibold text-slate-900">{order.id}</div>
-                        <div className="text-[11px] text-slate-400 font-normal mt-0.5">
-                          {formatDateTime(order.createdAt)}
-                        </div>
-                      </td>
+                  if (isCourierView) {
+                    const isPacked = order.packingStatus === 'Packed';
+                    const dispatchVal = order.dispatchStatus || 'Awaiting Pickup Scan';
+                    const trackingSub = order.trackingSubStatus || 'In Transit';
 
-                      {/* Customer & Phone */}
-                      <td className="py-3.5 px-3.5 max-w-[180px]">
-                        <div className="font-medium text-slate-900 truncate">{customerName}</div>
-                        <div className="text-[11px] text-slate-500 flex items-center gap-1 mt-0.5">
-                          <Phone className="w-3 h-3 text-slate-400" />
-                          <span>{customerPhone || 'No phone'}</span>
-                        </div>
-                      </td>
+                    return (
+                      <tr
+                        key={order.id}
+                        onClick={() => setSelectedOrderForDetails(order)}
+                        className={`hover:bg-slate-50/80 transition cursor-pointer ${
+                          isSelected ? 'bg-blue-50/40' : 'bg-white'
+                        }`}
+                      >
+                        <td className="py-3 px-3.5 text-center" onClick={(e) => e.stopPropagation()}>
+                          <input
+                            type="checkbox"
+                            checked={isSelected}
+                            onChange={() => toggleSelectOrder(order.id)}
+                            className="rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer w-4 h-4"
+                          />
+                        </td>
 
-                      {/* Items */}
-                      <td className="py-3.5 px-3.5 max-w-[220px]">
-                        {firstItem ? (
-                          <div className="flex items-center gap-2">
-                            {firstItem.image && (
-                              <img
-                                src={firstItem.image}
-                                alt={firstItem.name}
-                                className="w-8 h-8 rounded object-cover border border-slate-200 shrink-0"
-                              />
-                            )}
-                            <div className="min-w-0">
-                              <div className="font-medium text-slate-900 truncate text-[11px] leading-tight">
-                                {firstItem.name}
-                              </div>
-                              <div className="text-[10px] text-slate-400 mt-0.5">
-                                Size {firstItem.size || 'Standard'} {itemCount > 1 && `(+${itemCount - 1} more)`}
-                              </div>
-                            </div>
+                        <td className="py-3 px-3.5 whitespace-nowrap">
+                          <div className="font-semibold text-slate-900 tabular-nums">{order.id}</div>
+                          <div className="text-[11px] text-slate-400 tabular-nums mt-0.5">
+                            {formatDateTime(order.createdAt)}
                           </div>
-                        ) : (
-                          <span className="text-slate-400">1 Item</span>
-                        )}
-                      </td>
+                        </td>
 
-                      {/* Amount & Payment */}
-                      <td className="py-3.5 px-3.5 whitespace-nowrap">
-                        <div className="font-semibold text-slate-900">₹{order.total.toLocaleString('en-IN')}</div>
-                        <div className="mt-0.5">
-                          <span
-                            className={`inline-block px-1.5 py-0.2 rounded text-[10px] font-semibold ${
-                              order.paymentMode === 'Prepaid'
-                                ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                                : 'bg-amber-50 text-amber-700 border border-amber-200'
-                            }`}
-                          >
-                            {order.paymentMode || 'COD'}
-                          </span>
-                        </div>
-                      </td>
+                        <td className="py-3 px-3.5 max-w-[180px]">
+                          <div className="font-medium text-slate-900 truncate">{customerName}</div>
+                          <div className="text-[11px] text-slate-500 tabular-nums mt-0.5">
+                            {customerPhone}
+                          </div>
+                        </td>
 
-                      {/* Status / Confirmation (Clear Business Status + WhatsApp Status + Confirmation State) */}
-                      <td className="py-3.5 px-3.5">
-                        {(() => {
-                          const waBadge = getWhatsAppDisplayStatus(order);
-                          const isManualConf =
-                            order.confirmationMethod === 'Manual' ||
-                            String(order.codVerifiedBy || '').toLowerCase().includes('manual') ||
-                            String(order.codVerifiedBy || '').toLowerCase().includes('phone') ||
-                            String(order.codVerifiedBy || '').toLowerCase().includes('admin');
+                        <td className="py-3 px-3.5 whitespace-nowrap font-mono text-[11px] font-medium text-slate-800 tabular-nums">
+                          {awb || <span className="text-slate-400 font-sans">Pending</span>}
+                        </td>
 
-                          if (orderCat === 'Upcoming') {
-                            const isWaFailed =
-                              order.whatsappStatus === 'Failed' || order.whatsappDeliveryStatus === 'failed';
-                            return (
-                              <div className="space-y-1">
-                                <div className="flex flex-wrap items-center gap-1">
-                                  <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-800 border border-slate-200 text-[10px] font-bold">
-                                    Upcoming
-                                  </span>
-                                  <span
-                                    className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold ${waBadge.cls}`}
-                                  >
-                                    WA: {waBadge.label}
-                                  </span>
-                                </div>
-                                {order.needsManualFollowUp || isWaFailed ? (
-                                  <div className="space-y-0.5">
-                                    <div className="inline-flex items-center gap-1 text-[10px] font-bold text-rose-700">
-                                      <AlertTriangle className="w-3 h-3 shrink-0" />
-                                      <span>Manual Follow-up</span>
-                                    </div>
-                                    {(order.whatsappError || order.manualFollowUpReason) && (
-                                      <div
-                                        title={order.whatsappError || order.manualFollowUpReason}
-                                        className="text-[10px] text-slate-500 max-w-[195px] truncate"
-                                      >
-                                        {order.whatsappError || order.manualFollowUpReason}
-                                      </div>
-                                    )}
-                                  </div>
-                                ) : order.scheduledConfirmationTime && !order.confirmationSentAt ? (
-                                  <div className="text-[10px] text-indigo-700 font-medium flex items-center gap-1">
-                                    <Clock className="w-3 h-3 shrink-0" />
-                                    <span>Scheduled 10:00 AM IST</span>
-                                  </div>
-                                ) : order.reminder23hSent ? (
-                                  <div className="text-[10px] text-amber-800 font-medium">
-                                    23h Reminder Sent • Waiting for YES
-                                  </div>
-                                ) : (
-                                  <div className="text-[10px] text-amber-700 font-medium flex items-center gap-1">
-                                    <span className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse" />
-                                    <span>Waiting for YES</span>
-                                  </div>
-                                )}
-                              </div>
-                            );
-                          }
+                        <td className="py-3 px-3.5 whitespace-nowrap text-slate-700">
+                          {order.selected_courier_name || 'Delhivery'}
+                        </td>
 
-                          if (orderCat === 'Confirmed') {
-                            return (
-                              <div className="space-y-1">
-                                <div className="flex flex-wrap items-center gap-1">
-                                  <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 text-[10px] font-bold">
-                                    Confirmed
-                                  </span>
-                                  <span
-                                    className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold ${waBadge.cls}`}
-                                  >
-                                    WA: {waBadge.label}
-                                  </span>
-                                </div>
-                                <div className="text-[10px] font-semibold text-slate-700 flex items-center gap-1">
-                                  {isManualConf ? (
-                                    <>
-                                      <UserCheck className="w-3 h-3 text-emerald-600 shrink-0" />
-                                      <span>
-                                        Manually Confirmed
-                                        {order.confirmedByAdminName ? ` (${order.confirmedByAdminName})` : ''}
-                                      </span>
-                                    </>
-                                  ) : (
-                                    <>
-                                      <Check className="w-3 h-3 text-emerald-600 shrink-0" />
-                                      <span>WhatsApp Confirmed</span>
-                                    </>
-                                  )}
-                                </div>
-                                {order.delhiveryShipmentStatus === 'creating' || generatingAwbOrderId === order.id ? (
-                                  <div className="flex items-center gap-1 text-[10px] text-indigo-700 font-medium">
-                                    <Loader2 className="w-3 h-3 animate-spin shrink-0" />
-                                    <span>Generating Delhivery AWB...</span>
-                                  </div>
-                                ) : hasRealDelhiveryAwb(order) ? (
-                                  <>
-                                    <div className="text-[10px] text-slate-700 font-mono font-semibold">
-                                      AWB: {getOrderAwbNumber(order)}
-                                    </div>
-                                    <div className="text-[10px] text-amber-700 font-medium">
-                                      Awaiting Label Download → RTD
-                                    </div>
-                                  </>
-                                ) : order.delhiveryShipmentStatus === 'failed' ? (
-                                  <div
-                                    title={order.delhiveryShipmentError || 'Delhivery AWB creation failed'}
-                                    className="text-[10px] text-rose-700 font-medium max-w-[190px] truncate"
-                                  >
-                                    AWB Error: {order.delhiveryShipmentError || 'Retry required'}
-                                  </div>
-                                ) : (
-                                  <div className="text-[10px] text-slate-500">
-                                    Real Delhivery AWB pending
-                                  </div>
-                                )}
-                              </div>
-                            );
-                          }
-
-                          if (orderCat === 'RTD') {
-                            return (
-                              <div>
-                                <div className="flex items-center gap-1.5 text-indigo-700 font-semibold text-[11px]">
-                                  <Package className="w-3.5 h-3.5" />
-                                  <span>Ready to Dispatch</span>
-                                </div>
-                                <div className="text-[10px] text-amber-700 font-medium flex items-center gap-1 mt-0.5">
-                                  <span className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse" />
-                                  <span>Awaiting Courier Scan</span>
-                                </div>
-                                <div className="text-[10px] text-slate-500 font-mono mt-0.5">
-                                  AWB: {order.awb_number || 'Generated'}
-                                </div>
-                              </div>
-                            );
-                          }
-
-                          if (orderCat === 'In Transit') {
-                            return (
-                              <div className="space-y-1">
-                                <div className="flex items-center gap-1.5 text-blue-700 font-medium text-[11px]">
-                                  <Truck className="w-3.5 h-3.5" />
-                                  <span>Shipped via Delhivery</span>
-                                </div>
-                                {order.ndrInfo?.hasNdr && (
-                                  <div className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 font-semibold text-[10px]">
-                                    <span>NDR: {order.ndrInfo.reason}</span>
-                                  </div>
-                                )}
-                              </div>
-                            );
-                          }
-
-                          if (orderCat === 'Completed') {
-                            return (
-                              <div className="flex items-center gap-1.5 text-emerald-700 font-medium text-[11px]">
-                                <CheckCircle2 className="w-3.5 h-3.5" />
-                                <span>Delivered to Customer</span>
-                              </div>
-                            );
-                          }
-
-                          return (
-                            <div className="space-y-1">
-                              {order.rtoInfo?.isRto ? (
-                                <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200 font-bold text-[11px] whitespace-nowrap">
-                                  <span>RTO: {order.rtoInfo.reason}</span>
-                                </div>
+                        <td className="py-3 px-3.5 whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
+                          {hasRealDelhiveryAwb(order) ? (
+                            <button
+                              type="button"
+                              onClick={(e) => void handleDownloadShippingLabel(order, e)}
+                              disabled={downloadingLabelOrderId === order.id}
+                              className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 hover:text-blue-800 cursor-pointer disabled:opacity-50"
+                            >
+                              {downloadingLabelOrderId === order.id ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
                               ) : (
-                                <div className="flex items-center gap-1.5 text-rose-700 font-medium text-[11px]">
-                                  <XCircle className="w-3.5 h-3.5" />
-                                  <span>Cancelled / Expired</span>
+                                <Download className="w-3 h-3" />
+                              )}
+                              <span>Ready (4×6 PDF)</span>
+                            </button>
+                          ) : (
+                            <span className="text-[11px] text-slate-400">Not generated</span>
+                          )}
+                        </td>
+
+                        <td className="py-3 px-3.5" onClick={(e) => { if (orderCat === 'RTD') e.stopPropagation(); }}>
+                          {orderCat === 'RTD' ? (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span
+                                className={`text-[11px] font-medium ${
+                                  isPacked ? 'text-emerald-700' : 'text-amber-700'
+                                }`}
+                              >
+                                {isPacked ? 'Packed' : 'Unpacked'}
+                              </span>
+                              <span className="text-slate-300">•</span>
+                              <select
+                                value={dispatchVal}
+                                disabled={updatingRtdOrderId === order.id}
+                                onChange={(e) =>
+                                  void handleUpdateRtdDispatch(
+                                    order,
+                                    e.target.value as
+                                      | 'Awaiting Pickup Scan'
+                                      | 'Pickup Scheduled'
+                                      | 'Handed Over',
+                                    e
+                                  )
+                                }
+                                className="px-2 py-0.5 bg-white border border-slate-200 rounded-md text-[11px] text-slate-700 focus:outline-none focus:border-blue-500 cursor-pointer"
+                              >
+                                <option value="Awaiting Pickup Scan">Awaiting Pickup Scan</option>
+                                <option value="Pickup Scheduled">Pickup Scheduled</option>
+                                <option value="Handed Over">Handed Over</option>
+                              </select>
+                            </div>
+                          ) : (
+                            <div className="space-y-0.5">
+                              <div
+                                className={`text-[11px] font-semibold ${
+                                  trackingSub === 'Out for Delivery'
+                                    ? 'text-emerald-700'
+                                    : trackingSub === 'Delivery Attempted' ||
+                                      trackingSub === 'RTO' ||
+                                      trackingSub === 'Lost / Damaged'
+                                    ? 'text-rose-700'
+                                    : 'text-sky-700'
+                                }`}
+                              >
+                                {trackingSub}
+                              </div>
+                              {order.lastTrackingSyncAt && (
+                                <div className="text-[10px] text-slate-400 tabular-nums">
+                                  Synced {formatDateTime(order.lastTrackingSyncAt)}
                                 </div>
                               )}
                               {order.ndrInfo?.hasNdr && (
@@ -1669,224 +2537,231 @@ export const OrderManagementPanel: React.FC<OrderManagementPanelProps> = ({ init
                                 </div>
                               )}
                             </div>
-                          );
-                        })()}
+                          )}
+                        </td>
+
+                        <td
+                          className="py-3 px-3.5 text-right whitespace-nowrap"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <div className="flex items-center justify-end gap-1.5">
+                            {renderSectionRowActions(order, orderCat)}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  }
+
+                  // Standard Table Row (All, Upcoming, Confirmed, Completed, Cancelled)
+                  const codCountdown =
+                    orderCat === 'Upcoming' && !isPrepaid ? getCodCountdownInfo(order) : null;
+
+                  return (
+                    <tr
+                      key={order.id}
+                      onClick={() => setSelectedOrderForDetails(order)}
+                      className={`hover:bg-slate-50/80 transition cursor-pointer ${
+                        isSelected ? 'bg-blue-50/40' : 'bg-white'
+                      }`}
+                    >
+                      {/* Checkbox */}
+                      <td className="py-3 px-3.5 text-center" onClick={(e) => e.stopPropagation()}>
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          onChange={() => toggleSelectOrder(order.id)}
+                          className="rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer w-4 h-4"
+                        />
                       </td>
 
-                      {/* Actions */}
-                      <td className="py-3.5 px-3.5 text-right whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
-                        <div className="flex items-center justify-end gap-1.5">
-                          {/* Upcoming Context Actions: 4 Explicit Hybrid Controls */}
-                          {orderCat === 'Upcoming' && (
-                            <>
-                              <button
-                                type="button"
-                                onClick={(e) => openManualConfirmModal(order, e)}
-                                title="Confirm order manually after contacting customer (works even if Meta API is down)"
-                                className="px-2 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded text-[11px] font-semibold transition cursor-pointer flex items-center gap-1 shadow-2xs"
-                              >
-                                <Check className="w-3 h-3" />
-                                <span>Confirm Manually</span>
-                              </button>
-                              <button
-                                type="button"
-                                onClick={(e) => handleRetryWhatsApp(order, e)}
-                                disabled={retryingWaOrderId === order.id}
-                                title="Retry sending WhatsApp confirmation message"
-                                className="px-2 py-1 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded text-[11px] font-medium transition cursor-pointer flex items-center gap-1 disabled:opacity-50"
-                              >
-                                {retryingWaOrderId === order.id ? (
-                                  <Loader2 className="w-3 h-3 animate-spin" />
-                                ) : (
-                                  <RotateCcw className="w-3 h-3 text-slate-500" />
-                                )}
-                                <span>Retry WA</span>
-                              </button>
-                              <button
-                                type="button"
-                                onClick={(e) => handleToggleFollowUp(order, e)}
-                                disabled={togglingFollowUpOrderId === order.id}
-                                title={
-                                  order.needsManualFollowUp
-                                    ? 'Clear Manual Follow-up flag'
-                                    : 'Mark for Manual Follow-up'
-                                }
-                                className={`p-1 rounded border transition cursor-pointer disabled:opacity-50 ${
-                                  order.needsManualFollowUp
-                                    ? 'bg-amber-100 text-amber-900 border-amber-300'
-                                    : 'bg-white text-slate-500 hover:text-amber-700 hover:bg-amber-50 border-slate-200'
+                      {/* Order ID */}
+                      <td className="py-3 px-3.5 whitespace-nowrap">
+                        <div className="font-semibold text-slate-900 tabular-nums">{order.id}</div>
+                        {firstItem && (
+                          <div className="text-[11px] text-slate-400 truncate max-w-[145px] mt-0.5">
+                            {firstItem.name}
+                            {itemCount > 1 ? ` +${itemCount - 1}` : ''}
+                          </div>
+                        )}
+                      </td>
+
+                      {/* Customer Name */}
+                      <td className="py-3 px-3.5 max-w-[165px]">
+                        <div className="font-medium text-slate-900 truncate">{customerName}</div>
+                        {order.customer?.city && (
+                          <div className="text-[11px] text-slate-400 truncate mt-0.5">
+                            {order.customer.city}
+                          </div>
+                        )}
+                      </td>
+
+                      {/* Phone Number */}
+                      <td className="py-3 px-3.5 whitespace-nowrap text-slate-700 tabular-nums">
+                        <span className="select-all">{customerPhone}</span>
+                      </td>
+
+                      {/* Order Date */}
+                      <td className="py-3 px-3.5 whitespace-nowrap text-slate-500 tabular-nums">
+                        {formatDateTime(order.createdAt)}
+                      </td>
+
+                      {/* Payment Mode */}
+                      <td className="py-3 px-3.5 whitespace-nowrap">
+                        <div
+                          className={`text-xs font-semibold ${
+                            isPrepaid ? 'text-emerald-700' : 'text-amber-700'
+                          }`}
+                        >
+                          {isPrepaid ? 'Prepaid' : 'COD'}
+                        </div>
+                        {isPrepaid && (
+                          <div
+                            className={`text-[10px] ${
+                              isPaymentVerified ? 'text-slate-500' : 'text-rose-600 font-medium'
+                            }`}
+                          >
+                            {isPaymentVerified ? 'Verified' : 'Unverified'}
+                          </div>
+                        )}
+                      </td>
+
+                      {/* Order Amount */}
+                      <td className="py-3 px-3.5 whitespace-nowrap text-right font-semibold text-slate-900 tabular-nums">
+                        ₹{(order.total || 0).toLocaleString('en-IN')}
+                      </td>
+
+                      {/* WhatsApp Status / Stage / Delivery / Cancel Category */}
+                      <td className="py-3 px-3.5 whitespace-nowrap">
+                        {activeStatus === 'Cancelled' ? (
+                          <div className="space-y-0.5">
+                            <div className="text-xs font-medium text-rose-700">
+                              {order.rtoInfo?.isRto
+                                ? 'RTO'
+                                : getCancellationCategoryLabel(order.cancellationCategory)}
+                            </div>
+                            {(order.inventoryRestored || order.firestoreInventoryRestored) && (
+                              <div className="text-[10px] text-slate-400">Stock restored</div>
+                            )}
+                          </div>
+                        ) : activeStatus === 'Completed' ? (
+                          <div className="space-y-0.5">
+                            <div className="text-xs font-medium text-emerald-700">Delivered</div>
+                            {awb && (
+                              <div className="text-[10px] font-mono text-slate-400 tabular-nums">
+                                {awb}
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <div className="space-y-0.5">
+                            {activeStatus === 'ALL' && (
+                              <div className="text-[11px] font-semibold text-slate-800">
+                                {orderCat}
+                              </div>
+                            )}
+                            {isPrepaid && orderCat === 'Upcoming' ? (
+                              <div
+                                className={`text-[11px] font-medium ${
+                                  isPaymentVerified ? 'text-emerald-700' : 'text-rose-600'
                                 }`}
                               >
-                                <Flag className="w-3.5 h-3.5" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={(e) => openSingleCancelModal(order, e)}
-                                title="Cancel order and restore stock atomically once"
-                                className="p-1 bg-white hover:bg-rose-50 text-rose-600 border border-rose-200 rounded transition cursor-pointer"
+                                {isPaymentVerified ? 'Payment Verified' : 'Payment Pending'}
+                              </div>
+                            ) : (
+                              <div
+                                className={`text-[11px] font-medium ${
+                                  waBadge.label === 'Failed'
+                                    ? 'text-rose-600'
+                                    : waBadge.label === 'Delivered' || waBadge.label === 'Read'
+                                    ? 'text-emerald-700'
+                                    : waBadge.label === 'Pending'
+                                    ? 'text-amber-700'
+                                    : 'text-slate-600'
+                                }`}
                               >
-                                <XCircle className="w-3.5 h-3.5" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setSelectedOrderForWhatsApp(order)}
-                                title="Open WhatsApp message details"
-                                className="p-1 text-slate-500 hover:text-emerald-700 hover:bg-emerald-50 rounded border border-slate-200 transition cursor-pointer"
-                              >
-                                <MessageSquare className="w-3.5 h-3.5" />
-                              </button>
-                            </>
-                          )}
-
-                          {/* Cancelled Context Actions (24h Unconfirmed / Call to Confirm option) */}
-                          {orderCat === 'Cancelled' && (
-                            <>
-                              {order.customer?.phone && (
-                                <span
-                                  title="Customer Phone (Dial manually)"
-                                  className="font-mono font-bold text-[11px] text-slate-800 bg-slate-100 px-2 py-1 rounded border border-slate-200 select-all tracking-tight"
-                                >
-                                  {order.customer.phone}
-                                </span>
-                              )}
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  confirmCustomerOrder(order.id, 'Phone Call');
-                                  showToast(`Order #${order.id} confirmed via Phone Call! Moved to Confirmed tab.`);
-                                }}
-                                title="Verify customer on call & confirm order"
-                                className="px-2 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded text-[11px] font-semibold transition cursor-pointer flex items-center gap-1 shadow-2xs"
-                              >
-                                <Check className="w-3 h-3" />
-                                <span>Confirm (Called)</span>
-                              </button>
-                            </>
-                          )}
-
-                          {/* 1-Click Tax Invoice */}
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setSelectedOrderForPrint(order);
-                              setSelectedBulkOrdersForPrint(null);
-                              setPrintModalTab('invoice');
-                            }}
-                            title="Print Tax Invoice"
-                            className="px-2 py-1 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded text-[11px] font-medium transition cursor-pointer flex items-center gap-1 shrink-0 shadow-2xs"
-                          >
-                            <FileText className="w-3 h-3 text-slate-500" />
-                            <span>Invoice</span>
-                          </button>
-
-                          {/* Confirmed Context Actions: Real AWB + Prominent Download Shipping Label -> RTD */}
-                          {orderCat === 'Confirmed' && (
-                            <>
-                              {hasRealDelhiveryAwb(order) ? (
-                                <>
-                                  <button
-                                    type="button"
-                                    onClick={(e) => handleDownloadShippingLabel(order, e)}
-                                    disabled={downloadingLabelOrderId === order.id}
-                                    title="Download scannable Delhivery shipping label (moves order to RTD only after download succeeds)"
-                                    className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white rounded text-[11px] font-bold transition cursor-pointer flex items-center gap-1 shrink-0 shadow-xs"
-                                  >
-                                    {downloadingLabelOrderId === order.id ? (
-                                      <Loader2 className="w-3 h-3 animate-spin" />
-                                    ) : (
-                                      <Download className="w-3 h-3" />
-                                    )}
-                                    <span>
-                                      {downloadingLabelOrderId === order.id
-                                        ? 'Downloading...'
-                                        : 'Download Shipping Label'}
-                                    </span>
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setSelectedOrderForPrint(order);
-                                      setSelectedBulkOrdersForPrint(null);
-                                      setPrintModalTab('label');
-                                    }}
-                                    title="Preview shipping label (preview does not move order to RTD)"
-                                    className="p-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200/90 rounded transition cursor-pointer shrink-0"
-                                  >
-                                    <Tag className="w-3.5 h-3.5" />
-                                  </button>
-                                </>
-                              ) : (
-                                <button
-                                  type="button"
-                                  onClick={(e) => handleGenerateRealAwb(order, e)}
-                                  disabled={
-                                    generatingAwbOrderId === order.id ||
-                                    order.delhiveryShipmentStatus === 'creating'
-                                  }
-                                  title="Create real Delhivery shipment & obtain AWB (order stays Confirmed)"
-                                  className="px-2.5 py-1 bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white rounded text-[11px] font-semibold transition cursor-pointer flex items-center gap-1 shrink-0 shadow-xs"
-                                >
-                                  {generatingAwbOrderId === order.id ||
-                                  order.delhiveryShipmentStatus === 'creating' ? (
-                                    <Loader2 className="w-3 h-3 animate-spin" />
-                                  ) : (
-                                    <Truck className="w-3 h-3" />
-                                  )}
-                                  <span>
-                                    {order.delhiveryShipmentStatus === 'failed'
-                                      ? 'Retry Real AWB'
-                                      : 'Generate Real AWB'}
-                                  </span>
-                                </button>
-                              )}
-                            </>
-                          )}
-
-                          {/* RTD / In Transit / Completed Label Re-download (idempotent: never duplicates RTD transition) */}
-                          {(orderCat === 'RTD' || orderCat === 'In Transit' || orderCat === 'Completed') &&
-                            hasRealDelhiveryAwb(order) && (
-                              <button
-                                type="button"
-                                onClick={(e) => handleDownloadShippingLabel(order, e)}
-                                disabled={downloadingLabelOrderId === order.id}
-                                title="Re-download scannable Delhivery shipping label"
-                                className="px-2 py-1 bg-indigo-50 hover:bg-indigo-100 disabled:opacity-60 text-indigo-700 border border-indigo-200/90 rounded text-[11px] font-semibold transition cursor-pointer flex items-center gap-1 shrink-0 shadow-2xs"
-                              >
-                                {downloadingLabelOrderId === order.id ? (
-                                  <Loader2 className="w-3 h-3 animate-spin" />
-                                ) : (
-                                  <Download className="w-3 h-3 text-indigo-600" />
-                                )}
-                                <span>Label</span>
-                              </button>
+                                WA: {waBadge.label}
+                              </div>
                             )}
+                          </div>
+                        )}
+                      </td>
 
-                          {/* RTD Context Actions - Delhivery Scan Check */}
-                          {orderCat === 'RTD' && (
-                            <button
-                              type="button"
-                              onClick={(e) => handleVerifyDelhiveryPickup(order, e)}
-                              disabled={verifyingAwb === getOrderAwb(order)}
-                              title="Check Delhivery Portal: verify if courier partner scanned parcel barcode"
-                              className="px-2 py-1 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded text-[11px] font-semibold transition cursor-pointer flex items-center gap-1 shrink-0"
-                            >
-                              <RotateCcw
-                                className={`w-3 h-3 ${verifyingAwb === getOrderAwb(order) ? 'animate-spin' : ''}`}
-                              />
-                              <span>Check Scan</span>
-                            </button>
-                          )}
-
-                          {/* Global View Button */}
-                          <button
-                            type="button"
-                            onClick={() => setSelectedOrderForDetails(order)}
-                            title="View full order details"
-                            className="p-1 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded border border-slate-200 transition cursor-pointer"
+                      {/* Confirmation Type / Countdown / Cancellation Reason */}
+                      <td className="py-3 px-3.5 max-w-[215px]">
+                        {orderCat === 'Cancelled' ? (
+                          <div
+                            title={order.cancellationReason || order.rtoInfo?.reason || 'Cancelled'}
+                            className="text-[11px] text-slate-600 truncate"
                           >
-                            <Eye className="w-3.5 h-3.5" />
-                          </button>
+                            {order.rtoInfo?.isRto
+                              ? order.rtoInfo.reason
+                              : order.cancellationReason || 'Cancelled'}
+                          </div>
+                        ) : orderCat === 'Upcoming' ? (
+                          isPrepaid ? (
+                            isPaymentVerified ? (
+                              <div className="space-y-0.5">
+                                <div className="text-[11px] font-medium text-indigo-700">
+                                  Auto-Confirm (8 AM IST)
+                                </div>
+                                <div className="text-[10px] text-slate-500 tabular-nums">
+                                  {formatPrepaidAutoConfirmTime(order)}
+                                </div>
+                              </div>
+                            ) : (
+                              <div className="text-[11px] font-medium text-rose-600">
+                                Held • Payment Unverified
+                              </div>
+                            )
+                          ) : (
+                            <div className="space-y-0.5">
+                              {codCountdown && (
+                                <div
+                                  className={`text-[11px] font-medium tabular-nums ${
+                                    codCountdown.isUrgent ? 'text-rose-600' : 'text-amber-700'
+                                  }`}
+                                >
+                                  {codCountdown.text}
+                                </div>
+                              )}
+                              <div className="text-[10px] text-slate-500">
+                                {order.needsManualFollowUp
+                                  ? 'On Hold • Manual Follow-up'
+                                  : isWaFailed
+                                  ? 'Manual Confirmation Needed'
+                                  : 'Awaiting Confirmation'}
+                              </div>
+                            </div>
+                          )
+                        ) : (
+                          <div className="space-y-0.5">
+                            <div className="text-[11px] font-medium text-slate-800">
+                              {isAutoPrepaidConf
+                                ? 'Auto-confirmed (8 AM)'
+                                : isManualConf
+                                ? `Manual (${order.confirmationSource || 'Admin'})`
+                                : 'WhatsApp Confirmed'}
+                            </div>
+                            {orderCat === 'Confirmed' && (
+                              <div className="text-[10px] text-slate-500 truncate">
+                                {hasRealDelhiveryAwb(order)
+                                  ? `AWB: ${getOrderAwbNumber(order)}`
+                                  : order.delhiveryShipmentStatus === 'failed'
+                                  ? `Label failed: ${order.delhiveryShipmentError || 'Retry'}`
+                                  : 'Ready for Shipping Label'}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </td>
+
+                      {/* Strict Section-Specific Actions */}
+                      <td
+                        className="py-3 px-3.5 text-right whitespace-nowrap"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <div className="flex items-center justify-end gap-1.5">
+                          {renderSectionRowActions(order, orderCat)}
                         </div>
                       </td>
                     </tr>
@@ -1896,13 +2771,55 @@ export const OrderManagementPanel: React.FC<OrderManagementPanelProps> = ({ init
             </table>
           </div>
         )}
+
+        {/* CLEAN PAGINATION FOOTER */}
+        {filteredOrders.length > 0 && (
+          <div className="px-4 sm:px-5 py-3 border-t border-slate-100 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500">
+            <div className="tabular-nums">
+              Showing{' '}
+              <span className="font-medium text-slate-800">
+                {(safeCurrentPage - 1) * PAGE_SIZE + 1}
+              </span>
+              –
+              <span className="font-medium text-slate-800">
+                {Math.min(safeCurrentPage * PAGE_SIZE, filteredOrders.length)}
+              </span>{' '}
+              of <span className="font-medium text-slate-800">{filteredOrders.length}</span> orders
+            </div>
+
+            {totalPages > 1 && (
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                  disabled={safeCurrentPage <= 1}
+                  className="px-2.5 py-1 rounded-md border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 disabled:opacity-40 cursor-pointer inline-flex items-center gap-1"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                  <span>Previous</span>
+                </button>
+                <span className="px-2.5 py-1 text-xs font-medium text-slate-700 tabular-nums">
+                  Page {safeCurrentPage} of {totalPages}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                  disabled={safeCurrentPage >= totalPages}
+                  className="px-2.5 py-1 rounded-md border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 disabled:opacity-40 cursor-pointer inline-flex items-center gap-1"
+                >
+                  <span>Next</span>
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* 6. STICKY BULK-ACTION BAR (Shows only when 1+ orders selected) */}
       {selectedOrderIds.length > 0 && (
         <div className="fixed bottom-6 left-1/2 -translate-x-1/2 bg-slate-900 text-white px-4 sm:px-5 py-2.5 sm:py-3 rounded-2xl shadow-2xl flex flex-wrap items-center gap-2 sm:gap-3 z-40 border border-slate-800 animate-in fade-in slide-in-from-bottom-3 duration-200 max-w-[95vw]">
-          <div className="flex items-center gap-2 text-xs font-semibold shrink-0">
-            <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+          <div className="flex items-center gap-2 text-xs font-semibold shrink-0 tabular-nums">
             <span>{selectedOrderIds.length} Selected</span>
           </div>
 
@@ -1926,29 +2843,27 @@ export const OrderManagementPanel: React.FC<OrderManagementPanelProps> = ({ init
                 </div>
                 <button
                   type="button"
+                  disabled={isBulkConfirming}
                   onClick={() => {
-                    selectedOrderIds.forEach((id) => confirmCustomerOrder(id, 'Admin Bulk Desk'));
-                    showToast(
-                      `✓ Marked ${selectedOrderIds.length} order(s) as Confirmed & queued real Delhivery AWBs (orders stay Confirmed until labels are downloaded).`
-                    );
-                    clearSelection();
                     setIsBulkStatusMenuOpen(false);
+                    void handleBulkConfirmSelected(selectedOrderIds);
                   }}
-                  className="w-full text-left px-2.5 py-1.5 hover:bg-emerald-50 text-slate-800 hover:text-emerald-900 rounded-lg flex items-center gap-2 cursor-pointer transition font-medium"
+                  className="w-full text-left px-2.5 py-1.5 hover:bg-emerald-50 text-slate-800 hover:text-emerald-900 rounded-lg flex items-center gap-2 cursor-pointer transition font-medium disabled:opacity-50"
                 >
                   <Check className="w-3.5 h-3.5 text-emerald-600" />
-                  <span>Mark as Confirmed</span>
+                  <span>Confirm Selected (Atomic)</span>
                 </button>
                 <button
                   type="button"
+                  disabled={isBulkGeneratingLabels}
                   onClick={() => {
                     setIsBulkStatusMenuOpen(false);
-                    void handleBulkDownloadShippingLabels(selectedOrderIds);
+                    void handleBulkGenerateLabels(selectedOrderIds);
                   }}
-                  className="w-full text-left px-2.5 py-1.5 hover:bg-blue-50 text-slate-800 hover:text-blue-900 rounded-lg flex items-center gap-2 cursor-pointer transition font-medium"
+                  className="w-full text-left px-2.5 py-1.5 hover:bg-blue-50 text-slate-800 hover:text-blue-900 rounded-lg flex items-center gap-2 cursor-pointer transition font-medium disabled:opacity-50"
                 >
                   <Download className="w-3.5 h-3.5 text-blue-600" />
-                  <span>Download Labels → Move to RTD</span>
+                  <span>Generate Labels → Move to RTD</span>
                 </button>
                 <button
                   type="button"
@@ -1993,25 +2908,44 @@ export const OrderManagementPanel: React.FC<OrderManagementPanelProps> = ({ init
             )}
           </div>
 
-          {/* Bulk Download Verified Shipping Labels (Moves Confirmed -> RTD only after download succeeds) */}
-          <button
-            type="button"
-            disabled={isBulkDownloadingLabels}
-            onClick={() => void handleBulkDownloadShippingLabels(selectedOrderIds)}
-            className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-bold text-xs rounded-lg transition cursor-pointer flex items-center gap-1.5 shadow-xs"
-            title="Download scannable Delhivery shipping labels (moves Confirmed orders to RTD only after download succeeds)"
-          >
-            {isBulkDownloadingLabels ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            ) : (
-              <Download className="w-3.5 h-3.5" />
-            )}
-            <span>
-              {isBulkDownloadingLabels
-                ? 'Downloading...'
-                : `Download Shipping Labels (${selectedOrderIds.length})`}
-            </span>
-          </button>
+          {/* Primary Context Bulk CTA */}
+          {activeStatus === 'Upcoming' ? (
+            <button
+              type="button"
+              disabled={isBulkConfirming}
+              onClick={() => void handleBulkConfirmSelected(selectedOrderIds)}
+              className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-bold text-xs rounded-lg transition cursor-pointer flex items-center gap-1.5 shadow-xs"
+            >
+              {isBulkConfirming ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
+              <span>{isBulkConfirming ? 'Confirming...' : `Confirm Selected (${selectedOrderIds.length})`}</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={isBulkGeneratingLabels || isBulkDownloadingLabels}
+              onClick={() =>
+                activeStatus === 'Confirmed'
+                  ? void handleBulkGenerateLabels(selectedOrderIds)
+                  : void handleBulkDownloadShippingLabels(selectedOrderIds)
+              }
+              className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-bold text-xs rounded-lg transition cursor-pointer flex items-center gap-1.5 shadow-xs"
+            >
+              {isBulkGeneratingLabels || isBulkDownloadingLabels ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Download className="w-3.5 h-3.5" />
+              )}
+              <span>
+                {activeStatus === 'Confirmed'
+                  ? isBulkGeneratingLabels
+                    ? 'Generating Labels...'
+                    : `Generate Labels → RTD (${selectedOrderIds.length})`
+                  : isBulkDownloadingLabels
+                  ? 'Downloading...'
+                  : `Download Batch Labels (${selectedOrderIds.length})`}
+              </span>
+            </button>
+          )}
 
           {/* Bulk 1-Click Print GST Invoices */}
           <button
@@ -2111,532 +3045,529 @@ export const OrderManagementPanel: React.FC<OrderManagementPanelProps> = ({ init
         </div>
       )}
 
-      {/* 8. ORDER DETAILS MODAL / DRAWER */}
-      {selectedOrderForDetails && (
-        <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-4 z-50">
-          <div className="bg-white rounded-2xl max-w-2xl w-full max-h-[90vh] flex flex-col shadow-2xl border border-slate-200 overflow-hidden animate-in zoom-in-95 duration-150">
-            {/* Modal Header */}
-            <div className="p-5 border-b border-slate-200 flex items-center justify-between bg-slate-50/75">
-              <div>
-                <div className="flex items-center gap-2.5">
-                  <h3 className="text-base font-bold text-slate-900">Order {selectedOrderForDetails.id}</h3>
-                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase bg-slate-200 text-slate-800">
-                    {mapOrderToPrimaryStatus(selectedOrderForDetails)}
-                  </span>
-                </div>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Placed on {formatDateTime(selectedOrderForDetails.createdAt)}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setSelectedOrderForDetails(null)}
-                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-200/50 cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
+      {/* 8. NEXROUTE-STYLE RIGHT-HAND ORDER DETAILS SIDE DRAWER */}
+      {selectedOrderForDetails && (() => {
+        const detailOrd = activeDetailOrder || selectedOrderForDetails;
+        const detailCat = mapOrderToPrimaryStatus(detailOrd);
+        const waBadge = getWhatsAppDisplayStatus(detailOrd);
+        const isPrepaid = detailOrd.paymentMode === 'Prepaid';
+        const isPaymentVerified =
+          isPrepaid && (detailOrd.paymentVerified === true || detailOrd.paymentStatus === 'Paid');
+        const codCountdown = !isPrepaid && detailCat === 'Upcoming' ? getCodCountdownInfo(detailOrd) : null;
 
-            {/* Modal Body */}
-            <div className="p-5 overflow-y-auto space-y-5 text-xs">
-              {/* Customer & Address */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 p-3.5 bg-slate-50 rounded-xl border border-slate-100">
+        return (
+          <div
+            className="fixed inset-0 bg-slate-900/40 backdrop-blur-xs flex justify-end z-50"
+            onClick={() => setSelectedOrderForDetails(null)}
+          >
+            <div
+              className="bg-white w-full max-w-xl h-full flex flex-col shadow-2xl border-l border-slate-200 overflow-hidden animate-in slide-in-from-right duration-200"
+              onClick={(e) => e.stopPropagation()}
+            >
+              {/* Drawer Header */}
+              <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between bg-slate-50/90 shrink-0">
                 <div>
-                  <span className="text-[10px] font-semibold text-slate-400 uppercase tracking-wider block mb-1">
-                    Customer Information
-                  </span>
-                  <div className="font-semibold text-slate-900">{selectedOrderForDetails.customer?.name}</div>
-                  <div className="text-slate-600 mt-0.5 flex items-center gap-1">
-                    <Phone className="w-3 h-3 text-slate-400" />
-                    <span>{selectedOrderForDetails.customer?.phone || selectedOrderForDetails.customer?.mobile}</span>
+                  <div className="flex items-center gap-2.5">
+                    <h3 className="text-base font-bold text-slate-900">Order {detailOrd.id}</h3>
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase bg-slate-900 text-white">
+                      {detailCat}
+                    </span>
                   </div>
-                  {selectedOrderForDetails.customer?.email && (
-                    <div className="text-slate-500 mt-0.5">{selectedOrderForDetails.customer.email}</div>
-                  )}
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Placed on {formatDateTime(detailOrd.createdAt)}
+                  </p>
                 </div>
-
-                <div>
-                  <span className="text-[10px] font-semibold text-slate-400 uppercase tracking-wider block mb-1">
-                    Delivery Address
-                  </span>
-                  <div className="text-slate-700 leading-relaxed">
-                    {selectedOrderForDetails.customer?.house && `${selectedOrderForDetails.customer.house}, `}
-                    {selectedOrderForDetails.customer?.address || selectedOrderForDetails.customer?.street}
-                    <br />
-                    {selectedOrderForDetails.customer?.city}, {selectedOrderForDetails.customer?.state} -{' '}
-                    <strong>{selectedOrderForDetails.customer?.pincode}</strong>
-                  </div>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => setSelectedOrderForDetails(null)}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-800 hover:bg-slate-200/60 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
               </div>
 
-              {/* Products List */}
-              <div>
-                <span className="text-[10px] font-semibold text-slate-400 uppercase tracking-wider block mb-2">
-                  Order Items ({selectedOrderForDetails.items?.length || 0})
-                </span>
-                <div className="border border-slate-200 rounded-xl divide-y divide-slate-100 overflow-hidden">
-                  {selectedOrderForDetails.items?.map((item, idx) => (
-                    <div key={idx} className="p-3 flex items-center justify-between gap-3">
-                      <div className="flex items-center gap-3 min-w-0">
-                        {item.image && (
-                          <img
-                            src={item.image}
-                            alt={item.name}
-                            className="w-12 h-12 rounded object-cover border border-slate-200 shrink-0"
-                          />
-                        )}
-                        <div className="min-w-0">
-                          <div className="font-semibold text-slate-900 truncate">{item.name}</div>
-                          <div className="text-[11px] text-slate-500 mt-0.5">
-                            Size: <span className="font-medium text-slate-800">{item.size || 'Free Size'}</span> | Qty:{' '}
-                            <span className="font-medium text-slate-800">{item.quantity}</span>
+              {/* Drawer Body */}
+              <div className="flex-1 p-5 overflow-y-auto space-y-4 text-xs">
+                {/* Customer & Address */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 p-3.5 bg-slate-50 rounded-xl border border-slate-100">
+                  <div>
+                    <span className="text-[10px] font-semibold text-slate-400 uppercase tracking-wider block mb-1">
+                      Customer Information
+                    </span>
+                    <div className="font-semibold text-slate-900">{detailOrd.customer?.name}</div>
+                    <div className="text-slate-600 mt-0.5 flex items-center gap-1">
+                      <Phone className="w-3 h-3 text-slate-400" />
+                      <span className="select-all">{detailOrd.customer?.phone || detailOrd.customer?.mobile}</span>
+                    </div>
+                    {detailOrd.customer?.email && (
+                      <div className="text-slate-500 mt-0.5 truncate">{detailOrd.customer.email}</div>
+                    )}
+                  </div>
+
+                  <div>
+                    <span className="text-[10px] font-semibold text-slate-400 uppercase tracking-wider block mb-1">
+                      Delivery Address
+                    </span>
+                    <div className="text-slate-700 leading-relaxed">
+                      {detailOrd.customer?.house && `${detailOrd.customer.house}, `}
+                      {detailOrd.customer?.address || detailOrd.customer?.street}
+                      <br />
+                      {detailOrd.customer?.city}, {detailOrd.customer?.state} -{' '}
+                      <strong>{detailOrd.customer?.pincode}</strong>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Products List */}
+                <div>
+                  <span className="text-[10px] font-semibold text-slate-400 uppercase tracking-wider block mb-2">
+                    Order Items ({detailOrd.items?.length || 0})
+                  </span>
+                  <div className="border border-slate-200 rounded-xl divide-y divide-slate-100 overflow-hidden">
+                    {detailOrd.items?.map((item, idx) => (
+                      <div key={idx} className="p-3 flex items-center justify-between gap-3">
+                        <div className="flex items-center gap-3 min-w-0">
+                          {item.image && (
+                            <img
+                              src={item.image}
+                              alt={item.name}
+                              className="w-11 h-11 rounded object-cover border border-slate-200 shrink-0"
+                            />
+                          )}
+                          <div className="min-w-0">
+                            <div className="font-semibold text-slate-900 truncate">{item.name}</div>
+                            <div className="text-[11px] text-slate-500 mt-0.5">
+                              Size: <span className="font-medium text-slate-800">{item.size || 'Free Size'}</span> | Qty:{' '}
+                              <span className="font-medium text-slate-800">{item.quantity}</span>
+                            </div>
                           </div>
                         </div>
+                        <div className="text-right shrink-0 font-semibold text-slate-900">
+                          ₹{((item.price || 0) * (item.quantity || 1)).toLocaleString('en-IN')}
+                        </div>
                       </div>
-                      <div className="text-right shrink-0 font-semibold text-slate-900">
-                        ₹{((item.price || 0) * (item.quantity || 1)).toLocaleString('en-IN')}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-
-              {/* Payment Breakdown */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div className="p-3.5 bg-slate-50 rounded-xl border border-slate-100">
-                  <span className="text-[10px] font-semibold text-slate-400 uppercase tracking-wider block mb-1">
-                    Payment Details
-                  </span>
-                  <div className="flex items-center justify-between text-xs mt-1">
-                    <span className="text-slate-500">Mode:</span>
-                    <span className="font-bold text-slate-800">{selectedOrderForDetails.paymentMode || 'COD'}</span>
-                  </div>
-                  <div className="flex items-center justify-between text-xs mt-1">
-                    <span className="text-slate-500">Status:</span>
-                    <span className="font-bold text-slate-800">{selectedOrderForDetails.paymentStatus || 'Pending'}</span>
+                    ))}
                   </div>
                 </div>
 
-                <div className="p-3.5 bg-slate-50 rounded-xl border border-slate-100 space-y-1.5">
-                  <div className="flex justify-between text-slate-500">
-                    <span>Subtotal</span>
-                    <span>₹{selectedOrderForDetails.subtotal?.toLocaleString('en-IN') || 0}</span>
-                  </div>
-                  {selectedOrderForDetails.discount > 0 && (
-                    <div className="flex justify-between text-emerald-600">
-                      <span>Discount</span>
-                      <span>-₹{selectedOrderForDetails.discount.toLocaleString('en-IN')}</span>
-                    </div>
-                  )}
-                  <div className="flex justify-between text-slate-500">
-                    <span>Shipping</span>
-                    <span>
-                      {selectedOrderForDetails.deliveryCharge === 0 ? 'FREE' : `₹${selectedOrderForDetails.deliveryCharge}`}
-                    </span>
-                  </div>
-                  <div className="pt-1.5 border-t border-slate-200 flex justify-between font-bold text-slate-900 text-sm">
-                    <span>Total</span>
-                    <span>₹{selectedOrderForDetails.total.toLocaleString('en-IN')}</span>
-                  </div>
-                </div>
-              </div>
-
-              {/* Hybrid Order Confirmation Status (WhatsApp + Manual Fallback) */}
-              {(() => {
-                const detailOrd = activeDetailOrder || selectedOrderForDetails;
-                const waBadge = getWhatsAppDisplayStatus(detailOrd);
-                return (
-                  <div className="p-3.5 bg-emerald-50/50 rounded-xl border border-emerald-100 space-y-1.5">
-                    <span className="text-[10px] font-semibold text-emerald-800 uppercase tracking-wider block">
-                      Hybrid Order Confirmation Details
+                {/* Payment Verification & Breakdown */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                  <div className="p-3.5 bg-slate-50 rounded-xl border border-slate-100 space-y-1.5">
+                    <span className="text-[10px] font-semibold text-slate-400 uppercase tracking-wider block">
+                      Payment &amp; Verification
                     </span>
                     <div className="flex items-center justify-between text-xs">
-                      <span className="text-slate-600">WhatsApp Delivery Status:</span>
+                      <span className="text-slate-500">Mode:</span>
+                      <span className="font-bold text-slate-900">{detailOrd.paymentMode || 'COD'}</span>
+                    </div>
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-slate-500">Status:</span>
+                      <span
+                        className={`font-bold ${
+                          detailOrd.paymentStatus === 'Paid' ? 'text-emerald-700' : 'text-amber-700'
+                        }`}
+                      >
+                        {detailOrd.paymentStatus || 'Pending'}
+                      </span>
+                    </div>
+                    {isPrepaid && (
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="text-slate-500">Server Verified:</span>
+                        <span className={`font-bold ${isPaymentVerified ? 'text-emerald-700' : 'text-rose-700'}`}>
+                          {isPaymentVerified ? 'Yes (Verified)' : 'Not Verified'}
+                        </span>
+                      </div>
+                    )}
+                    {detailOrd.paymentReferenceId && (
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-slate-500">Ref ID:</span>
+                        <span className="font-mono text-slate-700 truncate max-w-[140px]">
+                          {detailOrd.paymentReferenceId}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="p-3.5 bg-slate-50 rounded-xl border border-slate-100 space-y-1.5">
+                    <div className="flex justify-between text-slate-500">
+                      <span>Subtotal</span>
+                      <span>₹{detailOrd.subtotal?.toLocaleString('en-IN') || 0}</span>
+                    </div>
+                    {detailOrd.discount > 0 && (
+                      <div className="flex justify-between text-emerald-600">
+                        <span>Coupon Discount</span>
+                        <span>-₹{detailOrd.discount.toLocaleString('en-IN')}</span>
+                      </div>
+                    )}
+                    {detailOrd.prepaidDiscount && detailOrd.prepaidDiscount > 0 && (
+                      <div className="flex justify-between text-emerald-700 font-medium">
+                        <span>Prepaid Instant OFF</span>
+                        <span>-₹{detailOrd.prepaidDiscount.toLocaleString('en-IN')}</span>
+                      </div>
+                    )}
+                    {detailOrd.codFeeApplied && detailOrd.codFeeApplied > 0 && (
+                      <div className="flex justify-between text-amber-800">
+                        <span>COD Fee</span>
+                        <span>+₹{detailOrd.codFeeApplied.toLocaleString('en-IN')}</span>
+                      </div>
+                    )}
+                    <div className="flex justify-between text-slate-500">
+                      <span>Shipping</span>
+                      <span>
+                        {detailOrd.deliveryCharge === 0 ? 'FREE' : `₹${detailOrd.deliveryCharge}`}
+                      </span>
+                    </div>
+                    <div className="pt-1.5 border-t border-slate-200 flex justify-between font-bold text-slate-900 text-sm">
+                      <span>Total</span>
+                      <span>₹{detailOrd.total.toLocaleString('en-IN')}</span>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Order Confirmation & Automation Status */}
+                <div className="p-3.5 bg-emerald-50/50 rounded-xl border border-emerald-100 space-y-1.5">
+                  <span className="text-[10px] font-semibold text-emerald-800 uppercase tracking-wider block">
+                    Confirmation &amp; Automation Status
+                  </span>
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-slate-600">Confirmation State:</span>
+                    <span className="font-bold text-emerald-800">
+                      {detailOrd.customerConfirmed
+                        ? detailOrd.confirmationMethod === 'Auto-8AM-Prepaid'
+                          ? 'Auto-Confirmed (8:00 AM IST Prepaid)'
+                          : detailOrd.confirmationMethod === 'Manual'
+                          ? `Manually Confirmed (${detailOrd.confirmationSource || 'Admin'})`
+                          : 'WhatsApp Confirmed (YES)'
+                        : isPrepaid
+                        ? isPaymentVerified
+                          ? `Scheduled: ${formatPrepaidAutoConfirmTime(detailOrd)}`
+                          : 'Held — Payment Unverified'
+                        : detailOrd.needsManualFollowUp
+                        ? 'Manual Follow-up Required'
+                        : 'Waiting for Customer Confirmation'}
+                    </span>
+                  </div>
+                  {!isPrepaid && (
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-slate-600">WhatsApp Delivery:</span>
                       <span className={`px-2 py-0.5 rounded border text-[10px] font-bold ${waBadge.cls}`}>
                         {waBadge.label}
                       </span>
                     </div>
+                  )}
+                  {codCountdown && (
                     <div className="flex items-center justify-between text-xs">
-                      <span className="text-slate-600">Confirmation State:</span>
-                      <span className="font-bold text-emerald-700">
-                        {detailOrd.customerConfirmed
-                          ? detailOrd.confirmationMethod === 'Manual'
-                            ? `Manually Confirmed${detailOrd.confirmedByAdminName ? ` by ${detailOrd.confirmedByAdminName}` : ''}`
-                            : 'WhatsApp Confirmed (YES)'
-                          : detailOrd.needsManualFollowUp
-                          ? 'Manual Follow-up Required'
-                          : 'Waiting for WhatsApp YES'}
+                      <span className="text-slate-600">48h Auto-Cancel Timer:</span>
+                      <span className={`font-bold ${codCountdown.isUrgent ? 'text-rose-700' : 'text-amber-800'}`}>
+                        {codCountdown.text}
                       </span>
                     </div>
+                  )}
+                  {detailOrd.confirmedByAdminName && (
                     <div className="flex items-center justify-between text-xs">
-                      <span className="text-slate-600">Confirmation Sent:</span>
+                      <span className="text-slate-600">Confirmed By Admin:</span>
+                      <span className="font-medium text-slate-800">{detailOrd.confirmedByAdminName}</span>
+                    </div>
+                  )}
+                  {detailOrd.customerConfirmedAt && (
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-slate-600">Confirmed At:</span>
                       <span className="font-medium text-slate-800">
-                        {detailOrd.confirmationSentAt
-                          ? formatDateTime(detailOrd.confirmationSentAt)
-                          : detailOrd.whatsappStatus === 'Failed'
-                          ? 'Failed — Manual Confirmation Available'
-                          : 'Pending / Automation OFF'}
+                        {formatDateTime(detailOrd.customerConfirmedAt)}
                       </span>
                     </div>
-                    {detailOrd.customerConfirmedAt && (
+                  )}
+                  {(detailOrd.whatsappError || detailOrd.manualFollowUpReason) && (
+                    <div className="pt-1 text-[11px] text-rose-700 bg-rose-50/80 border border-rose-200 rounded-lg px-2.5 py-1.5">
+                      <strong>Note:</strong> {detailOrd.whatsappError || detailOrd.manualFollowUpReason}
+                    </div>
+                  )}
+                </div>
+
+                {/* Delhivery Fulfillment, Packing & Tracking Info */}
+                {(detailOrd.awb_number || detailCat === 'RTD' || detailCat === 'In Transit' || detailCat === 'Completed') && (
+                  <div className="p-3.5 bg-indigo-50/50 rounded-xl border border-indigo-100 space-y-2">
+                    <span className="text-[10px] font-semibold text-indigo-800 uppercase tracking-wider block">
+                      Courier, Packing &amp; Dispatch Details
+                    </span>
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-slate-600">AWB Tracking Number:</span>
+                      <span className="font-mono font-bold text-indigo-900 select-all">
+                        {detailOrd.awb_number || 'Not Generated Yet'}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-slate-600">Courier Partner:</span>
+                      <span className="font-medium text-slate-800">
+                        {detailOrd.selected_courier_name || 'Delhivery Surface Logistics'}
+                      </span>
+                    </div>
+                    {detailOrd.trackingSubStatus && (
                       <div className="flex items-center justify-between text-xs">
-                        <span className="text-slate-600">Confirmed Timestamp:</span>
-                        <span className="font-medium text-slate-800">
-                          {formatDateTime(detailOrd.customerConfirmedAt)}
-                        </span>
+                        <span className="text-slate-600">Live Courier Status:</span>
+                        <span className="font-bold text-sky-800">{detailOrd.trackingSubStatus}</span>
                       </div>
                     )}
-                    {(detailOrd.whatsappError || detailOrd.manualFollowUpReason) && (
-                      <div className="pt-1 text-[11px] text-rose-700 bg-rose-50/80 border border-rose-200 rounded-lg px-2.5 py-1.5">
-                        <strong>Reason:</strong> {detailOrd.whatsappError || detailOrd.manualFollowUpReason}
+                    {detailCat === 'RTD' && (
+                      <div className="pt-1.5 border-t border-indigo-100 flex flex-wrap items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          disabled={updatingRtdOrderId === detailOrd.id}
+                          onClick={() => void handleToggleRtdPacking(detailOrd)}
+                          className={`px-2.5 py-1 rounded border text-[11px] font-bold cursor-pointer ${
+                            detailOrd.packingStatus === 'Packed'
+                              ? 'bg-emerald-100 text-emerald-900 border-emerald-300'
+                              : 'bg-white text-amber-800 border-amber-300'
+                          }`}
+                        >
+                          Packing: {detailOrd.packingStatus === 'Packed' ? '✓ Packed' : 'Unpacked'}
+                        </button>
+                        <select
+                          value={detailOrd.dispatchStatus || 'Awaiting Pickup Scan'}
+                          disabled={updatingRtdOrderId === detailOrd.id}
+                          onChange={(e) =>
+                            void handleUpdateRtdDispatch(
+                              detailOrd,
+                              e.target.value as 'Awaiting Pickup Scan' | 'Pickup Scheduled' | 'Handed Over',
+                              e
+                            )
+                          }
+                          className="px-2 py-1 bg-white border border-indigo-200 rounded text-[11px] font-semibold text-slate-800 cursor-pointer"
+                        >
+                          <option value="Awaiting Pickup Scan">Awaiting Pickup Scan</option>
+                          <option value="Pickup Scheduled">Pickup Scheduled</option>
+                          <option value="Handed Over">Handed Over → In Transit</option>
+                        </select>
                       </div>
                     )}
                   </div>
-                );
-              })()}
+                )}
 
-              {/* Delhivery Fulfillment Info */}
-              {selectedOrderForDetails.awb_number && (
-                <div className="p-3.5 bg-indigo-50/50 rounded-xl border border-indigo-100 space-y-1.5">
-                  <span className="text-[10px] font-semibold text-indigo-800 uppercase tracking-wider block">
-                    Delhivery Shipping Fulfillment
-                  </span>
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="text-slate-600">Official AWB Tracking:</span>
-                    <span className="font-mono font-bold text-indigo-900">
-                      {selectedOrderForDetails.awb_number}
+                {/* Cancelled Context Details */}
+                {detailCat === 'Cancelled' && (
+                  <div className="p-3.5 bg-rose-50/80 rounded-xl border border-rose-200 space-y-1">
+                    <span className="text-[10px] font-bold text-rose-800 uppercase tracking-wider block">
+                      Cancellation Record • {getCancellationCategoryLabel(detailOrd.cancellationCategory)}
                     </span>
+                    <div className="text-xs font-semibold text-rose-950">
+                      {detailOrd.cancellationReason || 'Order cancelled.'}
+                    </div>
+                    <div className="text-[11px] text-rose-700 flex items-center gap-2 pt-0.5">
+                      <span>Stock Sync: {detailOrd.inventoryRestored || detailOrd.firestoreInventoryRestored ? 'Restored' : 'Pending'}</span>
+                      {detailOrd.cancelledAt && <span>• {formatDateTime(detailOrd.cancelledAt)}</span>}
+                    </div>
                   </div>
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="text-slate-600">Courier Service:</span>
-                    <span className="font-medium text-slate-800">
-                      {selectedOrderForDetails.selected_courier_name || 'Delhivery Surface Logistics'}
+                )}
+
+                {/* Genuine RTO Status (If RTO) */}
+                {detailOrd.rtoInfo?.isRto && (
+                  <div className="p-3.5 bg-rose-50/80 rounded-xl border border-rose-200 space-y-1">
+                    <span className="text-[10px] font-bold text-rose-800 uppercase tracking-wider block">
+                      Genuine RTO (Return to Origin)
                     </span>
-                  </div>
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="text-slate-600">Origin Hub:</span>
-                    <span className="font-medium text-slate-800">
-                      REDMODE B2C, Meerut 250002
-                    </span>
-                  </div>
-                </div>
-              )}
-
-              {/* Genuine RTO Status (If RTO) */}
-              {selectedOrderForDetails.rtoInfo?.isRto && (
-                <div className="p-3.5 bg-rose-50/80 rounded-xl border border-rose-200 space-y-1">
-                  <span className="text-[10px] font-bold text-rose-800 uppercase tracking-wider block">
-                    Genuine RTO (Return to Origin)
-                  </span>
-                  <div className="text-xs font-bold text-rose-900">
-                    RTO: {selectedOrderForDetails.rtoInfo.reason}
-                  </div>
-                  {selectedOrderForDetails.rtoInfo.courierRemarks && (
-                    <div className="text-[11px] text-rose-700">
-                      Courier Remarks: {selectedOrderForDetails.rtoInfo.courierRemarks}
+                    <div className="text-xs font-bold text-rose-900">
+                      RTO: {detailOrd.rtoInfo.reason}
                     </div>
-                  )}
-                  {selectedOrderForDetails.rtoInfo.markedAt && (
-                    <div className="text-[10px] text-slate-500">
-                      Marked on {formatDateTime(selectedOrderForDetails.rtoInfo.markedAt)}
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {/* NDR Exception Status (If NDR) */}
-              {selectedOrderForDetails.ndrInfo?.hasNdr && (
-                <div className="p-3.5 bg-amber-50/80 rounded-xl border border-amber-200 space-y-1">
-                  <span className="text-[10px] font-bold text-amber-800 uppercase tracking-wider block">
-                    Non-Delivery Report (NDR) Exception
-                  </span>
-                  <div className="text-xs font-bold text-amber-900">
-                    NDR: {selectedOrderForDetails.ndrInfo.reason}
-                  </div>
-                  {selectedOrderForDetails.ndrInfo.lastAttemptDate && (
-                    <div className="text-[11px] text-amber-700">
-                      Last Attempt: {formatDateTime(selectedOrderForDetails.ndrInfo.lastAttemptDate)} (Attempt #{selectedOrderForDetails.ndrInfo.attemptCount || 1})
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {/* Order Activity Log & History (Clean chronological timeline without badge pills) */}
-              <OrderActivityLog order={activeDetailOrder || selectedOrderForDetails} />
-
-              {/* Customer COD Eligibility Card */}
-              {(() => {
-                const customerMobile = selectedOrderForDetails.customer?.phone || selectedOrderForDetails.customer?.mobile || '';
-                const isCodAllowed = getCustomerCodEligibility(customerMobile);
-                return (
-                  <div className="p-3.5 bg-slate-50 rounded-xl border border-slate-200 flex items-center justify-between text-xs">
-                    <div>
-                      <div className="text-[10px] font-semibold text-slate-400 uppercase tracking-wider">
-                        Customer COD Eligibility
+                    {detailOrd.rtoInfo.courierRemarks && (
+                      <div className="text-[11px] text-rose-700">
+                        Courier Remarks: {detailOrd.rtoInfo.courierRemarks}
                       </div>
-                      <div className="flex items-center gap-1.5 mt-0.5">
-                        <span className={`w-2 h-2 rounded-full ${isCodAllowed ? 'bg-emerald-500' : 'bg-rose-500'}`} />
-                        <span className={`font-bold ${isCodAllowed ? 'text-emerald-700' : 'text-rose-700'}`}>
-                          {isCodAllowed ? 'COD Allowed' : 'COD Restricted (Previous RTO)'}
-                        </span>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setCustomerCodOverride(customerMobile, !isCodAllowed);
-                        showToast(`Customer COD eligibility updated to ${!isCodAllowed ? 'Allowed' : 'Restricted'}`);
-                      }}
-                      className="px-2.5 py-1 bg-white border border-slate-300 rounded text-[11px] font-semibold text-slate-700 hover:bg-slate-100 cursor-pointer shadow-2xs"
-                    >
-                      {isCodAllowed ? 'Restrict COD' : 'Allow COD (Override)'}
-                    </button>
+                    )}
                   </div>
-                );
-              })()}
-            </div>
+                )}
 
-            {/* Modal Footer Actions */}
-            <div className="p-4 border-t border-slate-200 bg-slate-50/75 flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedOrderForPrint(selectedOrderForDetails);
-                    setPrintModalTab('invoice');
-                  }}
-                  className="px-3 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer flex items-center gap-1.5"
-                >
-                  <FileText className="w-3.5 h-3.5" />
-                  <span>GST Invoice</span>
-                </button>
+                {/* NDR Exception Status (If NDR) */}
+                {detailOrd.ndrInfo?.hasNdr && (
+                  <div className="p-3.5 bg-amber-50/80 rounded-xl border border-amber-200 space-y-1">
+                    <span className="text-[10px] font-bold text-amber-800 uppercase tracking-wider block">
+                      Non-Delivery Report (NDR) Exception
+                    </span>
+                    <div className="text-xs font-bold text-amber-900">
+                      NDR: {detailOrd.ndrInfo.reason}
+                    </div>
+                    {detailOrd.ndrInfo.lastAttemptDate && (
+                      <div className="text-[11px] text-amber-700">
+                        Last Attempt: {formatDateTime(detailOrd.ndrInfo.lastAttemptDate)} (Attempt #{detailOrd.ndrInfo.attemptCount || 1})
+                      </div>
+                    )}
+                  </div>
+                )}
 
-                {hasRealDelhiveryAwb(
-                  orders.find((o) => o.id === selectedOrderForDetails.id) || selectedOrderForDetails
-                ) && (
+                {/* Complete Chronological Order Audit Timeline */}
+                <OrderActivityLog order={detailOrd} />
+
+                {/* Customer COD Eligibility Card */}
+                {(() => {
+                  const customerMobile = detailOrd.customer?.phone || detailOrd.customer?.mobile || '';
+                  const isCodAllowed = getCustomerCodEligibility(customerMobile);
+                  return (
+                    <div className="p-3.5 bg-slate-50 rounded-xl border border-slate-200 flex items-center justify-between text-xs">
+                      <div>
+                        <div className="text-[10px] font-semibold text-slate-400 uppercase tracking-wider">
+                          Customer COD Eligibility
+                        </div>
+                        <div className="flex items-center gap-1.5 mt-0.5">
+                          <span className={`w-2 h-2 rounded-full ${isCodAllowed ? 'bg-emerald-500' : 'bg-rose-500'}`} />
+                          <span className={`font-bold ${isCodAllowed ? 'text-emerald-700' : 'text-rose-700'}`}>
+                            {isCodAllowed ? 'COD Allowed' : 'COD Restricted (Previous RTO)'}
+                          </span>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCustomerCodOverride(customerMobile, !isCodAllowed);
+                          showToast(`Customer COD eligibility updated to ${!isCodAllowed ? 'Allowed' : 'Restricted'}`);
+                        }}
+                        className="px-2.5 py-1 bg-white border border-slate-300 rounded text-[11px] font-semibold text-slate-700 hover:bg-slate-100 cursor-pointer shadow-2xs"
+                      >
+                        {isCodAllowed ? 'Restrict COD' : 'Allow COD (Override)'}
+                      </button>
+                    </div>
+                  );
+                })()}
+              </div>
+
+              {/* Drawer Footer Actions */}
+              <div className="p-4 border-t border-slate-200 bg-slate-50/90 flex flex-wrap items-center justify-between gap-2.5 shrink-0">
+                <div className="flex items-center gap-2">
                   <button
                     type="button"
                     onClick={() => {
-                      const liveOrd =
-                        orders.find((o) => o.id === selectedOrderForDetails.id) || selectedOrderForDetails;
-                      setSelectedOrderForPrint(liveOrd);
-                      setPrintModalTab('label');
+                      setSelectedOrderForPrint(detailOrd);
+                      setPrintModalTab('invoice');
                     }}
-                    className="px-3 py-1.5 bg-indigo-50 border border-indigo-200 rounded-lg text-xs font-semibold text-indigo-800 hover:bg-indigo-100 cursor-pointer flex items-center gap-1.5"
-                    title="Preview scannable label (preview does not move order to RTD)"
+                    className="px-3 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer flex items-center gap-1.5"
                   >
-                    <Tag className="w-3.5 h-3.5" />
-                    <span>Preview Label</span>
+                    <FileText className="w-3.5 h-3.5" />
+                    <span>Invoice</span>
                   </button>
-                )}
-              </div>
 
-              <div className="flex items-center gap-2">
-                {/* Mark as Genuine RTO Dropdown Action */}
-                {!selectedOrderForDetails.rtoInfo?.isRto && (
-                  <div className="relative">
-                    <button
-                      type="button"
-                      onClick={() => setIsRtoDropdownOpen(!isRtoDropdownOpen)}
-                      className="px-3 py-1.5 bg-rose-50 border border-rose-200 text-rose-700 rounded-lg text-xs font-semibold hover:bg-rose-100 cursor-pointer flex items-center gap-1.5"
-                    >
-                      <AlertOctagon className="w-3.5 h-3.5" />
-                      <span>Mark Genuine RTO</span>
-                      <ChevronDown className="w-3 h-3" />
-                    </button>
-                    {isRtoDropdownOpen && (
-                      <div className="absolute right-0 bottom-full mb-1 w-56 bg-white rounded-xl shadow-xl border border-slate-200 p-1.5 z-50 text-xs">
-                        <div className="px-2 py-1 text-[10px] font-semibold text-slate-400 uppercase">
-                          Select Genuine RTO Reason
-                        </div>
-                        {RTO_REASONS.map((reason) => (
-                          <button
-                            key={reason}
-                            type="button"
-                            onClick={() => {
-                              markOrderAsRto(selectedOrderForDetails.id, reason, 'Admin marked genuine RTO');
-                              showToast(`Order ${selectedOrderForDetails.id} marked as Genuine RTO: ${reason}. COD restricted.`);
-                              setIsRtoDropdownOpen(false);
-                              setSelectedOrderForDetails(null);
-                            }}
-                            className="w-full text-left px-2.5 py-1.5 rounded hover:bg-rose-50 text-slate-800 hover:text-rose-900 font-medium cursor-pointer transition"
-                          >
-                            {reason}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {/* Cancelled Context: Phone Call Confirmation option for 24h unconfirmed / cancelled orders */}
-                {mapOrderToPrimaryStatus(selectedOrderForDetails) === 'Cancelled' && (
-                  <div className="flex items-center gap-2">
-                    {selectedOrderForDetails.customer?.phone && (
-                      <div
-                        title="Customer Phone (Dial manually from your phone)"
-                        className="px-3 py-1.5 bg-slate-100 border border-slate-200 text-slate-900 rounded-lg text-xs font-mono font-bold flex items-center gap-1.5 select-all"
-                      >
-                        <Phone className="w-3.5 h-3.5 text-slate-500" />
-                        <span>{selectedOrderForDetails.customer.phone}</span>
-                      </div>
-                    )}
+                  {hasRealDelhiveryAwb(detailOrd) && (
                     <button
                       type="button"
                       onClick={() => {
-                        confirmCustomerOrder(selectedOrderForDetails.id, 'Phone Call');
-                        setSelectedOrderForDetails(null);
-                        showToast(`Order #${selectedOrderForDetails.id} confirmed via Phone Call! Moved to Confirmed tab.`);
+                        setSelectedOrderForPrint(detailOrd);
+                        setPrintModalTab('label');
                       }}
-                      className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-semibold cursor-pointer flex items-center gap-1.5 shadow-xs"
+                      className="px-3 py-1.5 bg-indigo-50 border border-indigo-200 rounded-lg text-xs font-semibold text-indigo-800 hover:bg-indigo-100 cursor-pointer flex items-center gap-1.5"
                     >
-                      <Check className="w-3.5 h-3.5" />
-                      <span>Confirm (Called Manually)</span>
+                      <Tag className="w-3.5 h-3.5" />
+                      <span>Label Preview</span>
                     </button>
-                  </div>
-                )}
+                  )}
+                </div>
 
-                {/* RTD Context: Manual Label Re-download & Delhivery Scan Verification */}
-                {(() => {
-                  const liveDetailsOrder =
-                    orders.find((o) => o.id === selectedOrderForDetails.id) || selectedOrderForDetails;
-                  const liveCat = mapOrderToPrimaryStatus(liveDetailsOrder);
-                  if (liveCat === 'RTD') {
-                    return (
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => void handleDownloadShippingLabel(liveDetailsOrder)}
-                          disabled={downloadingLabelOrderId === liveDetailsOrder.id}
-                          className="px-3 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 rounded-lg text-xs font-semibold cursor-pointer flex items-center gap-1.5 shadow-xs disabled:opacity-60"
-                        >
-                          {downloadingLabelOrderId === liveDetailsOrder.id ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          ) : (
-                            <Download className="w-3.5 h-3.5" />
-                          )}
-                          <span>Re-download Shipping Label</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSelectedOrderForPrint(liveDetailsOrder);
-                            setPrintModalTab('invoice');
-                          }}
-                          className="px-3 py-1.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-lg text-xs font-medium cursor-pointer flex items-center gap-1.5 shadow-2xs"
-                        >
-                          <FileText className="w-3.5 h-3.5" />
-                          <span>Print Invoice</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleVerifyDelhiveryPickup(liveDetailsOrder)}
-                          disabled={verifyingAwb === getOrderAwb(liveDetailsOrder)}
-                          className="px-3 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-lg text-xs font-semibold cursor-pointer flex items-center gap-1.5 shadow-2xs"
-                        >
-                          <RotateCcw
-                            className={`w-3.5 h-3.5 ${
-                              verifyingAwb === getOrderAwb(liveDetailsOrder) ? 'animate-spin' : ''
-                            }`}
-                          />
-                          <span>Check Delhivery Portal Scan</span>
-                        </button>
-                      </div>
-                    );
-                  }
-                  if (liveCat === 'Confirmed') {
-                    if (hasRealDelhiveryAwb(liveDetailsOrder)) {
-                      return (
-                        <button
-                          type="button"
-                          onClick={() => void handleDownloadShippingLabel(liveDetailsOrder)}
-                          disabled={downloadingLabelOrderId === liveDetailsOrder.id}
-                          className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white rounded-lg text-xs font-bold cursor-pointer flex items-center gap-1.5 shadow-xs"
-                        >
-                          {downloadingLabelOrderId === liveDetailsOrder.id ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          ) : (
-                            <Download className="w-3.5 h-3.5" />
-                          )}
-                          <span>
-                            {downloadingLabelOrderId === liveDetailsOrder.id
-                              ? 'Downloading Label...'
-                              : 'Download Shipping Label (Moves to RTD)'}
-                          </span>
-                        </button>
-                      );
-                    }
-                    return (
+                <div className="flex flex-wrap items-center gap-2">
+                  {!detailOrd.rtoInfo?.isRto && (detailCat === 'In Transit' || detailCat === 'Completed') && (
+                    <div className="relative">
                       <button
                         type="button"
-                        onClick={() => void handleGenerateRealAwb(liveDetailsOrder)}
-                        disabled={
-                          generatingAwbOrderId === liveDetailsOrder.id ||
-                          liveDetailsOrder.delhiveryShipmentStatus === 'creating'
-                        }
-                        className="px-3.5 py-1.5 bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white rounded-lg text-xs font-semibold cursor-pointer flex items-center gap-1.5 shadow-xs"
+                        onClick={() => setIsRtoDropdownOpen(!isRtoDropdownOpen)}
+                        className="px-3 py-1.5 bg-rose-50 border border-rose-200 text-rose-700 rounded-lg text-xs font-semibold hover:bg-rose-100 cursor-pointer flex items-center gap-1.5"
                       >
-                        {generatingAwbOrderId === liveDetailsOrder.id ||
-                        liveDetailsOrder.delhiveryShipmentStatus === 'creating' ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        ) : (
-                          <Truck className="w-3.5 h-3.5" />
-                        )}
-                        <span>
-                          {liveDetailsOrder.delhiveryShipmentStatus === 'failed'
-                            ? 'Retry Real Delhivery AWB'
-                            : 'Generate Real Delhivery AWB'}
-                        </span>
+                        <AlertOctagon className="w-3.5 h-3.5" />
+                        <span>Mark RTO</span>
+                        <ChevronDown className="w-3 h-3" />
                       </button>
-                    );
-                  }
-                  if (liveCat === 'Upcoming') {
-                    return (
-                      <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => openManualConfirmModal(liveDetailsOrder)}
-                          className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold cursor-pointer flex items-center gap-1.5 shadow-xs"
-                        >
-                          <Check className="w-3.5 h-3.5" />
-                          <span>Confirm Manually</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleRetryWhatsApp(liveDetailsOrder)}
-                          disabled={retryingWaOrderId === liveDetailsOrder.id}
-                          className="px-3 py-1.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-lg text-xs font-semibold cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
-                        >
-                          <RotateCcw className={`w-3.5 h-3.5 ${retryingWaOrderId === liveDetailsOrder.id ? 'animate-spin' : ''}`} />
-                          <span>Retry WhatsApp</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleToggleFollowUp(liveDetailsOrder)}
-                          disabled={togglingFollowUpOrderId === liveDetailsOrder.id}
-                          className="px-3 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 rounded-lg text-xs font-semibold cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
-                        >
-                          <Flag className="w-3.5 h-3.5" />
-                          <span>{liveDetailsOrder.needsManualFollowUp ? 'Clear Follow-up' : 'Mark for Follow-up'}</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => openSingleCancelModal(liveDetailsOrder)}
-                          className="px-3 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-lg text-xs font-semibold cursor-pointer flex items-center gap-1.5"
-                        >
-                          <XCircle className="w-3.5 h-3.5" />
-                          <span>Cancel Order</span>
-                        </button>
-                      </div>
-                    );
-                  }
-                  return null;
-                })()}
+                      {isRtoDropdownOpen && (
+                        <div className="absolute right-0 bottom-full mb-1 w-56 bg-white rounded-xl shadow-xl border border-slate-200 p-1.5 z-50 text-xs">
+                          <div className="px-2 py-1 text-[10px] font-semibold text-slate-400 uppercase">
+                            Select Genuine RTO Reason
+                          </div>
+                          {RTO_REASONS.map((reason) => (
+                            <button
+                              key={reason}
+                              type="button"
+                              onClick={() => {
+                                markOrderAsRto(detailOrd.id, reason, 'Admin marked genuine RTO');
+                                showToast(`Order ${detailOrd.id} marked as Genuine RTO: ${reason}.`);
+                                setIsRtoDropdownOpen(false);
+                                setSelectedOrderForDetails(null);
+                              }}
+                              className="w-full text-left px-2.5 py-1.5 rounded hover:bg-rose-50 text-slate-800 hover:text-rose-900 font-medium cursor-pointer transition"
+                            >
+                              {reason}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {detailCat === 'Upcoming' && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => openManualConfirmModal(detailOrd)}
+                        className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold cursor-pointer flex items-center gap-1.5 shadow-xs"
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                        <span>Confirm Manually</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openSingleCancelModal(detailOrd)}
+                        className="px-3 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-lg text-xs font-semibold cursor-pointer flex items-center gap-1.5"
+                      >
+                        <XCircle className="w-3.5 h-3.5" />
+                        <span>Cancel</span>
+                      </button>
+                    </>
+                  )}
+
+                  {detailCat === 'Confirmed' && (
+                    <button
+                      type="button"
+                      onClick={() => void handleGenerateLabelAndMoveToRtd(detailOrd)}
+                      disabled={generatingLabelOrderId === detailOrd.id}
+                      className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white rounded-lg text-xs font-bold cursor-pointer flex items-center gap-1.5 shadow-xs"
+                    >
+                      {generatingLabelOrderId === detailOrd.id ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Download className="w-3.5 h-3.5" />
+                      )}
+                      <span>
+                        {generatingLabelOrderId === detailOrd.id
+                          ? 'Generating...'
+                          : 'Generate & Download Label → RTD'}
+                      </span>
+                    </button>
+                  )}
+
+                  {detailCat === 'RTD' && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => void handleDownloadBatchLabels([detailOrd.id])}
+                        disabled={isBulkDownloadingLabels}
+                        className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-semibold cursor-pointer flex items-center gap-1.5"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>Download Label</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleVerifyDelhiveryPickup(detailOrd)}
+                        disabled={verifyingAwb === getOrderAwb(detailOrd)}
+                        className="px-3 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-lg text-xs font-semibold cursor-pointer flex items-center gap-1.5"
+                      >
+                        <RotateCcw
+                          className={`w-3.5 h-3.5 ${
+                            verifyingAwb === getOrderAwb(detailOrd) ? 'animate-spin' : ''
+                          }`}
+                        />
+                        <span>Check Scan</span>
+                      </button>
+                    </>
+                  )}
+                </div>
               </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* 9. PRINT MODAL (Invoice & Delhivery Label - Single & Bulk Batch) */}
       {(selectedOrderForPrint || (selectedBulkOrdersForPrint && selectedBulkOrdersForPrint.length > 0)) && (
@@ -2908,6 +3839,25 @@ export const OrderManagementPanel: React.FC<OrderManagementPanelProps> = ({ init
               </div>
             </div>
 
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                Confirmation Source
+              </label>
+              <select
+                value={manualConfirmSource}
+                onChange={(e) =>
+                  setManualConfirmSource(e.target.value as NonNullable<Order['confirmationSource']>)
+                }
+                className="w-full px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs text-slate-900 font-medium focus:outline-none focus:border-slate-900 cursor-pointer"
+              >
+                <option value="Phone Call">Phone Call</option>
+                <option value="WhatsApp Direct">WhatsApp Direct</option>
+                <option value="SMS / Callback">SMS / Callback</option>
+                <option value="Repeat Verified Customer">Repeat Verified Customer</option>
+                <option value="Other">Other</option>
+              </select>
+            </div>
+
             <label className="flex items-start gap-2.5 p-3 rounded-xl border border-emerald-200 bg-emerald-50/50 cursor-pointer text-xs text-emerald-950">
               <input
                 type="checkbox"
@@ -2916,7 +3866,7 @@ export const OrderManagementPanel: React.FC<OrderManagementPanelProps> = ({ init
                 className="mt-0.5 w-4 h-4 rounded border-emerald-400 text-emerald-600 focus:ring-emerald-600 cursor-pointer shrink-0"
               />
               <span className="leading-snug font-medium">
-                I confirm that I have contacted the customer and they explicitly agreed to confirm this order.
+                I confirm that I have verified this order with the customer via {manualConfirmSource}.
               </span>
             </label>
 
@@ -2934,7 +3884,7 @@ export const OrderManagementPanel: React.FC<OrderManagementPanelProps> = ({ init
             </div>
 
             <p className="text-[11px] text-slate-500 leading-relaxed">
-              This will move the order from <strong>Upcoming → Confirmed</strong> and generate a real Delhivery AWB. The order will remain in <strong>Confirmed</strong> until you manually download the shipping label.
+              This will move the order from <strong>Upcoming → Confirmed</strong> and record your admin ID, confirmation source, and timestamp in the audit timeline.
             </p>
 
             <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
@@ -2984,7 +3934,7 @@ export const OrderManagementPanel: React.FC<OrderManagementPanelProps> = ({ init
                 <div>
                   <h3 className="text-sm font-bold text-slate-900">Cancel Order {singleCancelOrder.id}?</h3>
                   <p className="text-[11px] text-slate-500">
-                    Inventory will be restored atomically once only.
+                    Inventory &amp; payment records will synchronize atomically once.
                   </p>
                 </div>
               </div>
@@ -3000,7 +3950,37 @@ export const OrderManagementPanel: React.FC<OrderManagementPanelProps> = ({ init
 
             <div>
               <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                Cancellation Reason
+                Cancellation Category
+              </label>
+              <select
+                value={singleCancelCategory}
+                onChange={(e) => {
+                  const cat = e.target.value as NonNullable<Order['cancellationCategory']>;
+                  setSingleCancelCategory(cat);
+                  const defaults: Record<string, string> = {
+                    customer_requested: 'Customer requested cancellation',
+                    customer_replied_no: 'Customer replied NO to confirmation',
+                    timeout_48h: 'Auto-cancelled – No customer confirmation within 48 hours.',
+                    payment_failure: 'Payment verification failed',
+                    admin_cancelled: 'Cancelled by admin',
+                    other: 'Cancelled — Other reason',
+                  };
+                  setSingleCancelReason(defaults[cat] || 'Cancelled by admin');
+                }}
+                className="w-full px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs text-slate-900 font-medium focus:outline-none focus:border-slate-900 cursor-pointer"
+              >
+                <option value="customer_requested">Customer requested cancellation</option>
+                <option value="customer_replied_no">Customer replied NO</option>
+                <option value="timeout_48h">48-hour confirmation timeout</option>
+                <option value="payment_failure">Payment failure</option>
+                <option value="admin_cancelled">Admin cancellation</option>
+                <option value="other">Other</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                Cancellation Reason Note
               </label>
               <input
                 type="text"

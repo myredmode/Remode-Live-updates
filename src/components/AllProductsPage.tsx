@@ -45,17 +45,22 @@ export const AllProductsPage: React.FC = () => {
     [products]
   );
 
-  // Clean ordered primary categories (Kurti, Kurti Sets, Trouser, Jewellery + any extra admin categories)
+  // Clean ordered primary categories (Kurti [includes Kurti Sets], Trouser, Jewellery + any extra admin categories)
   const orderedCategories = useMemo(() => {
-    const preferredOrder = ['kurti', 'kurti-set', 'kurti-sets', 'trouser', 'jewellery'];
-    return [...categories].sort((a, b) => {
-      const idxA = preferredOrder.indexOf((a.slug || '').toLowerCase());
-      const idxB = preferredOrder.indexOf((b.slug || '').toLowerCase());
-      if (idxA !== -1 && idxB !== -1) return idxA - idxB;
-      if (idxA !== -1) return -1;
-      if (idxB !== -1) return 1;
-      return (a.order || 0) - (b.order || 0);
-    });
+    const preferredOrder = ['kurti', 'trouser', 'jewellery'];
+    return [...categories]
+      .filter((c) => {
+        const sl = (c.slug || '').toLowerCase();
+        return sl !== 'kurti-set' && sl !== 'kurti-sets';
+      })
+      .sort((a, b) => {
+        const idxA = preferredOrder.indexOf((a.slug || '').toLowerCase());
+        const idxB = preferredOrder.indexOf((b.slug || '').toLowerCase());
+        if (idxA !== -1 && idxB !== -1) return idxA - idxB;
+        if (idxA !== -1) return -1;
+        if (idxB !== -1) return 1;
+        return (a.order || 0) - (b.order || 0);
+      });
   }, [categories]);
 
   const selectedCategoryObj = useMemo(() => {
@@ -67,18 +72,25 @@ export const AllProductsPage: React.FC = () => {
   }, [orderedCategories, activeCategoryFilter]);
 
   const activeSubcategories = useMemo(() => {
-    if (!selectedCategoryObj || !Array.isArray(selectedCategoryObj.subcategories)) return [];
-    return selectedCategoryObj.subcategories
-      .map((s: any, idx: number) =>
-        typeof s === 'string'
-          ? { id: `sub-${idx}`, name: s, slug: s.toLowerCase().replace(/\s+/g, '-') }
-          : {
-              id: s.id || `sub-${idx}`,
-              name: s.name || s.slug || '',
-              slug: (s.slug || s.name || '').toLowerCase().replace(/\s+/g, '-'),
-            }
-      )
-      .filter((s) => s.name && s.slug);
+    if (!selectedCategoryObj) return [];
+    const baseSubs = Array.isArray(selectedCategoryObj.subcategories)
+      ? selectedCategoryObj.subcategories
+          .map((s: any, idx: number) =>
+            typeof s === 'string'
+              ? { id: `sub-${idx}`, name: s, slug: s.toLowerCase().replace(/\s+/g, '-') }
+              : {
+                  id: s.id || `sub-${idx}`,
+                  name: s.name || s.slug || '',
+                  slug: (s.slug || s.name || '').toLowerCase().replace(/\s+/g, '-'),
+                }
+          )
+          .filter((s) => s.name && s.slug && s.slug !== 'kurti-set' && s.slug !== 'kurti-sets')
+      : [];
+
+    if (selectedCategoryObj.slug.toLowerCase() === 'kurti') {
+      return [...baseSubs, { id: 'sub-kurti-set', name: 'Kurti Sets', slug: 'kurti-set' }];
+    }
+    return baseSubs;
   }, [selectedCategoryObj]);
 
   const filteredProducts = useMemo(() => {
@@ -99,8 +111,9 @@ export const AllProductsPage: React.FC = () => {
           if (!matches) {
             if (catSlug === 'kurti') {
               matches =
-                (p.category.toLowerCase().includes('kurti') && !p.category.toLowerCase().includes('set')) ||
-                (pName.includes('kurti') && !pName.includes('set'));
+                p.category.toLowerCase().includes('kurti') ||
+                pName.includes('kurti') ||
+                pCat.includes('set');
             } else if (catSlug === 'kurti-set' || catSlug === 'kurti-sets' || catSlug === 'sets') {
               matches = pCat.includes('set') || pSub.includes('set') || pName.includes('kurti set');
             } else if (catSlug === 'trouser' || catSlug === 'trousers' || catSlug === 'bottom') {
@@ -125,34 +138,49 @@ export const AllProductsPage: React.FC = () => {
 
         if (activeSubcategoryFilter) {
           const sSlug = activeSubcategoryFilter.toLowerCase().replace(/\s+/g, '-');
+          const pCat = (p.category || '').toLowerCase().replace(/\s+/g, '-');
           const pSub = (p.subcategory || '').toLowerCase().replace(/\s+/g, '-');
           const pName = (p.name || '').toLowerCase();
-          let matchSub =
-            pSub === sSlug ||
-            pSub.includes(sSlug) ||
-            sSlug.includes(pSub) ||
-            pName.includes(sSlug.replace(/-/g, ' '));
-          if (!matchSub) {
-            if (sSlug === 'printed') {
-              matchSub = pSub.includes('print') || pName.includes('print');
-            } else if (sSlug === 'embroidered') {
-              matchSub =
-                pSub.includes('embroider') ||
-                pName.includes('embroider') ||
-                pName.includes('zari') ||
-                pName.includes('chikankari');
-            } else if (sSlug === 'solids' || sSlug === 'simple') {
-              matchSub =
-                pSub.includes('solid') ||
-                pName.includes('solid') ||
-                (!pSub.includes('print') && !pSub.includes('embroider') && !pName.includes('printed') && !pName.includes('embroidered'));
-            } else if (sSlug === 'straight-fit') {
-              matchSub = pSub.includes('straight') || pSub.includes('tailored') || pName.includes('straight');
-            } else if (sSlug === 'regular-fit') {
-              matchSub = pSub.includes('regular') || pSub.includes('palazzo') || pName.includes('palazzo');
+
+          if (sSlug === 'kurti-set' || sSlug === 'kurti-sets') {
+            const isSet =
+              pCat.includes('set') ||
+              pSub.includes('set') ||
+              pName.includes('kurti set') ||
+              p.category.toLowerCase().includes('set');
+            if (!isSet) return false;
+          } else {
+            let matchSub =
+              pSub === sSlug ||
+              pSub.includes(sSlug) ||
+              sSlug.includes(pSub) ||
+              pName.includes(sSlug.replace(/-/g, ' '));
+            if (!matchSub) {
+              if (sSlug === 'printed') {
+                matchSub = pSub.includes('print') || pName.includes('print');
+              } else if (sSlug === 'embroidered') {
+                matchSub =
+                  pSub.includes('embroider') ||
+                  pName.includes('embroider') ||
+                  pName.includes('zari') ||
+                  pName.includes('chikankari');
+              } else if (sSlug === 'solids' || sSlug === 'simple') {
+                matchSub =
+                  !pCat.includes('set') &&
+                  (pSub.includes('solid') ||
+                    pName.includes('solid') ||
+                    (!pSub.includes('print') &&
+                      !pSub.includes('embroider') &&
+                      !pName.includes('printed') &&
+                      !pName.includes('embroidered')));
+              } else if (sSlug === 'straight-fit') {
+                matchSub = pSub.includes('straight') || pSub.includes('tailored') || pName.includes('straight');
+              } else if (sSlug === 'regular-fit') {
+                matchSub = pSub.includes('regular') || pSub.includes('palazzo') || pName.includes('palazzo');
+              }
             }
+            if (!matchSub) return false;
           }
-          if (!matchSub) return false;
         }
 
         if (inStockOnlyFilter) {
@@ -603,21 +631,45 @@ export const AllProductsPage: React.FC = () => {
                   {orderedCategories.map((cat) => {
                     const isSelected = activeCategoryFilter === cat.slug;
                     return (
-                      <button
-                        key={cat.id}
-                        type="button"
-                        onClick={() => {
-                          setActiveCategoryFilter(cat.slug);
-                          setActiveSubcategoryFilter(null);
-                        }}
-                        className={`w-full text-left py-2 px-2.5 flex items-center justify-between transition cursor-pointer ${
-                          isSelected
-                            ? 'text-black font-bold bg-zinc-100'
-                            : 'text-zinc-600 hover:text-black hover:bg-zinc-50'
-                        }`}
-                      >
-                        <span>{cat.name}</span>
-                      </button>
+                      <div key={cat.id}>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveCategoryFilter(cat.slug);
+                            setActiveSubcategoryFilter(null);
+                          }}
+                          className={`w-full text-left py-2 px-2.5 flex items-center justify-between transition cursor-pointer ${
+                            isSelected
+                              ? 'text-black font-bold bg-zinc-100'
+                              : 'text-zinc-600 hover:text-black hover:bg-zinc-50'
+                          }`}
+                        >
+                          <span>{cat.name}</span>
+                        </button>
+                        {isSelected && activeSubcategories.length > 0 && (
+                          <div className="pl-4 py-1 space-y-1">
+                            {activeSubcategories.map((sub) => {
+                              const isSubSelected = activeSubcategoryFilter === sub.slug;
+                              return (
+                                <button
+                                  key={sub.id}
+                                  type="button"
+                                  onClick={() =>
+                                    setActiveSubcategoryFilter(isSubSelected ? null : sub.slug)
+                                  }
+                                  className={`w-full text-left py-1 px-2 text-[11px] transition cursor-pointer ${
+                                    isSubSelected
+                                      ? 'text-black font-bold'
+                                      : 'text-zinc-500 hover:text-zinc-900'
+                                  }`}
+                                >
+                                  {sub.name}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
                     );
                   })}
                 </div>

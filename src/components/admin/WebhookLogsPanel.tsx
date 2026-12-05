@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
+import { getAdminAuthHeaders } from '../../utils/authSession';
 import {
   Activity,
   RefreshCw,
@@ -52,11 +53,7 @@ export const WebhookLogsPanel: React.FC<WebhookLogsPanelProps> = ({ onSaveNotifi
   const paypalWebhookUrl = `${origin}/api/payment/webhook`;
 
   const getAuthHeaders = (): Record<string, string> => {
-    const token =
-      sessionStorage.getItem('redmode_admin_token') ||
-      localStorage.getItem('redmode_admin_token') ||
-      '';
-    return token ? { Authorization: `Bearer ${token}` } : {};
+    return getAdminAuthHeaders(false);
   };
 
   const fetchLogs = useCallback(async (silent = false) => {

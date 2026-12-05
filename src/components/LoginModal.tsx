@@ -124,7 +124,7 @@ export const LoginModal: React.FC = () => {
       const result = await sendCustomerOtp(cleanMobile);
       if (result.success) {
         setOtpDigits(['', '', '', '', '', '']);
-        setInfoMessage(`A fresh 6-digit OTP has been sent to +91 ${cleanMobile}`);
+        setInfoMessage(`A fresh 6-digit OTP has been sent on WhatsApp to +91 ${cleanMobile}`);
         setResendTimer(30);
         otpInputRefs.current[0]?.focus();
       } else {
@@ -141,7 +141,7 @@ export const LoginModal: React.FC = () => {
 
     const enteredOtp = otpDigits.join('');
     if (enteredOtp.length !== 6) {
-      setErrorMessage('Please enter the complete 6-digit OTP sent to your mobile.');
+      setErrorMessage('Please enter the complete 6-digit OTP sent on WhatsApp.');
       return;
     }
 
@@ -209,7 +209,7 @@ export const LoginModal: React.FC = () => {
               ? 'Signed in to your RedMode account'
               : step === 'mobile'
               ? 'Sign in to your RedMode account'
-              : `Enter the 6-digit code sent to +91 ${cleanMobile}`}
+              : `Enter the 6-digit code sent on WhatsApp (+91 ${cleanMobile})`}
           </p>
         </div>
 

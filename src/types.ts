@@ -319,13 +319,59 @@ export interface Order {
   shipment_status?: string;
   label_url_or_data?: string;
 
-  // Order Confirmation & 10 AM - 9 PM Dispatch Batch Tracking (Hybrid Automation + Manual Fallback)
+  // Order Confirmation & Automated Lifecycle Tracking (PPD 8 AM IST Auto-Confirm + COD WA/Manual + 48h Auto-Cancel)
   customerConfirmed?: boolean;
   customerConfirmedAt?: string;
-  confirmationMethod?: 'WhatsApp' | 'Manual';
+  confirmationMethod?: 'WhatsApp' | 'Manual' | 'Auto-8AM-Prepaid';
+  confirmationSource?:
+    | 'WhatsApp YES'
+    | 'Phone Call'
+    | 'WhatsApp Direct'
+    | 'SMS / Callback'
+    | 'Repeat Verified Customer'
+    | 'Auto 8 AM Prepaid'
+    | 'Other';
   confirmedByAdminId?: string;
   confirmedByAdminName?: string;
   confirmationSentAt?: string;
+  confirmationDeadlineAt?: string; // For COD orders: createdAt + 48 hours ISO timestamp
+  autoConfirmScheduledAt?: string; // For Prepaid (PPD) orders: next 8:00 AM IST cutoff timestamp
+  prepaidDiscount?: number; // Instant flat ₹ discount applied for Prepaid checkout
+  codFeeApplied?: number; // Optional COD handling fee applied at checkout
+
+  // Server-Authoritative Payment Verification (Compulsory for Prepaid 8:00 AM IST Auto-Confirm)
+  paymentVerified?: boolean;
+  paymentVerifiedAt?: string;
+  paymentGateway?: 'razorpay' | 'paypal' | 'cod';
+  paymentReferenceId?: string;
+
+  // Shipping Label Persistence & RTD Packing / Dispatch Operations
+  labelGenerated?: boolean;
+  labelGeneratedAt?: string;
+  labelFormat?: 'delhivery_official_pdf' | 'thermal_code128';
+  packingStatus?: 'Unpacked' | 'Packed';
+  packedAt?: string;
+  packedBy?: string;
+  dispatchStatus?: 'Awaiting Pickup Scan' | 'Pickup Scheduled' | 'Handed Over';
+
+  // Live Courier Tracking Synchronization
+  trackingSubStatus?:
+    | 'Manifested'
+    | 'Shipped'
+    | 'In Transit'
+    | 'Out for Delivery'
+    | 'Delivery Attempted'
+    | 'Delivered'
+    | 'RTO'
+    | 'Lost / Damaged';
+  lastTrackingSyncAt?: string;
+  courierScans?: Array<{
+    status: string;
+    location: string;
+    timestamp: string;
+    note?: string;
+  }>;
+
   whatsappStatus?:
     | 'Pending'
     | 'Scheduled'
@@ -349,6 +395,7 @@ export interface Order {
     status:
       | 'pending'
       | 'scheduled'
+      | 'prepaid_scheduled_8am'
       | 'sent'
       | 'failed'
       | 'manual_followup'
@@ -359,7 +406,7 @@ export interface Order {
     updatedAt: string;
     lastAttemptAt?: string;
     failureReason?: string;
-    method?: 'WhatsApp' | 'Manual';
+    method?: 'WhatsApp' | 'Manual' | 'Auto-8AM-Prepaid';
   };
   acceptedAt?: string;
   rtdAt?: string;
@@ -371,7 +418,14 @@ export interface Order {
   needsManualFollowUp?: boolean;
   manualFollowUpFlaggedAt?: string;
   manualFollowUpReason?: string;
-  cancellationSource?: 'whatsapp_customer' | 'admin' | 'system';
+  cancellationCategory?:
+    | 'customer_requested'
+    | 'customer_replied_no'
+    | 'timeout_48h'
+    | 'payment_failure'
+    | 'admin_cancelled'
+    | 'other';
+  cancellationSource?: 'whatsapp_customer' | 'admin' | 'system' | 'system_48h_timeout';
   cancelledByAdminId?: string;
   cancelledByAdminName?: string;
   cancellationReason?: string;
@@ -420,14 +474,22 @@ export interface Order {
   razorpayPaymentId?: string;
   razorpayOrderId?: string;
   razorpaySignature?: string;
+
+  // Pre-Dispatch Customer Modification Tracking (Address / Size / Color updates before courier pickup)
+  accountMobile?: string;
+  customerModifiedBeforeDispatch?: boolean;
+  lastCustomerEditAt?: string;
+  lastCustomerEditSummary?: string;
 }
 
 export interface OrderActivityLogItem {
   id: string;
   timestamp: string;
+  eventType?: string;
   title: string;
   description: string;
-  source?: 'whatsapp' | 'delhivery' | 'system' | 'admin' | 'customer';
+  actorName?: string;
+  source?: 'whatsapp' | 'delhivery' | 'system' | 'admin' | 'customer' | 'payment';
 }
 
 export type Banner = HeroBanner;
@@ -705,6 +767,7 @@ export interface StoreSettings {
   codFee?: number;
   autoDiscountThreshold: number; // ₹999
   autoDiscountPercent: number; // 10%
+  prepaidDiscountAmount?: number; // Flat ₹ OFF on domestic Prepaid orders (default ₹50)
   prepaidDiscountPercent?: number;
   prepaidBenefitsNote: string;
   deliveryEstimate: string;

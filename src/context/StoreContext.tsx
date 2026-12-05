@@ -3,6 +3,30 @@ import { useIpGeolocation } from '../hooks/useIpGeolocation';
 import { deleteSavedUploadedImage } from '../utils/userUploadedImages';
 import { getOrderAwbNumber, hasRealDelhiveryAwb } from '../utils/barcode128';
 import {
+  getAdminSessionToken,
+  setAdminSessionToken,
+  clearAdminSessionToken,
+  getAdminAuthHeaders as buildAdminAuthHeaders,
+  setCustomerSessionToken,
+  clearCustomerSessionToken,
+  getCustomerAuthHeaders,
+  refreshAdminSession,
+  verifyAdminSession,
+  adminFetch,
+  readRememberedAdminUsername,
+  writeRememberedAdminUsername,
+  broadcastAdminAuthEvent,
+  subscribeAdminAuthChannel,
+  safeLocalGet,
+  safeLocalSet,
+  safeLocalRemove,
+  safeSessionGet,
+  safeSessionSet,
+  safeSessionRemove,
+  type AdminSessionMeta,
+  type AdminSessionExpiredReason,
+} from '../utils/authSession';
+import {
   Product,
   Category,
   Subcategory,
@@ -45,6 +69,7 @@ import { calculateOrderParcel, sanitizeOrderForCustomer } from '../utils/packagi
 import { logAdminActivity } from '../utils/activityLogger';
 import { idbGet, idbSet } from '../utils/indexedDb';
 import { db } from '../firebase';
+import { isOrderModifiableBeforeDispatch, normalizeIndianPhone } from '../utils/orderModification';
 import {
   collection,
   doc,
@@ -283,15 +308,7 @@ function mergeIntegrationSettingsPreservingSecrets(
 }
 
 function getAdminAuthToken(): string {
-  try {
-    return (
-      sessionStorage.getItem('redmode_admin_token') ||
-      localStorage.getItem('redmode_admin_token') ||
-      ''
-    );
-  } catch {
-    return '';
-  }
+  return getAdminSessionToken();
 }
 
 async function syncIntegrationsToServer(
@@ -302,10 +319,7 @@ async function syncIntegrationsToServer(
   try {
     const res = await fetch('/api/admin/integrations-config', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${adminToken}`,
-      },
+      headers: buildAdminAuthHeaders(true),
       credentials: 'include',
       body: JSON.stringify({
         paymentGateways: settingsObj.paymentGateways,
@@ -876,6 +890,14 @@ interface StoreContextType {
   saveCustomerAddress: (address: CustomerAddress, index?: number) => void;
   deleteCustomerAddress: (index: number) => void;
   cancelCustomerOrder: (orderId: string, reason?: string) => { success: boolean; message: string };
+  updateCustomerOrderBeforeDispatch: (
+    orderId: string,
+    updates: {
+      customer?: Partial<CustomerAddress>;
+      items?: Array<{ index: number; size: string; color?: string; image?: string }>;
+    },
+    requesterMobile?: string
+  ) => Promise<{ success: boolean; message: string; order?: Order }>;
   submitCustomerReturnRequest: (data: {
     orderId: string;
     productName: string;
@@ -931,12 +953,62 @@ interface StoreContextType {
   ) => void;
   confirmOrderManually: (
     orderId: string,
-    note?: string
+    note?: string,
+    confirmationSource?: Order['confirmationSource']
   ) => Promise<{ success: boolean; alreadyConfirmed?: boolean; order?: Order; awb?: string; message: string }>;
+  confirmOrdersBulk: (
+    orderIds: string[],
+    note?: string,
+    confirmationSource?: Order['confirmationSource']
+  ) => Promise<{
+    success: boolean;
+    confirmedCount: number;
+    alreadyConfirmedCount: number;
+    awbGeneratedCount: number;
+    failedCount: number;
+    message: string;
+  }>;
   cancelOrderAtomically: (
     orderId: string,
-    reason?: string
+    reason?: string,
+    cancellationCategory?: Order['cancellationCategory']
   ) => Promise<{ success: boolean; alreadyCancelled?: boolean; order?: Order; message: string }>;
+  generateShippingLabelAndMoveToRtd: (
+    orderId: string
+  ) => Promise<{ success: boolean; alreadyLabeled?: boolean; order?: Order; awb?: string; message: string }>;
+  generateShippingLabelsBulk: (
+    orderIds: string[]
+  ) => Promise<{
+    success: boolean;
+    generatedCount: number;
+    alreadyLabeledCount: number;
+    failedCount: number;
+    results?: Array<{ orderId: string; success: boolean; awb?: string; error?: string }>;
+    message: string;
+  }>;
+  downloadBatchShippingLabels: (
+    orderIds: string[]
+  ) => Promise<{ success: boolean; count?: number; message: string }>;
+  updateOrderRtdStatus: (
+    orderId: string,
+    updates: {
+      packingStatus?: 'Unpacked' | 'Packed';
+      dispatchStatus?: 'Awaiting Pickup Scan' | 'Pickup Scheduled' | 'Handed Over';
+    }
+  ) => Promise<{ success: boolean; order?: Order; message: string }>;
+  runOrderLifecycleSync: () => Promise<{
+    success: boolean;
+    prepaidAutoConfirmed?: number;
+    codAutoCancelled48h?: number;
+    message: string;
+  }>;
+  runCourierTrackingSync: () => Promise<{
+    success: boolean;
+    checked?: number;
+    movedToInTransit?: number;
+    movedToCompleted?: number;
+    message: string;
+  }>;
   retryOrderWhatsApp: (
     orderId: string
   ) => Promise<{ success: boolean; order?: Order; message: string }>;
@@ -1039,20 +1111,34 @@ interface StoreContextType {
 
   // Admin Security & Authentication
   isAdminAuthenticated: boolean;
+  isAdminAuthChecking: boolean;
+  adminConnectionError: string | null;
+  retryAdminSessionCheck: () => Promise<void>;
+  adminSessionMeta: AdminSessionMeta | null;
+  adminSessionWarningSeconds: number | null;
+  continueAdminSession: () => Promise<boolean>;
   isAdminSessionExpired: boolean;
-  adminSessionExpiredReason: 'inactivity' | 'token_invalidated' | null;
+  adminSessionExpiredReason: AdminSessionExpiredReason | null;
   dismissAdminSessionExpired: () => void;
-  expireAdminSession: (reason?: 'inactivity' | 'token_invalidated') => void;
+  expireAdminSession: (reason?: AdminSessionExpiredReason, notifyServerLogout?: boolean) => void;
   adminLogin: (
     username: string,
     password: string,
     saveDevice: boolean,
     trustDevice: boolean
-  ) => Promise<{ success: boolean; message: string }> | { success: boolean; message: string };
+  ) =>
+    | Promise<{ success: boolean; message: string; needsInitialSetup?: boolean }>
+    | { success: boolean; message: string; needsInitialSetup?: boolean };
+  setupInitialAdminPassword: (
+    password: string,
+    confirmPassword: string,
+    trustDevice?: boolean
+  ) => Promise<{ success: boolean; message: string }>;
   adminGoogleLogin: (email?: string, idToken?: string) => Promise<void> | void;
   adminLogout: () => void;
   updateAdminPassword: (newPassword: string) => void;
   adminSavedCredentials: { username: string; password?: string; saved: boolean };
+  setRememberedAdminUsername: (username: string, remember: boolean) => void;
 
   // Enterprise REDMODE Operating System Extensions
   inventoryLogs: InventoryLogEntry[];
@@ -1441,94 +1527,39 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const initialNav = useMemo(() => parseCurrentLocation(INITIAL_PRODUCTS), []);
   const [activeView, setActiveView] = useState<ActiveView>(initialNav.view);
 
-  // Admin Security & Device Authentication State (with 30-minute inactivity check)
-  const ADMIN_INACTIVITY_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes
+  // Admin Security & Device Authentication State (Server-Authoritative Policy)
+  const DEFAULT_NORMAL_INACTIVITY_MS = 30 * 60 * 1000; // 30 minutes
   const ADMIN_LAST_ACTIVITY_KEY = 'redmode_admin_last_activity';
+  const ADMIN_SESSION_HINT_KEY = 'redmode_admin_has_session';
+  const ADMIN_LOGOUT_SIGNAL_KEY = 'redmode_admin_logout_signal';
 
-  const [isAdminAuthenticated, setIsAdminAuthenticated] = useState<boolean>(() => {
-    try {
-      const isTrusted = localStorage.getItem('redmode_admin_trusted') === 'true';
-      const sessionAuth = sessionStorage.getItem('redmode_admin_auth') === 'true';
-      if (!isTrusted && !sessionAuth) return false;
-
-      // Check if 30 minutes of inactivity elapsed while tab/browser was closed or idle
-      const rawLastActivity =
-        sessionStorage.getItem('redmode_admin_last_activity') ||
-        localStorage.getItem('redmode_admin_last_activity');
-      if (rawLastActivity) {
-        const elapsed = Date.now() - Number(rawLastActivity);
-        if (!isNaN(elapsed) && elapsed >= 30 * 60 * 1000) {
-          sessionStorage.removeItem('redmode_admin_auth');
-          sessionStorage.removeItem('redmode_admin_token');
-          sessionStorage.removeItem('redmode_admin_last_activity');
-          localStorage.removeItem('redmode_admin_trusted');
-          localStorage.removeItem('redmode_admin_token');
-          localStorage.removeItem('redmode_current_admin_user');
-          localStorage.removeItem('redmode_admin_last_activity');
-          sessionStorage.setItem('redmode_admin_expired_pending', 'inactivity');
-          return false;
-        }
-      }
-
-      // Verify that stored admin user exists and holds an active admin role
-      const savedUser = localStorage.getItem('redmode_current_admin_user');
-      if (savedUser) {
-        const parsed = JSON.parse(savedUser);
-        const validRoles: AdminRole[] = ['Super Admin', 'Listing Admin', 'Label Admin', 'Listing + Label Admin'];
-        if (parsed && validRoles.includes(parsed.role) && parsed.status === 'active') {
-          const nowStr = String(Date.now());
-          sessionStorage.setItem('redmode_admin_last_activity', nowStr);
-          localStorage.setItem('redmode_admin_last_activity', nowStr);
-          return true;
-        }
-      }
-      return false;
-    } catch (e) {
-      return false;
-    }
+  const [isAdminAuthenticated, setIsAdminAuthenticated] = useState<boolean>(false);
+  const [isAdminAuthChecking, setIsAdminAuthChecking] = useState<boolean>(() => {
+    const hasHint =
+      safeSessionGet('redmode_admin_auth') === 'true' ||
+      safeLocalGet('redmode_admin_trusted') === 'true' ||
+      safeLocalGet(ADMIN_SESSION_HINT_KEY) === 'true';
+    return initialNav.view === 'admin' || hasHint;
   });
+  const [adminConnectionError, setAdminConnectionError] = useState<string | null>(null);
+  const [adminSessionMeta, setAdminSessionMeta] = useState<AdminSessionMeta | null>(null);
+  const [adminSessionWarningSeconds, setAdminSessionWarningSeconds] = useState<number | null>(null);
 
-  const [isAdminSessionExpired, setIsAdminSessionExpired] = useState<boolean>(() => {
-    try {
-      return Boolean(sessionStorage.getItem('redmode_admin_expired_pending'));
-    } catch {
-      return false;
-    }
-  });
-
+  const [isAdminSessionExpired, setIsAdminSessionExpired] = useState<boolean>(false);
   const [adminSessionExpiredReason, setAdminSessionExpiredReason] = useState<
-    'inactivity' | 'token_invalidated' | null
-  >(() => {
-    try {
-      const pending = sessionStorage.getItem('redmode_admin_expired_pending');
-      if (pending === 'inactivity' || pending === 'token_invalidated') {
-        sessionStorage.removeItem('redmode_admin_expired_pending');
-        return pending;
-      }
-    } catch {}
-    return null;
-  });
+    AdminSessionExpiredReason | null
+  >(null);
 
   const [adminSavedCredentials, setAdminSavedCredentials] = useState<{
     username: string;
     password?: string;
     saved: boolean;
-  }>(() => {
-    try {
-      const saved = localStorage.getItem('redmode_admin_credentials');
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (parsed && parsed.password) {
-          // Strip legacy plaintext password from localStorage immediately
-          const cleanCreds = { username: parsed.username || '', saved: Boolean(parsed.saved) };
-          localStorage.setItem('redmode_admin_credentials', JSON.stringify(cleanCreds));
-          return cleanCreds;
-        }
-        return { username: parsed?.username || '', saved: Boolean(parsed?.saved) };
-      }
-    } catch (e) {}
-    return { username: '', saved: false };
-  });
+  }>(() => readRememberedAdminUsername());
+
+  const setRememberedAdminUsername = useCallback((username: string, remember: boolean) => {
+    const updated = writeRememberedAdminUsername(username, remember);
+    setAdminSavedCredentials(updated);
+  }, []);
 
   // Multi-Employee Admin Users & Active Persona
   const [adminUsers, setAdminUsers] = useState<AdminUser[]>(() => {
@@ -1538,19 +1569,18 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         const parsed = JSON.parse(saved);
         if (Array.isArray(parsed) && parsed.length > 0) {
           const validRoles: AdminRole[] = ['Super Admin', 'Listing Admin', 'Label Admin', 'Listing + Label Admin'];
-          const filtered = parsed.filter((u: AdminUser) => validRoles.includes(u.role));
+          const filtered = parsed
+            .filter((u: AdminUser) => validRoles.includes(u.role))
+            .map(({ password: _strippedPassword, ...safe }: AdminUser) => safe as AdminUser);
           const hasSuper = filtered.some((u: AdminUser) => u.role === 'Super Admin');
           if (hasSuper && filtered.length > 0) {
             const existingIds = new Set(filtered.map((u: AdminUser) => u.id));
             const missingDefaults = INITIAL_ADMIN_USERS.filter((u) => !existingIds.has(u.id));
-            if (missingDefaults.length > 0) {
-              const merged = [...filtered, ...missingDefaults];
-              try {
-                localStorage.setItem('redmode_admin_users', JSON.stringify(merged));
-              } catch (e) {}
-              return merged;
-            }
-            return filtered;
+            const merged = missingDefaults.length > 0 ? [...filtered, ...missingDefaults] : filtered;
+            try {
+              localStorage.setItem('redmode_admin_users', JSON.stringify(merged));
+            } catch (e) {}
+            return merged;
           }
         }
       }
@@ -2531,8 +2561,17 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     const syncServerOrdersToStateAndFirestore = async (force = false) => {
       if (!force && typeof document !== 'undefined' && document.hidden) return;
+      const adminToken = getAdminSessionToken();
+      const hasSessionHint =
+        Boolean(adminToken) ||
+        safeSessionGet('redmode_admin_auth') === 'true' ||
+        safeLocalGet('redmode_admin_trusted') === 'true' ||
+        safeLocalGet(ADMIN_SESSION_HINT_KEY) === 'true';
+      // Only authenticated staff/admin sessions should sync all store orders from /api/orders
+      if (!hasSessionHint) return;
       try {
-        const r = await fetch('/api/orders');
+        const r = await adminFetch('/api/orders', { method: 'GET' });
+        if (!r.ok) return;
         const res = await r.json();
         if (res?.success && Array.isArray(res.orders) && !isCancelled) {
           const serverOrders: Order[] = res.orders.filter(
@@ -2565,7 +2604,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
                 const orderDocId = srvOrd.id.replace(/[^a-zA-Z0-9_-]/g, '') || `ord_${Date.now()}`;
                 const needsFirestoreStockSync =
                   srvOrd.orderStatus === 'Cancelled' &&
-                  (srvOrd.cancellationSource === 'whatsapp_customer' || srvOrd.cancellationSource === 'admin') &&
+                  (srvOrd.cancellationSource === 'whatsapp_customer' ||
+                    srvOrd.cancellationSource === 'admin' ||
+                    srvOrd.cancellationSource === 'system_48h_timeout') &&
                   srvOrd.inventoryRestored === true &&
                   !srvOrd.firestoreInventoryRestored &&
                   !prevOrd?.firestoreInventoryRestored;
@@ -2650,6 +2691,13 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       if (unsubscribe) unsubscribe();
     };
   }, []);
+
+  // Immediately pull latest server orders as soon as an admin/staff member signs in
+  useEffect(() => {
+    if (isAdminAuthenticated && syncServerOrdersFnRef.current) {
+      void syncServerOrdersFnRef.current();
+    }
+  }, [isAdminAuthenticated]);
 
   // Sync to IndexedDB and LocalStorage as offline fallback
   useEffect(() => {
@@ -3030,12 +3078,16 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
                   const nextActiveId =
                     merged.smsSettings.activeProviderId === 'fast2sms' || merged.smsSettings.activeProviderId === 'msg91'
-                      ? (cleanedGateways[0]?.id || '')
+                      ? (cleanedGateways.find((g) => g.id === 'meta_whatsapp')?.id || cleanedGateways[0]?.id || '')
                       : (cleanedGateways.some((g) => g.id === merged.smsSettings?.activeProviderId)
                           ? merged.smsSettings.activeProviderId
-                          : cleanedGateways[0]?.id || '');
+                          : cleanedGateways.find((g) => g.id === 'meta_whatsapp')?.id || cleanedGateways[0]?.id || '');
                   const nextFallbackId =
-                    cleanedGateways.find((g) => g.id !== nextActiveId)?.id || undefined;
+                    merged.smsSettings.fallbackProviderId &&
+                    merged.smsSettings.fallbackProviderId !== nextActiveId &&
+                    cleanedGateways.some((g) => g.id === merged.smsSettings?.fallbackProviderId)
+                      ? merged.smsSettings.fallbackProviderId
+                      : undefined;
 
                   merged.smsSettings = {
                     ...merged.smsSettings,
@@ -3725,6 +3777,20 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const isInternationalOrder = Boolean(customer.country && customer.country.toLowerCase() !== 'india');
     const safePaymentMode = isInternationalOrder ? 'Prepaid' : paymentMode;
 
+    // Prepaid Flat Instant Discount (default ₹50 OFF) & optional COD Handling Fee (default ₹0)
+    const configuredPrepaidDiscount = !isInternationalOrder
+      ? Math.max(0, Number(settings.prepaidDiscountAmount ?? 50))
+      : 0;
+    const configuredCodFee = !isInternationalOrder
+      ? Math.max(0, Number(settings.codFee ?? settings.codCharges ?? 0))
+      : 0;
+    const appliedPrepaidDiscount =
+      safePaymentMode === 'Prepaid'
+        ? Math.min(configuredPrepaidDiscount, Math.max(0, cartTotalAmount - 1))
+        : 0;
+    const appliedCodFee = safePaymentMode === 'COD' ? configuredCodFee : 0;
+    const finalOrderTotal = Math.max(1, cartTotalAmount - appliedPrepaidDiscount + appliedCodFee);
+
     const activeChannel = settings.shippingChannels?.find((c) => c.id === settings.activeShippingChannelId) || settings.shippingChannels?.[0];
     const defaultCourierTitle = activeChannel?.name || 'Delhivery Direct B2C';
     const waCfg = settings.whatsappSettings;
@@ -3734,37 +3800,62 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         : waCfg?.confirmPrepaidOrders !== false;
 
     const nowIso = new Date().toISOString();
+    const nowMs = Date.now();
+    // Exact daily 8:00 AM IST cutoff for Prepaid orders (Asia/Kolkata = UTC+05:30)
+    const computePrepaid8AmIso = (ms: number): string => {
+      const istOffset = 330 * 60 * 1000;
+      const istDate = new Date(ms + istOffset);
+      const targetDay = istDate.getUTCHours() >= 8 ? istDate.getUTCDate() + 1 : istDate.getUTCDate();
+      const targetUtcMs = Date.UTC(istDate.getUTCFullYear(), istDate.getUTCMonth(), targetDay, 8, 0, 0, 0) - istOffset;
+      return new Date(targetUtcMs).toISOString();
+    };
+    const isPrepaidOrder = safePaymentMode === 'Prepaid';
+    const isPaidPrepaid = isPrepaidOrder && (paymentStatus === 'Paid' || isInternationalOrder);
     const waAutomationActive = waCfg?.enabled !== false && waCfg?.orderConfirmationEnabled !== false;
     const newOrder: Order = {
       id: orderNumber,
       customer,
       items: orderItems,
       subtotal: cartSubtotal,
-      discount: totalOrderDiscount,
+      discount: totalOrderDiscount + appliedPrepaidDiscount,
+      prepaidDiscount: appliedPrepaidDiscount > 0 ? appliedPrepaidDiscount : undefined,
+      codFeeApplied: appliedCodFee > 0 ? appliedCodFee : undefined,
       gst: cartGstAmount,
-      deliveryCharge: deliveryFee,
-      total: cartTotalAmount,
+      deliveryCharge: deliveryFee + appliedCodFee,
+      total: finalOrderTotal,
       paymentMode: safePaymentMode,
-      paymentStatus: isInternationalOrder && paymentStatus === 'Pending' && safePaymentMode === 'Prepaid' ? 'Paid' : paymentStatus,
+      paymentStatus: isPaidPrepaid ? 'Paid' : paymentStatus,
+      paymentVerified: isPaidPrepaid && Boolean(paymentDetails?.razorpayPaymentId),
+      paymentVerifiedAt: isPaidPrepaid && paymentDetails?.razorpayPaymentId ? nowIso : undefined,
+      paymentGateway: isPrepaidOrder
+        ? String(paymentDetails?.razorpaySignature || '').includes('PAYPAL')
+          ? 'paypal'
+          : 'razorpay'
+        : 'cod',
+      paymentReferenceId: paymentDetails?.razorpayPaymentId || paymentDetails?.razorpayOrderId,
       orderStatus: 'NEW',
-      codVerificationStatus: requiresConfirmation ? 'UNVERIFIED' : 'CONFIRMED',
+      codVerificationStatus: isPrepaidOrder ? (isPaidPrepaid ? 'CONFIRMED' : 'UNVERIFIED') : 'UNVERIFIED',
       customerConfirmed: false,
-      needsManualFollowUp: requiresConfirmation && !waAutomationActive,
+      autoConfirmScheduledAt: isPrepaidOrder ? computePrepaid8AmIso(nowMs) : undefined,
+      confirmationDeadlineAt: !isPrepaidOrder ? new Date(nowMs + 48 * 60 * 60 * 1000).toISOString() : undefined,
+      needsManualFollowUp: !isPrepaidOrder && requiresConfirmation && !waAutomationActive,
       manualFollowUpReason:
-        requiresConfirmation && !waAutomationActive
+        !isPrepaidOrder && requiresConfirmation && !waAutomationActive
           ? 'WhatsApp automation is OFF — ready for manual confirmation.'
           : undefined,
       inventoryRestored: false,
       reminder23hSent: false,
       whatsappStatus: requiresConfirmation ? 'Pending' : undefined,
       whatsappDeliveryStatus: requiresConfirmation ? 'queued' : undefined,
-      confirmationTask: requiresConfirmation
-        ? {
-            status: waAutomationActive ? 'pending' : 'automation_off',
-            createdAt: nowIso,
-            updatedAt: nowIso,
-          }
-        : undefined,
+      confirmationTask: {
+        status: isPrepaidOrder
+          ? 'prepaid_scheduled_8am'
+          : waAutomationActive
+          ? 'pending'
+          : 'automation_off',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      },
       selected_courier_name: defaultCourierTitle,
       createdAt: nowIso,
       updatedAt: nowIso,
@@ -4043,12 +4134,11 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     try {
       const res = await fetch('/api/otp/send-otp', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'RedMode-Client' },
         credentials: 'include',
         body: JSON.stringify({
           mobile,
           purpose: 'customer',
-          smsSettings: settings.smsSettings,
         }),
       });
       const rawText = await res.text();
@@ -4098,13 +4188,14 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const challengeToken = otpChallengeTokensRef.current[mobile] || '';
       const res = await fetch('/api/otp/verify-otp', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'RedMode-Client' },
         credentials: 'include',
         body: JSON.stringify({
           mobile,
           otp: cleanOtp,
           purpose: 'customer',
           challengeToken,
+          saveForThisDevice,
         }),
       });
       const data = await res.json().catch(() => null);
@@ -4114,6 +4205,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           success: false,
           message: data?.message || 'Incorrect or expired OTP code. Please verify and try again.',
         };
+      }
+
+      if (data.customerToken) {
+        setCustomerSessionToken(String(data.customerToken));
       }
 
       // Single-use OTP: clear stored challenge token after successful verification
@@ -4230,6 +4325,12 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const logoutUser = () => {
+    fetch('/api/otp/logout', {
+      method: 'POST',
+      headers: getCustomerAuthHeaders(false),
+      credentials: 'include',
+    }).catch(() => {});
+    clearCustomerSessionToken();
     const clearedProfile: UserProfile = {
       mobileOrEmail: '',
       isLoggedIn: false,
@@ -4240,6 +4341,21 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     localStorage.removeItem('redmode_user');
     sessionStorage.removeItem('redmode_user_session');
   };
+
+  // Hydrate in-memory OTP customer session token from server HttpOnly cookie on reload
+  useEffect(() => {
+    fetch('/api/otp/session', {
+      method: 'GET',
+      credentials: 'include',
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data?.authenticated && data?.customerToken) {
+          setCustomerSessionToken(String(data.customerToken));
+        }
+      })
+      .catch(() => {});
+  }, []);
 
   const persistCustomerProfileToFirestore = (profile: UserProfile) => {
     if (!profile.isLoggedIn || !profile.mobileOrEmail) return;
@@ -4342,6 +4458,302 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     setOrders((prev) => prev.map((o) => (o.id === orderId ? updatedOrder : o)));
     persistOrderUpdate(updatedOrder);
     return { success: true, message: `Order ${orderId} has been cancelled and stock has been restored.` };
+  };
+
+  const updateCustomerOrderBeforeDispatch = async (
+    orderId: string,
+    updates: {
+      customer?: Partial<CustomerAddress>;
+      items?: Array<{ index: number; size: string; color?: string; image?: string }>;
+    },
+    requesterMobile?: string
+  ): Promise<{ success: boolean; message: string; order?: Order }> => {
+    const target = orders.find((o) => o.id === orderId);
+    if (!target) {
+      return { success: false, message: 'Order not found.' };
+    }
+
+    if (!isOrderModifiableBeforeDispatch(target)) {
+      return {
+        success: false,
+        message: `Order ${orderId} cannot be updated because the parcel has already been dispatched (${target.orderStatus}).`,
+      };
+    }
+
+    const ownerPhone = normalizeIndianPhone(target.accountMobile || target.customer?.mobile || target.customer?.phone || '');
+    const actorPhone = normalizeIndianPhone(requesterMobile || userProfile.mobileOrEmail || userProfile.mobile || '');
+    if (!actorPhone || (ownerPhone && ownerPhone !== actorPhone)) {
+      return {
+        success: false,
+        message: 'Please sign in with the mobile number used for this order to make changes.',
+      };
+    }
+
+    const changes: string[] = [];
+    const stockAdjustments: Array<{
+      productId: string;
+      oldSize: string;
+      oldColor?: string;
+      newSize: string;
+      newColor?: string;
+      quantity: number;
+    }> = [];
+
+    // 1. Validate & prepare item size/color updates
+    const nextItems = target.items.map((it) => ({ ...it }));
+    if (Array.isArray(updates.items) && updates.items.length > 0) {
+      for (const patch of updates.items) {
+        const idx = patch.index;
+        if (idx < 0 || idx >= nextItems.length) continue;
+        const orig = nextItems[idx];
+        const newSize = (patch.size || orig.size || 'Free size').trim();
+        const newColor = patch.color !== undefined ? patch.color.trim() : orig.color;
+
+        const sizeChanged = newSize !== orig.size;
+        const colorChanged =
+          (newColor || '').toLowerCase() !== (orig.color || '').toLowerCase();
+
+        if (!sizeChanged && !colorChanged) continue;
+
+        // Verify live stock for newly selected variant/size
+        const prod = products.find((p) => p.id === orig.productId);
+        let resolvedImage = patch.image || orig.image;
+        if (prod) {
+          const matchedVariant =
+            newColor && Array.isArray(prod.colorOptions)
+              ? prod.colorOptions.find((c) => c.name.toLowerCase() === newColor.toLowerCase())
+              : undefined;
+          if (matchedVariant?.image) resolvedImage = matchedVariant.image;
+          else if (matchedVariant?.images?.[0]) resolvedImage = matchedVariant.images[0];
+
+          const stockSource =
+            matchedVariant?.stockBySize && Object.keys(matchedVariant.stockBySize).length > 0
+              ? matchedVariant.stockBySize
+              : prod.stockBySize || {};
+          if (stockSource[newSize] !== undefined && Number(stockSource[newSize]) < orig.quantity) {
+            return {
+              success: false,
+              message: `Sorry, ${orig.name} (${newSize}${newColor ? ` / ${newColor}` : ''}) does not have enough stock available.`,
+            };
+          }
+        }
+
+        stockAdjustments.push({
+          productId: orig.productId,
+          oldSize: orig.size || 'Free size',
+          oldColor: orig.color,
+          newSize,
+          newColor: newColor || undefined,
+          quantity: orig.quantity,
+        });
+
+        const diffParts: string[] = [];
+        if (sizeChanged) diffParts.push(`Size ${orig.size} → ${newSize}`);
+        if (colorChanged) diffParts.push(`Color ${orig.color || 'Default'} → ${newColor}`);
+        changes.push(`${orig.name}: ${diffParts.join(', ')}`);
+
+        nextItems[idx] = {
+          ...orig,
+          size: newSize,
+          color: newColor || undefined,
+          image: resolvedImage,
+        };
+      }
+    }
+
+    // 2. Validate & prepare address update
+    let nextCustomer = { ...target.customer };
+    if (updates.customer) {
+      const mergedAddr: CustomerAddress = {
+        ...nextCustomer,
+        ...updates.customer,
+        name: String(updates.customer.name ?? nextCustomer.name ?? '').trim(),
+        mobile: normalizeIndianPhone(updates.customer.mobile || updates.customer.phone || nextCustomer.mobile),
+        house: String(updates.customer.house ?? updates.customer.address ?? nextCustomer.house ?? '').trim(),
+        street: String(updates.customer.street ?? nextCustomer.street ?? '').trim(),
+        landmark: String(updates.customer.landmark ?? nextCustomer.landmark ?? '').trim(),
+        city: String(updates.customer.city ?? nextCustomer.city ?? '').trim(),
+        state: String(updates.customer.state ?? nextCustomer.state ?? '').trim(),
+        pincode: String(updates.customer.pincode ?? nextCustomer.pincode ?? '').trim(),
+        country: String(updates.customer.country ?? nextCustomer.country ?? 'India').trim() || 'India',
+      };
+      mergedAddr.phone = mergedAddr.mobile;
+      mergedAddr.address = mergedAddr.house;
+      nextCustomer = mergedAddr;
+      changes.push(`Updated delivery address (${mergedAddr.city}, ${mergedAddr.state} - ${mergedAddr.pincode})`);
+    }
+
+    if (changes.length === 0) {
+      return { success: false, message: 'No changes detected to save.' };
+    }
+
+    // 3. Call authoritative server endpoint first (checks live pre-dispatch status on server)
+    let serverUpdatedOrder: Order | null = null;
+    try {
+      const res = await fetch(`/api/orders/${encodeURIComponent(orderId)}/customer-update`, {
+        method: 'PATCH',
+        headers: getAdminSessionToken() ? buildAdminAuthHeaders(true) : getCustomerAuthHeaders(true),
+        credentials: 'include',
+        body: JSON.stringify({
+          customer: updates.customer ? nextCustomer : undefined,
+          items: updates.items,
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.status === 409 || res.status === 403 || res.status === 401 || res.status === 400) {
+        return {
+          success: false,
+          message: data?.message || 'Unable to update this order.',
+        };
+      }
+      if (res.ok && data?.success && data?.order) {
+        serverUpdatedOrder = data.order as Order;
+      }
+    } catch {
+      // Allow local/Firestore fallback if backend cache doesn't have this order yet
+    }
+
+    const nowIso = new Date().toISOString();
+    const summary = changes.join(' | ');
+    const finalOrder: Order = serverUpdatedOrder || {
+      ...target,
+      accountMobile: target.accountMobile || ownerPhone || actorPhone,
+      customer: nextCustomer,
+      items: nextItems,
+      customerModifiedBeforeDispatch: true,
+      lastCustomerEditAt: nowIso,
+      lastCustomerEditSummary: summary,
+      updatedAt: nowIso,
+      syncVersion: Number(target.syncVersion || 0) + 1,
+      activityLog: [
+        {
+          id: `act-${Date.now()}`,
+          timestamp: nowIso,
+          title: 'Order Updated by Customer (Pre-Dispatch)',
+          description: summary,
+          source: 'customer',
+        },
+        ...(target.activityLog || []),
+      ],
+    };
+
+    // 4. Adjust inventory for any changed size/color (restore old, deduct new) in state + Cloud Firestore
+    if (stockAdjustments.length > 0) {
+      setProducts((prev) =>
+        prev.map((prod) => {
+          const relevant = stockAdjustments.filter((adj) => adj.productId === prod.id);
+          if (relevant.length === 0) return prod;
+
+          const updatedStockBySize = { ...(prod.stockBySize || {}) };
+          const updatedColorOptions = Array.isArray(prod.colorOptions)
+            ? prod.colorOptions.map((c) => ({ ...c, stockBySize: c.stockBySize ? { ...c.stockBySize } : undefined }))
+            : undefined;
+
+          relevant.forEach((adj) => {
+            if (updatedStockBySize[adj.oldSize] !== undefined) {
+              updatedStockBySize[adj.oldSize] = Number(updatedStockBySize[adj.oldSize] || 0) + adj.quantity;
+            }
+            if (updatedStockBySize[adj.newSize] !== undefined) {
+              updatedStockBySize[adj.newSize] = Math.max(0, Number(updatedStockBySize[adj.newSize] || 0) - adj.quantity);
+            }
+            if (updatedColorOptions) {
+              if (adj.oldColor) {
+                const oldIdx = updatedColorOptions.findIndex(
+                  (v) => v.name.toLowerCase() === adj.oldColor!.toLowerCase()
+                );
+                if (oldIdx !== -1 && updatedColorOptions[oldIdx].stockBySize) {
+                  const s = updatedColorOptions[oldIdx].stockBySize!;
+                  s[adj.oldSize] = Number(s[adj.oldSize] || 0) + adj.quantity;
+                }
+              }
+              if (adj.newColor) {
+                const newIdx = updatedColorOptions.findIndex(
+                  (v) => v.name.toLowerCase() === adj.newColor!.toLowerCase()
+                );
+                if (newIdx !== -1 && updatedColorOptions[newIdx].stockBySize) {
+                  const s = updatedColorOptions[newIdx].stockBySize!;
+                  s[adj.newSize] = Math.max(0, Number(s[adj.newSize] || 0) - adj.quantity);
+                }
+              }
+            }
+          });
+
+          return {
+            ...prod,
+            stockBySize: updatedStockBySize,
+            colorOptions: updatedColorOptions,
+          };
+        })
+      );
+
+      // Mirror stock swap atomically in Cloud Firestore
+      runTransaction(db, async (transaction) => {
+        const uniquePids = Array.from(new Set(stockAdjustments.map((a) => a.productId)));
+        const snaps = await Promise.all(uniquePids.map((pid) => transaction.get(doc(db, 'products', pid))));
+        snaps.forEach((snap, idx) => {
+          if (!snap.exists()) return;
+          const pid = uniquePids[idx];
+          const data = snap.data() as Product;
+          const relevant = stockAdjustments.filter((a) => a.productId === pid);
+          const updatedStockBySize = { ...(data.stockBySize || {}) };
+          const updatedColorOptions = Array.isArray(data.colorOptions)
+            ? data.colorOptions.map((c) => ({ ...c, stockBySize: c.stockBySize ? { ...c.stockBySize } : undefined }))
+            : undefined;
+
+          relevant.forEach((adj) => {
+            if (updatedStockBySize[adj.oldSize] !== undefined) {
+              updatedStockBySize[adj.oldSize] = Number(updatedStockBySize[adj.oldSize] || 0) + adj.quantity;
+            }
+            if (updatedStockBySize[adj.newSize] !== undefined) {
+              updatedStockBySize[adj.newSize] = Math.max(0, Number(updatedStockBySize[adj.newSize] || 0) - adj.quantity);
+            }
+            if (updatedColorOptions) {
+              if (adj.oldColor) {
+                const oldIdx = updatedColorOptions.findIndex(
+                  (v) => v.name.toLowerCase() === adj.oldColor!.toLowerCase()
+                );
+                if (oldIdx !== -1 && updatedColorOptions[oldIdx].stockBySize) {
+                  const s = updatedColorOptions[oldIdx].stockBySize!;
+                  s[adj.oldSize] = Number(s[adj.oldSize] || 0) + adj.quantity;
+                }
+              }
+              if (adj.newColor) {
+                const newIdx = updatedColorOptions.findIndex(
+                  (v) => v.name.toLowerCase() === adj.newColor!.toLowerCase()
+                );
+                if (newIdx !== -1 && updatedColorOptions[newIdx].stockBySize) {
+                  const s = updatedColorOptions[newIdx].stockBySize!;
+                  s[adj.newSize] = Math.max(0, Number(s[adj.newSize] || 0) - adj.quantity);
+                }
+              }
+            }
+          });
+
+          const patchPayload: any = { stockBySize: updatedStockBySize };
+          if (updatedColorOptions) patchPayload.colorOptions = updatedColorOptions;
+          transaction.update(doc(db, 'products', pid), patchPayload);
+        });
+      }).catch((err) => {
+        console.debug('Firestore variant stock swap skipped/offline:', err);
+      });
+    }
+
+    // 5. Update state & persist to Cloud Firestore + server cache
+    setOrders((prev) => prev.map((o) => (o.id === orderId ? finalOrder : o)));
+    if (serverUpdatedOrder) {
+      try {
+        const orderDocId = finalOrder.id.replace(/[^a-zA-Z0-9_-]/g, '') || `ord_${Date.now()}`;
+        setDoc(doc(db, 'orders', orderDocId), cleanForFirestore(finalOrder), { merge: true }).catch(() => {});
+      } catch {}
+    } else {
+      persistOrderUpdate(finalOrder);
+    }
+
+    return {
+      success: true,
+      order: finalOrder,
+      message: `Order ${orderId} updated successfully (${summary}).`,
+    };
   };
 
   const submitCustomerReturnRequest = (data: {
@@ -4469,7 +4881,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     // 3. Also persist to optional backend API (/api/products) if running
     fetch('/api/products', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...getAdminAuthHeaders() },
+      credentials: 'include',
       body: JSON.stringify(newProduct),
     }).catch(() => {});
 
@@ -4531,7 +4944,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     // Also persist to optional backend API (/api/products) if running
     fetch(`/api/products/${encodeURIComponent(id)}`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...getAdminAuthHeaders() },
+      credentials: 'include',
       body: JSON.stringify(updatedProd),
     }).catch(() => {});
 
@@ -4586,7 +5000,11 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     });
 
     // 3. Delete from backend API and Firestore & append to system_deletions blacklist in cloud
-    fetch(`/api/products/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {});
+    fetch(`/api/products/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      headers: getAdminAuthHeaders(),
+      credentials: 'include',
+    }).catch(() => {});
     try {
       deleteDoc(doc(db, 'products', id)).catch((err) => {
         console.debug('Firestore product delete doc skipped/offline:', err);
@@ -5114,7 +5532,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const persistOrderUpdate = (updatedOrder: Order) => {
     fetch('/api/orders', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: getAdminSessionToken() ? buildAdminAuthHeaders(true) : getCustomerAuthHeaders(true),
+      credentials: 'include',
       body: JSON.stringify(updatedOrder),
     }).catch(() => {});
     try {
@@ -5295,18 +5714,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       )
     );
 
-    const adminToken =
-      sessionStorage.getItem('redmode_admin_token') ||
-      localStorage.getItem('redmode_admin_token') ||
-      '';
-
     try {
       const response = await fetch('/api/delhivery/create-shipment', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
-        },
+        headers: buildAdminAuthHeaders(true),
         credentials: 'include',
         body: JSON.stringify({
           order: targetOrder,
@@ -5514,11 +5925,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const getAdminAuthHeaders = (): Record<string, string> => {
-    const token =
-      sessionStorage.getItem('redmode_admin_token') ||
-      localStorage.getItem('redmode_admin_token') ||
-      '';
-    return token ? { Authorization: `Bearer ${token}` } : {};
+    return buildAdminAuthHeaders(false);
   };
 
   const refreshOrdersFromServer = async (): Promise<void> => {
@@ -5534,7 +5941,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
    */
   const confirmOrderManually = async (
     orderId: string,
-    note?: string
+    note?: string,
+    confirmationSource: Order['confirmationSource'] = 'Phone Call'
   ): Promise<{ success: boolean; alreadyConfirmed?: boolean; order?: Order; awb?: string; message: string }> => {
     const target = orders.find((o) => o.id === orderId);
     try {
@@ -5547,6 +5955,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         credentials: 'include',
         body: JSON.stringify({
           adminConfirmedCustomerContact: true,
+          confirmationSource: confirmationSource || 'Phone Call',
           note: note?.trim() || '',
         }),
       });
@@ -5565,7 +5974,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         addAuditLog(
           data.alreadyConfirmed
             ? `Manual confirmation skipped — order already confirmed.`
-            : `Order manually confirmed by admin${note ? ` (${note.trim()})` : ''}. Moved to Confirmed${
+            : `Order manually confirmed via ${confirmationSource || 'Phone Call'}${note ? ` (${note.trim()})` : ''}. Moved to Confirmed${
                 data.awb ? ` with real Delhivery AWB #${data.awb}` : ''
               }.`,
           'Order',
@@ -5590,7 +5999,6 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         message: data?.message || `Unable to confirm order ${orderId} (HTTP ${res.status}).`,
       };
     } catch {
-      // Offline / backend unreachable continuity fallback: persist directly to Firestore + trigger AWB
       if (!target) {
         return { success: false, message: `Order ${orderId} not found.` };
       }
@@ -5610,10 +6018,11 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         customerConfirmed: true,
         customerConfirmedAt: nowIso,
         confirmationMethod: 'Manual',
+        confirmationSource: confirmationSource || 'Phone Call',
         confirmedByAdminId: currentAdminUser?.id || 'admin',
         confirmedByAdminName: currentAdminUser?.name || 'Admin',
         codVerificationStatus: 'CONFIRMED',
-        codVerifiedBy: `Manual (${currentAdminUser?.name || 'Admin'})`,
+        codVerifiedBy: `${confirmationSource || 'Phone Call'} (${currentAdminUser?.name || 'Admin'})`,
         needsManualFollowUp: false,
         isExpired: false,
         updatedAt: nowIso,
@@ -5625,7 +6034,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       setOrders((prev) => prev.map((o) => (o.id === orderId ? updatedOrder : o)));
       persistOrderUpdate(updatedOrder);
       addAuditLog(
-        `Order manually confirmed by ${currentAdminUser?.name || 'Admin'}. Moved to Confirmed.`,
+        `Order manually confirmed (${confirmationSource || 'Phone Call'}) by ${currentAdminUser?.name || 'Admin'}. Moved to Confirmed.`,
         'Order',
         orderId,
         target.orderStatus,
@@ -5641,18 +6050,333 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         order: updatedOrder,
         awb,
         message: awb
-          ? `Order ${orderId} manually confirmed with Delhivery AWB #${awb}. Download Shipping Label to move to RTD.`
+          ? `Order ${orderId} manually confirmed with Delhivery AWB #${awb}. Generate label to move to RTD.`
           : `Order ${orderId} manually confirmed.`,
       };
     }
   };
 
   /**
-   * HYBRID ATOMIC CANCELLATION (Shared atomic guard + once-only stock restoration)
+   * ATOMIC BULK CONFIRMATION (Upcoming -> Confirmed, works 100% independently of Meta API)
+   */
+  const confirmOrdersBulk = async (
+    orderIds: string[],
+    note?: string,
+    confirmationSource: Order['confirmationSource'] = 'Phone Call'
+  ) => {
+    const cleanIds = Array.from(new Set(orderIds.filter(Boolean)));
+    if (cleanIds.length === 0) {
+      return {
+        success: false,
+        confirmedCount: 0,
+        alreadyConfirmedCount: 0,
+        awbGeneratedCount: 0,
+        failedCount: 0,
+        message: 'Select at least one order to confirm.',
+      };
+    }
+    try {
+      const res = await fetch('/api/admin/orders/confirm-bulk', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...getAdminAuthHeaders(),
+        },
+        credentials: 'include',
+        body: JSON.stringify({
+          orderIds: cleanIds,
+          confirmationSource: confirmationSource || 'Phone Call',
+          note: note?.trim() || 'Bulk confirmed by Admin',
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data) {
+        const returnedOrders: Order[] = Array.isArray(data.orders) ? data.orders : [];
+        if (returnedOrders.length > 0) {
+          const mapById = new Map(returnedOrders.map((o) => [o.id, o]));
+          setOrders((prev) => prev.map((o) => (mapById.has(o.id) ? { ...o, ...mapById.get(o.id)! } : o)));
+          returnedOrders.forEach((ord) => {
+            const docId = ord.id.replace(/[^a-zA-Z0-9_-]/g, '') || `ord_${Date.now()}`;
+            setDoc(doc(db, 'orders', docId), cleanForFirestore(ord), { merge: true }).catch(() => {});
+          });
+        }
+        return {
+          success: Boolean(data.success),
+          confirmedCount: Number(data.confirmedCount || 0),
+          alreadyConfirmedCount: Number(data.alreadyConfirmedCount || 0),
+          awbGeneratedCount: Number(data.awbGeneratedCount || 0),
+          failedCount: Number(data.failedCount || 0),
+          message: data.message || `Confirmed ${data.confirmedCount || 0} order(s).`,
+        };
+      }
+      return {
+        success: false,
+        confirmedCount: 0,
+        alreadyConfirmedCount: 0,
+        awbGeneratedCount: 0,
+        failedCount: cleanIds.length,
+        message: data?.message || `Bulk confirm failed (HTTP ${res.status}).`,
+      };
+    } catch {
+      let confirmedCount = 0;
+      let failedCount = 0;
+      for (const oid of cleanIds) {
+        const r = await confirmOrderManually(oid, note, confirmationSource);
+        if (r.success && !r.alreadyConfirmed) confirmedCount++;
+        else if (!r.success) failedCount++;
+      }
+      return {
+        success: confirmedCount > 0,
+        confirmedCount,
+        alreadyConfirmedCount: 0,
+        awbGeneratedCount: 0,
+        failedCount,
+        message: `Confirmed ${confirmedCount} order(s)${failedCount > 0 ? `, ${failedCount} failed` : ''}.`,
+      };
+    }
+  };
+
+  /**
+   * ATOMIC SINGLE & BULK SHIPPING LABEL GENERATION -> AUTO-MOVE TO RTD
+   */
+  const generateShippingLabelAndMoveToRtd = async (orderId: string) => {
+    try {
+      const res = await fetch(`/api/admin/orders/${encodeURIComponent(orderId)}/generate-label`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...getAdminAuthHeaders(),
+        },
+        credentials: 'include',
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.success) {
+        const updated: Order | undefined = data.order;
+        if (updated) {
+          setOrders((prev) => prev.map((o) => (o.id === updated.id ? { ...o, ...updated } : o)));
+          const docId = updated.id.replace(/[^a-zA-Z0-9_-]/g, '') || `ord_${Date.now()}`;
+          setDoc(doc(db, 'orders', docId), cleanForFirestore(updated), { merge: true }).catch(() => {});
+        }
+        return {
+          success: true,
+          alreadyLabeled: Boolean(data.alreadyLabeled),
+          order: updated,
+          awb: data.awb || updated?.awb_number,
+          message: data.message || `Label generated for ${orderId} and moved to RTD.`,
+        };
+      }
+      if (data?.order) {
+        setOrders((prev) => prev.map((o) => (o.id === data.order.id ? { ...o, ...data.order } : o)));
+      }
+      return {
+        success: false,
+        order: data?.order,
+        message: data?.message || `Failed to generate label for ${orderId}. Order remains in Confirmed.`,
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        message: err?.message || 'Unable to connect to label generator service.',
+      };
+    }
+  };
+
+  const generateShippingLabelsBulk = async (orderIds: string[]) => {
+    const cleanIds = Array.from(new Set(orderIds.filter(Boolean)));
+    if (cleanIds.length === 0) {
+      return {
+        success: false,
+        generatedCount: 0,
+        alreadyLabeledCount: 0,
+        failedCount: 0,
+        message: 'Select at least one Confirmed order to generate shipping labels.',
+      };
+    }
+    try {
+      const res = await fetch('/api/admin/orders/labels/generate-bulk', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...getAdminAuthHeaders(),
+        },
+        credentials: 'include',
+        body: JSON.stringify({ orderIds: cleanIds }),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data) {
+        const returnedOrders: Order[] = Array.isArray(data.orders) ? data.orders : [];
+        if (returnedOrders.length > 0) {
+          const mapById = new Map(returnedOrders.map((o) => [o.id, o]));
+          setOrders((prev) => prev.map((o) => (mapById.has(o.id) ? { ...o, ...mapById.get(o.id)! } : o)));
+          returnedOrders.forEach((ord) => {
+            const docId = ord.id.replace(/[^a-zA-Z0-9_-]/g, '') || `ord_${Date.now()}`;
+            setDoc(doc(db, 'orders', docId), cleanForFirestore(ord), { merge: true }).catch(() => {});
+          });
+        }
+        return {
+          success: Boolean(data.success),
+          generatedCount: Number(data.generatedCount || 0),
+          alreadyLabeledCount: Number(data.alreadyLabeledCount || 0),
+          failedCount: Number(data.failedCount || 0),
+          results: data.results,
+          message: data.message || `Generated ${data.generatedCount || 0} label(s).`,
+        };
+      }
+      return {
+        success: false,
+        generatedCount: 0,
+        alreadyLabeledCount: 0,
+        failedCount: cleanIds.length,
+        message: data?.message || `Bulk label generation failed (HTTP ${res.status}).`,
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        generatedCount: 0,
+        alreadyLabeledCount: 0,
+        failedCount: cleanIds.length,
+        message: err?.message || 'Bulk label generation network error.',
+      };
+    }
+  };
+
+  const downloadBatchShippingLabels = async (orderIds: string[]) => {
+    const cleanIds = Array.from(new Set(orderIds.filter(Boolean)));
+    if (cleanIds.length === 0) {
+      return { success: false, message: 'No labeled orders selected for download.' };
+    }
+    try {
+      const res = await fetch('/api/admin/orders/labels/download-batch', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...getAdminAuthHeaders(),
+        },
+        credentials: 'include',
+        body: JSON.stringify({ orderIds: cleanIds }),
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => null);
+        return { success: false, message: errData?.message || 'Unable to download batch labels.' };
+      }
+      const blob = await res.blob();
+      const count = Number(res.headers.get('X-Batch-Label-Count') || cleanIds.length);
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `RedMode-Shipping-Labels-${count}.html`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      return {
+        success: true,
+        count,
+        message: `Downloaded ${count} shipping label(s) in one print-ready batch file.`,
+      };
+    } catch (err: any) {
+      return { success: false, message: err?.message || 'Batch label download failed.' };
+    }
+  };
+
+  const updateOrderRtdStatus = async (
+    orderId: string,
+    updates: {
+      packingStatus?: 'Unpacked' | 'Packed';
+      dispatchStatus?: 'Awaiting Pickup Scan' | 'Pickup Scheduled' | 'Handed Over';
+    }
+  ) => {
+    try {
+      const res = await fetch(`/api/admin/orders/${encodeURIComponent(orderId)}/rtd-status`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          ...getAdminAuthHeaders(),
+        },
+        credentials: 'include',
+        body: JSON.stringify(updates),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.success && data.order) {
+        const updated: Order = data.order;
+        setOrders((prev) => prev.map((o) => (o.id === updated.id ? { ...o, ...updated } : o)));
+        const docId = updated.id.replace(/[^a-zA-Z0-9_-]/g, '') || `ord_${Date.now()}`;
+        setDoc(doc(db, 'orders', docId), cleanForFirestore(updated), { merge: true }).catch(() => {});
+        return { success: true, order: updated, message: data.message || 'RTD status updated.' };
+      }
+      return { success: false, message: data?.message || 'Failed to update RTD status.' };
+    } catch (err: any) {
+      return { success: false, message: err?.message || 'Network error updating RTD status.' };
+    }
+  };
+
+  const runOrderLifecycleSync = async () => {
+    try {
+      const res = await fetch('/api/admin/whatsapp/scheduler/run', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...getAdminAuthHeaders(),
+        },
+        credentials: 'include',
+        body: JSON.stringify({}),
+      });
+      const data = await res.json().catch(() => null);
+      await refreshOrdersFromServer();
+      if (res.ok && data?.success) {
+        const r = data.result || {};
+        return {
+          success: true,
+          prepaidAutoConfirmed: Number(r.prepaidAutoConfirmed || 0),
+          codAutoCancelled48h: Number(r.codAutoCancelled48h || 0),
+          message: `Auto-Sync complete: ${r.prepaidAutoConfirmed || 0} Prepaid confirmed (8 AM IST), ${r.codAutoCancelled48h || 0} COD expired (48h).`,
+        };
+      }
+      return { success: false, message: data?.message || 'Auto-Sync could not complete.' };
+    } catch (err: any) {
+      return { success: false, message: err?.message || 'Auto-Sync network error.' };
+    }
+  };
+
+  const runCourierTrackingSync = async () => {
+    try {
+      const res = await fetch('/api/admin/orders/sync-tracking', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...getAdminAuthHeaders(),
+        },
+        credentials: 'include',
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.success) {
+        if (Array.isArray(data.orders) && data.orders.length > 0) {
+          await refreshOrdersFromServer();
+        }
+        const r = data.result || {};
+        return {
+          success: true,
+          checked: Number(r.checked || 0),
+          movedToInTransit: Number(r.movedToInTransit || 0),
+          movedToCompleted: Number(r.movedToCompleted || 0),
+          message: r.skipped
+            ? 'Delhivery API token not configured yet — configure in Logistics settings to enable live scan sync.'
+            : `Synced ${r.checked || 0} AWB(s): ${r.movedToInTransit || 0} moved to In Transit, ${r.movedToCompleted || 0} delivered (Completed).`,
+        };
+      }
+      return { success: false, message: data?.message || 'Courier tracking sync failed.' };
+    } catch (err: any) {
+      return { success: false, message: err?.message || 'Courier tracking sync error.' };
+    }
+  };
+
+  /**
+   * HYBRID ATOMIC CANCELLATION (Shared atomic guard + once-only stock restoration + structured reason category)
    */
   const cancelOrderAtomically = async (
     orderId: string,
-    reason = 'Admin cancelled order'
+    reason = 'Admin cancelled order',
+    cancellationCategory: Order['cancellationCategory'] = 'admin_cancelled'
   ): Promise<{ success: boolean; alreadyCancelled?: boolean; order?: Order; message: string }> => {
     const target = orders.find((o) => o.id === orderId);
     try {
@@ -5663,7 +6387,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           ...getAdminAuthHeaders(),
         },
         credentials: 'include',
-        body: JSON.stringify({ reason }),
+        body: JSON.stringify({ reason, cancellationCategory }),
       });
       const data = await res.json().catch(() => null);
       if (res.ok && data?.success) {
@@ -5938,16 +6662,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const triggerNightConfirmationNow = (orderId: string) => {
-    const adminToken =
-      sessionStorage.getItem('redmode_admin_token') ||
-      localStorage.getItem('redmode_admin_token') ||
-      '';
     fetch(`/api/admin/whatsapp/send-confirmation/${encodeURIComponent(orderId)}`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
-      },
+      headers: buildAdminAuthHeaders(true),
       credentials: 'include',
     })
       .then((r) => r.json())
@@ -6139,18 +6856,11 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const awb = getOrderAwbNumber(order);
     const delhiveryChannel = getActiveDelhiveryChannel();
     const dCfg = settings.delhiverySettings;
-    const adminToken =
-      sessionStorage.getItem('redmode_admin_token') ||
-      localStorage.getItem('redmode_admin_token') ||
-      '';
 
     try {
       const res = await fetch('/api/delhivery/download-label', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
-        },
+        headers: buildAdminAuthHeaders(true),
         credentials: 'include',
         body: JSON.stringify({
           order,
@@ -6507,22 +7217,38 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return { success: false, message: `An admin account with email ${cleanEmail} already exists.` };
     }
 
+    const rawPassword = data.password?.trim() || '';
+    if (rawPassword.length < 8) {
+      return { success: false, message: 'Staff password must be at least 8 characters long.' };
+    }
+
     const newStaff: AdminUser = {
       id: `admin-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
       name: cleanName,
       email: cleanEmail,
       mobile: data.mobile?.trim() || '',
-      password: data.password?.trim() || 'Staff@2026',
       role: cleanRole,
       status: 'active',
       permissions: Array.isArray(data.permissions) ? data.permissions : undefined,
       createdAt: new Date().toISOString(),
     };
 
+    // Persist staff credentials securely on server as salted scrypt hash (never store password in localStorage)
+    fetch('/api/admin/staff-users', {
+      method: 'POST',
+      headers: buildAdminAuthHeaders(true),
+      credentials: 'include',
+      body: JSON.stringify({
+        ...newStaff,
+        password: rawPassword,
+      }),
+    }).catch(() => {});
+
     const updated = [...adminUsers, newStaff];
     setAdminUsers(updated);
     try {
-      localStorage.setItem('redmode_admin_users', JSON.stringify(updated));
+      const safeForStorage = updated.map(({ password: _p, ...rest }) => rest);
+      localStorage.setItem('redmode_admin_users', JSON.stringify(safeForStorage));
     } catch (e) {}
 
     addAuditLog(
@@ -6584,22 +7310,38 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return { success: false, message: 'Invalid role selection.' };
     }
 
+    if (updates.password && updates.password.trim().length > 0 && updates.password.trim().length < 8) {
+      return { success: false, message: 'Staff password must be at least 8 characters long.' };
+    }
+
+    const { password: updatedRawPassword, ...safeUpdates } = updates;
     const updatedUser: AdminUser = {
       ...targetUser,
-      ...updates,
-      name: updates.name ? updates.name.trim() : targetUser.name,
-      email: updates.email ? updates.email.trim().toLowerCase() : targetUser.email,
-      mobile: updates.mobile !== undefined ? updates.mobile.trim() : targetUser.mobile,
+      ...safeUpdates,
+      name: safeUpdates.name ? safeUpdates.name.trim() : targetUser.name,
+      email: safeUpdates.email ? safeUpdates.email.trim().toLowerCase() : targetUser.email,
+      mobile: safeUpdates.mobile !== undefined ? safeUpdates.mobile.trim() : targetUser.mobile,
       permissions:
-        updates.permissions !== undefined ? updates.permissions : targetUser.permissions,
+        safeUpdates.permissions !== undefined ? safeUpdates.permissions : targetUser.permissions,
       updatedAt: new Date().toISOString(),
     };
+
+    fetch(`/api/admin/staff-users/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      headers: buildAdminAuthHeaders(true),
+      credentials: 'include',
+      body: JSON.stringify({
+        ...updatedUser,
+        ...(updatedRawPassword?.trim() ? { password: updatedRawPassword.trim() } : {}),
+      }),
+    }).catch(() => {});
 
     const updatedList = [...adminUsers];
     updatedList[userIndex] = updatedUser;
     setAdminUsers(updatedList);
     try {
-      localStorage.setItem('redmode_admin_users', JSON.stringify(updatedList));
+      const safeForStorage = updatedList.map(({ password: _p, ...rest }) => rest);
+      localStorage.setItem('redmode_admin_users', JSON.stringify(safeForStorage));
     } catch (e) {}
 
     if (currentAdminUser.id === id) {
@@ -6637,9 +7379,17 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       u.id === id ? { ...u, status: newStatus, updatedAt: new Date().toISOString() } : u
     );
 
+    fetch(`/api/admin/staff-users/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      headers: buildAdminAuthHeaders(true),
+      credentials: 'include',
+      body: JSON.stringify({ status: newStatus }),
+    }).catch(() => {});
+
     setAdminUsers(updatedList);
     try {
-      localStorage.setItem('redmode_admin_users', JSON.stringify(updatedList));
+      const safeForStorage = updatedList.map(({ password: _p, ...rest }) => rest);
+      localStorage.setItem('redmode_admin_users', JSON.stringify(safeForStorage));
     } catch (e) {}
 
     if (currentAdminUser.id === id) {
@@ -6678,10 +7428,17 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return { success: false, message: 'Super Admin account cannot be deleted.' };
     }
 
+    fetch(`/api/admin/staff-users/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      headers: buildAdminAuthHeaders(false),
+      credentials: 'include',
+    }).catch(() => {});
+
     const updatedList = adminUsers.filter((u) => u.id !== id);
     setAdminUsers(updatedList);
     try {
-      localStorage.setItem('redmode_admin_users', JSON.stringify(updatedList));
+      const safeForStorage = updatedList.map(({ password: _p, ...rest }) => rest);
+      localStorage.setItem('redmode_admin_users', JSON.stringify(safeForStorage));
     } catch (e) {}
 
     if (currentAdminUser.id === id) {
@@ -8008,118 +8765,50 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const dismissAdminSessionExpired = useCallback(() => {
     setIsAdminSessionExpired(false);
     setAdminSessionExpiredReason(null);
-    try {
-      sessionStorage.removeItem('redmode_admin_expired_pending');
-    } catch {}
+    safeSessionRemove('redmode_admin_expired_pending');
   }, []);
 
+  const clearLocalAdminSessionState = useCallback(() => {
+    clearAdminSessionToken();
+    setIsAdminAuthenticated(false);
+    setAdminSessionWarningSeconds(null);
+    setAdminConnectionError(null);
+    safeSessionRemove('redmode_admin_auth');
+    safeSessionRemove(ADMIN_LAST_ACTIVITY_KEY);
+    safeLocalRemove('redmode_admin_trusted');
+    safeLocalRemove(ADMIN_SESSION_HINT_KEY);
+    safeLocalRemove('redmode_current_admin_user');
+    safeLocalRemove(ADMIN_LAST_ACTIVITY_KEY);
+    const superAdmin =
+      adminUsers.find((u) => u.role === 'Super Admin') || INITIAL_ADMIN_USERS[0];
+    setCurrentAdminUser(superAdmin);
+  }, [adminUsers, ADMIN_LAST_ACTIVITY_KEY, ADMIN_SESSION_HINT_KEY]);
+
   const expireAdminSession = useCallback(
-    (reason: 'inactivity' | 'token_invalidated' = 'inactivity') => {
-      const token =
-        sessionStorage.getItem('redmode_admin_token') ||
-        localStorage.getItem('redmode_admin_token') ||
-        '';
-      if (token) {
+    (
+      reason: AdminSessionExpiredReason = 'inactivity',
+      notifyServerLogout = false
+    ) => {
+      // Only notify /api/admin/logout when client-side inactivity elapsed and server needs revocation.
+      // Never call /api/admin/logout on passive 401/storage events so we don't wipe another valid session.
+      if (notifyServerLogout) {
         fetch('/api/admin/logout', {
           method: 'POST',
-          headers: { Authorization: `Bearer ${token}` },
+          headers: buildAdminAuthHeaders(false),
           credentials: 'include',
         }).catch(() => {});
       }
 
-      setIsAdminAuthenticated(false);
+      clearLocalAdminSessionState();
       setAdminSessionExpiredReason(reason);
       setIsAdminSessionExpired(true);
-
-      try {
-        sessionStorage.removeItem('redmode_admin_auth');
-        sessionStorage.removeItem('redmode_admin_token');
-        sessionStorage.removeItem(ADMIN_LAST_ACTIVITY_KEY);
-        localStorage.removeItem('redmode_admin_trusted');
-        localStorage.removeItem('redmode_admin_token');
-        localStorage.removeItem('redmode_current_admin_user');
-        localStorage.removeItem(ADMIN_LAST_ACTIVITY_KEY);
-      } catch {}
-
-      const superAdmin =
-        adminUsers.find((u) => u.role === 'Super Admin') || INITIAL_ADMIN_USERS[0];
-      setCurrentAdminUser(superAdmin);
     },
-    [adminUsers, ADMIN_LAST_ACTIVITY_KEY]
+    [clearLocalAdminSessionState]
   );
 
-  // Automatic 30-Minute Inactivity Session Timeout & Token Validation Engine
-  useEffect(() => {
-    if (!isAdminAuthenticated) return;
-
-    let inactivityTimerId: ReturnType<typeof setTimeout> | null = null;
-    let lastRecordedMs = Date.now();
-
-    const readLastActivity = (): number => {
-      try {
-        const stored =
-          sessionStorage.getItem(ADMIN_LAST_ACTIVITY_KEY) ||
-          localStorage.getItem(ADMIN_LAST_ACTIVITY_KEY);
-        if (stored) {
-          const parsed = Number(stored);
-          if (!isNaN(parsed) && parsed > 0) return parsed;
-        }
-      } catch {}
-      return lastRecordedMs;
-    };
-
-    const writeLastActivity = (ts: number) => {
-      lastRecordedMs = ts;
-      try {
-        const str = String(ts);
-        sessionStorage.setItem(ADMIN_LAST_ACTIVITY_KEY, str);
-        localStorage.setItem(ADMIN_LAST_ACTIVITY_KEY, str);
-      } catch {}
-    };
-
-    const scheduleTimeoutCheck = () => {
-      if (inactivityTimerId) clearTimeout(inactivityTimerId);
-      const elapsed = Date.now() - readLastActivity();
-      const remaining = Math.max(ADMIN_INACTIVITY_TIMEOUT_MS - elapsed, 0);
-      inactivityTimerId = setTimeout(() => {
-        const currentElapsed = Date.now() - readLastActivity();
-        if (currentElapsed >= ADMIN_INACTIVITY_TIMEOUT_MS) {
-          expireAdminSession('inactivity');
-        } else {
-          scheduleTimeoutCheck();
-        }
-      }, remaining + 50);
-    };
-
-    // Initialize activity timestamp if missing
-    const initialLast = readLastActivity();
-    if (Date.now() - initialLast >= ADMIN_INACTIVITY_TIMEOUT_MS) {
-      expireAdminSession('inactivity');
-      return;
-    }
-    writeLastActivity(Date.now());
-    scheduleTimeoutCheck();
-
-    // Throttled user activity handler (updates timestamp at most once every 5s)
-    const handleUserActivity = () => {
-      const now = Date.now();
-      if (now - readLastActivity() >= ADMIN_INACTIVITY_TIMEOUT_MS) {
-        expireAdminSession('inactivity');
-        return;
-      }
-      if (now - lastRecordedMs >= 5000) {
-        writeLastActivity(now);
-        scheduleTimeoutCheck();
-      }
-    };
-
-    const hydrateAdminIntegrationsFromServer = () => {
-      const token = getAdminAuthToken();
-      fetch('/api/admin/integrations-config', {
-        method: 'GET',
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
-        credentials: 'include',
-      })
+  const hydrateAdminStaffAndIntegrations = useCallback(
+    (role?: string) => {
+      adminFetch('/api/admin/integrations-config', { method: 'GET' })
         .then(async (r) => {
           if (!r.ok) return null;
           const txt = await r.text();
@@ -8130,64 +8819,389 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           if (data?.success && data.config) {
             setSettings((prev) => {
               const merged = mergeIntegrationSettingsPreservingSecrets(prev, data.config);
-              try {
-                localStorage.setItem('redmode_settings', JSON.stringify(merged));
-              } catch {}
+              safeLocalSet('redmode_settings', JSON.stringify(merged));
               return merged;
             });
           }
         })
         .catch(() => {});
-    };
 
-    const verifyServerToken = () => {
-      const token =
-        sessionStorage.getItem('redmode_admin_token') ||
-        localStorage.getItem('redmode_admin_token') ||
-        '';
-      fetch('/api/admin/verify-session', {
-        method: 'GET',
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
-        credentials: 'include',
-      })
-        .then((r) => {
-          if (r.status === 401 || r.status === 403) {
-            expireAdminSession('token_invalidated');
-          }
-        })
-        .catch(() => {});
-    };
-
-    // Verify token and hydrate server-side integration credentials immediately on mount/auth
-    verifyServerToken();
-    hydrateAdminIntegrationsFromServer();
-
-    const intervalId = setInterval(() => {
-      const elapsed = Date.now() - readLastActivity();
-      if (elapsed >= ADMIN_INACTIVITY_TIMEOUT_MS) {
-        expireAdminSession('inactivity');
+      if (role === 'Super Admin') {
+        adminFetch('/api/admin/staff-users', { method: 'GET' })
+          .then((sr) => (sr.ok ? sr.json() : null))
+          .then((sData) => {
+            if (sData?.success && Array.isArray(sData.staffUsers)) {
+              setAdminUsers((prev) => {
+                const superAdmins = prev.filter((u) => u.role === 'Super Admin');
+                const superList = superAdmins.length > 0 ? superAdmins : [INITIAL_ADMIN_USERS[0]];
+                const merged = [...superList, ...sData.staffUsers];
+                safeLocalSet('redmode_admin_users', JSON.stringify(merged));
+                return merged;
+              });
+            }
+          })
+          .catch(() => {});
       }
-    }, 15000);
+    },
+    []
+  );
 
-    const tokenVerifyIntervalId = setInterval(verifyServerToken, 120000);
+  // Authoritative backend session bootstrap (runs on mount / page refresh / browser restart / manual retry)
+  const runAdminSessionBootstrap = useCallback(async () => {
+    const hadSessionHint =
+      safeSessionGet('redmode_admin_auth') === 'true' ||
+      safeLocalGet('redmode_admin_trusted') === 'true' ||
+      safeLocalGet(ADMIN_SESSION_HINT_KEY) === 'true';
 
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
-        const elapsed = Date.now() - readLastActivity();
-        if (elapsed >= ADMIN_INACTIVITY_TIMEOUT_MS) {
-          expireAdminSession('inactivity');
+    setIsAdminAuthChecking(true);
+    setAdminConnectionError(null);
+
+    const maxAttempts = 3;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      // Passive verify first so we don't mistakenly reset inactivity if already expired while browser was closed
+      let res = await verifyAdminSession();
+
+      // If authenticated via cookie without a recent rotation (e.g. fresh reload/restart),
+      // rotate refresh token & mark user active now that the admin explicitly opened the app
+      if (res.status === 'authenticated') {
+        const refreshed = await refreshAdminSession({ active: true });
+        if (refreshed.status === 'authenticated') {
+          res = refreshed;
+        } else if (refreshed.status === 'unauthorized') {
+          res = refreshed;
+        }
+        // If refresh hit transient network error right after verify succeeded, keep verified session!
+      }
+
+      if (res.status === 'authenticated' && res.user) {
+        const authenticatedUser: AdminUser = {
+          ...res.user,
+          status: res.user.status || 'active',
+        };
+        setCurrentAdminUser(authenticatedUser);
+        setAdminSessionMeta(res.session || null);
+        setAdminSessionWarningSeconds(null);
+        setIsAdminSessionExpired(false);
+        setAdminSessionExpiredReason(null);
+        setAdminConnectionError(null);
+        setIsAdminAuthenticated(true);
+        setIsAdminAuthChecking(false);
+
+        const nowStr = String(res.session?.lastActivityAt || Date.now());
+        safeLocalSet('redmode_current_admin_user', JSON.stringify(authenticatedUser));
+        safeSessionSet('redmode_admin_auth', 'true');
+        safeSessionSet(ADMIN_LAST_ACTIVITY_KEY, nowStr);
+        safeLocalSet(ADMIN_LAST_ACTIVITY_KEY, nowStr);
+        safeLocalSet(ADMIN_SESSION_HINT_KEY, 'true');
+        if (res.session?.keepSignedIn) {
+          safeLocalSet('redmode_admin_trusted', 'true');
         } else {
-          verifyServerToken();
+          safeLocalRemove('redmode_admin_trusted');
+        }
+
+        hydrateAdminStaffAndIntegrations(authenticatedUser.role);
+        return;
+      }
+
+      if (res.status === 'unauthorized') {
+        clearLocalAdminSessionState();
+        setIsAdminAuthChecking(false);
+        // Only show "Session Expired" modal if user actually had an active/prior session on this browser
+        if (
+          hadSessionHint &&
+          res.reason &&
+          (res.reason === 'inactivity' ||
+            res.reason === 'absolute_expired' ||
+            res.reason === 'revoked_other_device' ||
+            res.reason === 'account_disabled')
+        ) {
+          setAdminSessionExpiredReason(res.reason);
+          setIsAdminSessionExpired(true);
+        }
+        return;
+      }
+
+      // Transient network error / 5xx during server restart: retry with backoff before giving up
+      if (attempt < maxAttempts - 1) {
+        await new Promise((resolve) => setTimeout(resolve, 1200 * (attempt + 1)));
+      }
+    }
+
+    // All retries hit temporary network failure: NEVER destroy a valid session or show fake Session Expired!
+    setIsAdminAuthChecking(false);
+    if (hadSessionHint) {
+      setAdminConnectionError(
+        'Temporarily unable to reach the admin server. Your session has not been cleared.'
+      );
+    }
+  }, [
+    ADMIN_LAST_ACTIVITY_KEY,
+    ADMIN_SESSION_HINT_KEY,
+    clearLocalAdminSessionState,
+    hydrateAdminStaffAndIntegrations,
+  ]);
+
+  const retryAdminSessionCheck = useCallback(async () => {
+    await runAdminSessionBootstrap();
+  }, [runAdminSessionBootstrap]);
+
+  // Run authoritative session check once on app startup (restores persistent & active sessions cleanly)
+  const hasBootstrappedAdminRef = useRef(false);
+  useEffect(() => {
+    if (hasBootstrappedAdminRef.current) return;
+    hasBootstrappedAdminRef.current = true;
+    const hasHint =
+      safeSessionGet('redmode_admin_auth') === 'true' ||
+      safeLocalGet('redmode_admin_trusted') === 'true' ||
+      safeLocalGet(ADMIN_SESSION_HINT_KEY) === 'true';
+    if (initialNav.view === 'admin' || hasHint) {
+      void runAdminSessionBootstrap();
+    } else {
+      setIsAdminAuthChecking(false);
+    }
+  }, [initialNav.view, ADMIN_SESSION_HINT_KEY, runAdminSessionBootstrap]);
+
+  // Also check server HttpOnly refresh cookie once whenever navigating into /admin while unauthenticated
+  const hasCheckedAdminViewRef = useRef(initialNav.view === 'admin');
+  useEffect(() => {
+    if (activeView !== 'admin') {
+      hasCheckedAdminViewRef.current = false;
+      return;
+    }
+    if (
+      !hasCheckedAdminViewRef.current &&
+      !isAdminAuthenticated &&
+      !isAdminAuthChecking &&
+      !isAdminSessionExpired
+    ) {
+      hasCheckedAdminViewRef.current = true;
+      void runAdminSessionBootstrap();
+    }
+  }, [
+    activeView,
+    isAdminAuthenticated,
+    isAdminAuthChecking,
+    isAdminSessionExpired,
+    runAdminSessionBootstrap,
+  ]);
+
+  // Continue Session button handler (explicitly confirms with backend and extends sliding inactivity window)
+  const continueAdminSession = useCallback(async (): Promise<boolean> => {
+    const res = await refreshAdminSession({ active: true });
+    if (res.status === 'authenticated') {
+      if (res.session) {
+        setAdminSessionMeta(res.session);
+      }
+      const nowStr = String(Date.now());
+      safeSessionSet(ADMIN_LAST_ACTIVITY_KEY, nowStr);
+      safeLocalSet(ADMIN_LAST_ACTIVITY_KEY, nowStr);
+      setAdminSessionWarningSeconds(null);
+      setAdminConnectionError(null);
+      return true;
+    }
+    if (res.status === 'unauthorized') {
+      expireAdminSession(res.reason || 'token_invalidated', false);
+      return false;
+    }
+    // Temporary network error: don't force logout
+    setAdminConnectionError('Temporary network interruption while extending session.');
+    return false;
+  }, [ADMIN_LAST_ACTIVITY_KEY, expireAdminSession]);
+
+  // Cross-tab Remember Username sync (even while logged out on AdminLoginGate)
+  useEffect(() => {
+    const unsubscribe = subscribeAdminAuthChannel((evt) => {
+      if (evt.type === 'remember_username') {
+        setAdminSavedCredentials(evt.preference);
+      }
+    });
+    return unsubscribe;
+  }, []);
+
+  // Active Admin Session Engine: Dynamic Timeout Policy, Proactive Refresh, Pre-Expiry Warning & Multi-Tab Sync
+  const adminSessionMetaRef = useRef<AdminSessionMeta | null>(adminSessionMeta);
+  useEffect(() => {
+    adminSessionMetaRef.current = adminSessionMeta;
+  }, [adminSessionMeta]);
+
+  useEffect(() => {
+    if (!isAdminAuthenticated) {
+      setAdminSessionWarningSeconds(null);
+      return;
+    }
+
+    let lastUserActivityMs = Date.now();
+    let lastBroadcastActivityMs = Date.now();
+    let lastServerSyncMs = Date.now();
+    let checkingExpiry = false;
+
+    const readLastActivity = (): number => {
+      const localVal = Number(safeLocalGet(ADMIN_LAST_ACTIVITY_KEY) || 0);
+      const sessVal = Number(safeSessionGet(ADMIN_LAST_ACTIVITY_KEY) || 0);
+      return Math.max(lastUserActivityMs, isNaN(localVal) ? 0 : localVal, isNaN(sessVal) ? 0 : sessVal);
+    };
+
+    const writeLastActivity = (ts: number, broadcast = true) => {
+      lastUserActivityMs = Math.max(lastUserActivityMs, ts);
+      const str = String(lastUserActivityMs);
+      safeSessionSet(ADMIN_LAST_ACTIVITY_KEY, str);
+      safeLocalSet(ADMIN_LAST_ACTIVITY_KEY, str);
+      if (broadcast && ts - lastBroadcastActivityMs >= 10_000) {
+        lastBroadcastActivityMs = ts;
+        broadcastAdminAuthEvent({ type: 'activity', timestamp: lastUserActivityMs });
+      }
+    };
+
+    writeLastActivity(Date.now(), false);
+
+    const getEffectiveTimeouts = () => {
+      const meta = adminSessionMetaRef.current;
+      const inactivityTimeoutMs = meta?.inactivityTimeoutMs || DEFAULT_NORMAL_INACTIVITY_MS;
+      const absoluteExpiresAt = meta?.absoluteExpiresAt || Date.now() + 8 * 60 * 60 * 1000;
+      const accessTokenExpiresAt = meta?.accessTokenExpiresAt || Date.now() + 15 * 60 * 1000;
+      const warningWindowMs = meta?.warningWindowMs || Math.min(2 * 60 * 1000, Math.floor(inactivityTimeoutMs / 3));
+      return { inactivityTimeoutMs, absoluteExpiresAt, accessTokenExpiresAt, warningWindowMs };
+    };
+
+    const handleUserActivity = () => {
+      const now = Date.now();
+      if (now - lastUserActivityMs >= 5000) {
+        writeLastActivity(now, true);
+        // Clear warning banner automatically if user actively interacted and still within absolute lifetime
+        const { absoluteExpiresAt, warningWindowMs } = getEffectiveTimeouts();
+        if (absoluteExpiresAt - now > warningWindowMs) {
+          setAdminSessionWarningSeconds((prev) => (prev !== null ? null : prev));
         }
       }
     };
 
+    const performProactiveRefresh = async (active: boolean) => {
+      const res = await refreshAdminSession({ active });
+      if (res.status === 'authenticated') {
+        lastServerSyncMs = Date.now();
+        if (res.session) {
+          setAdminSessionMeta(res.session);
+        }
+        setAdminConnectionError(null);
+      } else if (res.status === 'unauthorized') {
+        expireAdminSession(res.reason || 'token_invalidated', false);
+      }
+      // On network_error: stay logged in gracefully; retry on next cycle
+    };
+
+    const performPassiveVerify = async () => {
+      const res = await verifyAdminSession();
+      if (res.status === 'authenticated') {
+        lastServerSyncMs = Date.now();
+        if (res.session) {
+          setAdminSessionMeta(res.session);
+        }
+        setAdminConnectionError(null);
+      } else if (res.status === 'unauthorized') {
+        expireAdminSession(res.reason || 'token_invalidated', false);
+      }
+      // On network_error: do not disrupt active session
+    };
+
+    // Unified heartbeat (runs every 15s; switches to 1s countdown when warning modal is visible)
+    const tickSessionHealth = async () => {
+      if (checkingExpiry) return;
+      const now = Date.now();
+      const { inactivityTimeoutMs, absoluteExpiresAt, accessTokenExpiresAt, warningWindowMs } =
+        getEffectiveTimeouts();
+      const latestActivity = readLastActivity();
+      const inactivityRemaining = latestActivity + inactivityTimeoutMs - now;
+      const absoluteRemaining = absoluteExpiresAt - now;
+      const effectiveRemaining = Math.min(inactivityRemaining, absoluteRemaining);
+
+      // 1. Check if truly expired
+      if (effectiveRemaining <= 0) {
+        checkingExpiry = true;
+        try {
+          const serverCheck = await verifyAdminSession();
+          if (serverCheck.status === 'authenticated' && serverCheck.session) {
+            // Another tab or server activity kept session alive! Sync state instead of false logout.
+            setAdminSessionMeta(serverCheck.session);
+            writeLastActivity(serverCheck.session.lastActivityAt, false);
+            setAdminSessionWarningSeconds(null);
+            return;
+          }
+          if (serverCheck.status === 'unauthorized') {
+            expireAdminSession(serverCheck.reason || (absoluteRemaining <= 0 ? 'absolute_expired' : 'inactivity'), false);
+            return;
+          }
+          // Even if offline, if client inactivity strictly elapsed, expire locally cleanly
+          expireAdminSession(absoluteRemaining <= 0 ? 'absolute_expired' : 'inactivity', true);
+        } finally {
+          checkingExpiry = false;
+        }
+        return;
+      }
+
+      // 2. Pre-expiry warning window
+      if (effectiveRemaining <= warningWindowMs) {
+        setAdminSessionWarningSeconds(Math.ceil(effectiveRemaining / 1000));
+      } else {
+        setAdminSessionWarningSeconds((prev) => (prev !== null ? null : prev));
+      }
+
+      // 3. Proactive access token refresh while user is active (refreshes ~3 min before 15m access token expires)
+      const userRecentlyActive = now - latestActivity < Math.min(inactivityTimeoutMs, 10 * 60 * 1000);
+      const accessTokenNearExpiry = accessTokenExpiresAt - now <= 3 * 60 * 1000;
+      if (userRecentlyActive && accessTokenNearExpiry && now - lastServerSyncMs >= 30_000) {
+        lastServerSyncMs = now;
+        void performProactiveRefresh(true);
+      } else if (now - lastServerSyncMs >= 180_000) {
+        // Periodic passive check (every 3 min) to detect remote revocation without resetting inactivity timer
+        lastServerSyncMs = now;
+        void performPassiveVerify();
+      }
+    };
+
+    const intervalId = setInterval(() => {
+      void tickSessionHealth();
+    }, 10000);
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void tickSessionHealth();
+        const { accessTokenExpiresAt } = getEffectiveTimeouts();
+        if (accessTokenExpiresAt - Date.now() <= 2 * 60 * 1000) {
+          void performProactiveRefresh(true);
+        } else {
+          void performPassiveVerify();
+        }
+      }
+    };
+
+    // Multi-tab coordination via BroadcastChannel + dedicated logout signal (NEVER triggered by redmode_admin_trusted!)
+    const unsubscribeChannel = subscribeAdminAuthChannel((evt) => {
+      if (evt.type === 'activity' && evt.timestamp) {
+        lastUserActivityMs = Math.max(lastUserActivityMs, evt.timestamp);
+        setAdminSessionWarningSeconds(null);
+      } else if (evt.type === 'session_refreshed' && evt.session) {
+        setAdminSessionMeta(evt.session);
+        if (evt.lastActivityAt) {
+          lastUserActivityMs = Math.max(lastUserActivityMs, evt.lastActivityAt);
+        }
+        setAdminSessionWarningSeconds(null);
+      } else if (evt.type === 'logout') {
+        clearLocalAdminSessionState();
+        if (evt.reason && evt.reason !== 'manual') {
+          setAdminSessionExpiredReason(evt.reason);
+          setIsAdminSessionExpired(true);
+        }
+      }
+    });
+
     const handleStorageSync = (e: StorageEvent) => {
-      if (e.key === 'redmode_admin_token' && !e.newValue) {
-        expireAdminSession('token_invalidated');
+      if (e.key === ADMIN_LOGOUT_SIGNAL_KEY && e.newValue) {
+        clearLocalAdminSessionState();
       } else if (e.key === ADMIN_LAST_ACTIVITY_KEY && e.newValue) {
-        lastRecordedMs = Number(e.newValue) || Date.now();
-        scheduleTimeoutCheck();
+        const ts = Number(e.newValue);
+        if (!isNaN(ts) && ts > lastUserActivityMs) {
+          lastUserActivityMs = ts;
+        }
       }
     };
 
@@ -8206,34 +9220,113 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     window.addEventListener('storage', handleStorageSync);
 
     return () => {
-      if (inactivityTimerId) clearTimeout(inactivityTimerId);
       clearInterval(intervalId);
-      clearInterval(tokenVerifyIntervalId);
+      unsubscribeChannel();
       activityEvents.forEach((evt) =>
         window.removeEventListener(evt, handleUserActivity)
       );
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('storage', handleStorageSync);
     };
-  }, [isAdminAuthenticated, expireAdminSession, ADMIN_INACTIVITY_TIMEOUT_MS, ADMIN_LAST_ACTIVITY_KEY]);
+  }, [
+    isAdminAuthenticated,
+    expireAdminSession,
+    clearLocalAdminSessionState,
+    DEFAULT_NORMAL_INACTIVITY_MS,
+    ADMIN_LAST_ACTIVITY_KEY,
+    ADMIN_LOGOUT_SIGNAL_KEY,
+  ]);
 
-  // Admin Authentication Actions (Server-Side Verified Session Token)
+  // Smooth 1-second visual countdown while the pre-expiry warning modal is open
+  useEffect(() => {
+    if (adminSessionWarningSeconds === null || adminSessionWarningSeconds <= 0) return;
+    const timer = setInterval(() => {
+      setAdminSessionWarningSeconds((prev) => (prev !== null && prev > 1 ? prev - 1 : prev));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [adminSessionWarningSeconds !== null]);
+
+  // First-Run Super Admin Initial Password Setup (Atomically locks once claimed on server)
+  const setupInitialAdminPassword = async (
+    passwordInput: string,
+    confirmPasswordInput: string,
+    trustDevice = true
+  ): Promise<{ success: boolean; message: string }> => {
+    try {
+      const res = await fetch('/api/admin/setup-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'RedMode-Client' },
+        credentials: 'include',
+        body: JSON.stringify({
+          password: passwordInput,
+          confirmPassword: confirmPasswordInput,
+          trustDevice,
+          keepSignedIn: trustDevice,
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.success) {
+        return {
+          success: false,
+          message: data?.message || 'Unable to set initial Super Admin password.',
+        };
+      }
+      if (data.token) {
+        setAdminSessionToken(String(data.token));
+      }
+      if (data.session) {
+        setAdminSessionMeta(data.session);
+      }
+      const authenticatedUser: AdminUser = data.user || INITIAL_ADMIN_USERS[0];
+      setCurrentAdminUser(authenticatedUser);
+      const nowStr = String(Date.now());
+      safeLocalSet('redmode_current_admin_user', JSON.stringify(authenticatedUser));
+      safeSessionSet(ADMIN_LAST_ACTIVITY_KEY, nowStr);
+      safeLocalSet(ADMIN_LAST_ACTIVITY_KEY, nowStr);
+      safeSessionRemove('redmode_admin_expired_pending');
+      safeSessionSet('redmode_admin_auth', 'true');
+      safeLocalSet(ADMIN_SESSION_HINT_KEY, 'true');
+      if (trustDevice) {
+        safeLocalSet('redmode_admin_trusted', 'true');
+      } else {
+        safeLocalRemove('redmode_admin_trusted');
+      }
+      setIsAdminSessionExpired(false);
+      setAdminSessionExpiredReason(null);
+      setAdminSessionWarningSeconds(null);
+      setAdminConnectionError(null);
+      setIsAdminAuthChecking(false);
+      setIsAdminAuthenticated(true);
+      hydrateAdminStaffAndIntegrations(authenticatedUser.role);
+      return {
+        success: true,
+        message: data.message || 'Super Admin password configured successfully.',
+      };
+    } catch {
+      return {
+        success: false,
+        message: 'Unable to reach authentication server. Please try again.',
+      };
+    }
+  };
+
+  // Admin Authentication Actions (Short-Lived In-Memory Access Token + Server-Backed HttpOnly Refresh Cookie)
   const adminLogin = async (
     usernameInput: string,
     passwordInput: string,
     saveDevice: boolean,
     trustDevice: boolean
-  ): Promise<{ success: boolean; message: string }> => {
+  ): Promise<{ success: boolean; message: string; needsInitialSetup?: boolean }> => {
     try {
       const res = await fetch('/api/admin/login', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'RedMode-Client' },
         credentials: 'include',
         body: JSON.stringify({
           username: usernameInput,
           password: passwordInput,
           trustDevice,
-          staffUsers: adminUsers.filter((u) => u.role !== 'Super Admin'),
+          keepSignedIn: trustDevice,
         }),
       });
       const data = await res.json().catch(() => null);
@@ -8241,17 +9334,16 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       if (!res.ok || !data?.success) {
         return {
           success: false,
+          needsInitialSetup: Boolean(data?.needsInitialSetup || res.status === 428),
           message: data?.message || 'Invalid username or password. Please verify your credentials and try again.',
         };
       }
 
       if (data.token) {
-        sessionStorage.setItem('redmode_admin_token', data.token);
-        if (trustDevice) {
-          localStorage.setItem('redmode_admin_token', data.token);
-        } else {
-          localStorage.removeItem('redmode_admin_token');
-        }
+        setAdminSessionToken(String(data.token));
+      }
+      if (data.session) {
+        setAdminSessionMeta(data.session);
       }
 
       const authenticatedUser: AdminUser = data.user || {
@@ -8260,49 +9352,44 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       };
 
       setCurrentAdminUser(authenticatedUser);
-      try {
-        localStorage.setItem('redmode_current_admin_user', JSON.stringify(authenticatedUser));
-      } catch (e) {}
+      safeLocalSet('redmode_current_admin_user', JSON.stringify(authenticatedUser));
 
       if (authenticatedUser.role !== 'Super Admin') {
         const updatedList = adminUsers.map((u) => (u.id === authenticatedUser.id ? authenticatedUser : u));
         setAdminUsers(updatedList);
-        try {
-          localStorage.setItem('redmode_admin_users', JSON.stringify(updatedList));
-        } catch (e) {}
+        const safeForStorage = updatedList.map(({ password: _p, ...rest }) => rest);
+        safeLocalSet('redmode_admin_users', JSON.stringify(safeForStorage));
       }
 
       const nowStr = String(Date.now());
-      sessionStorage.setItem(ADMIN_LAST_ACTIVITY_KEY, nowStr);
-      localStorage.setItem(ADMIN_LAST_ACTIVITY_KEY, nowStr);
-      sessionStorage.removeItem('redmode_admin_expired_pending');
-      setIsAdminSessionExpired(false);
-      setAdminSessionExpiredReason(null);
-
-      setIsAdminAuthenticated(true);
-      sessionStorage.setItem('redmode_admin_auth', 'true');
+      safeSessionSet(ADMIN_LAST_ACTIVITY_KEY, nowStr);
+      safeLocalSet(ADMIN_LAST_ACTIVITY_KEY, nowStr);
+      safeSessionRemove('redmode_admin_expired_pending');
+      safeSessionSet('redmode_admin_auth', 'true');
+      safeLocalSet(ADMIN_SESSION_HINT_KEY, 'true');
 
       if (trustDevice) {
-        localStorage.setItem('redmode_admin_trusted', 'true');
+        safeLocalSet('redmode_admin_trusted', 'true');
       } else {
-        localStorage.removeItem('redmode_admin_trusted');
+        safeLocalRemove('redmode_admin_trusted');
       }
 
-      // Never store plaintext password in localStorage
-      if (saveDevice) {
-        const safeCreds = { username: usernameInput, saved: true };
-        localStorage.setItem('redmode_admin_credentials', JSON.stringify(safeCreds));
-        setAdminSavedCredentials(safeCreds);
-      } else {
-        localStorage.removeItem('redmode_admin_credentials');
-        setAdminSavedCredentials({ username: '', saved: false });
-      }
+      // Device-specific Remember Username preference (strictly username only; never password or tokens)
+      setRememberedAdminUsername(usernameInput, saveDevice);
+
+      setIsAdminSessionExpired(false);
+      setAdminSessionExpiredReason(null);
+      setAdminSessionWarningSeconds(null);
+      setAdminConnectionError(null);
+      setIsAdminAuthChecking(false);
+      setIsAdminAuthenticated(true);
+      hydrateAdminStaffAndIntegrations(authenticatedUser.role);
 
       return {
         success: true,
         message: data.message || 'Admin authenticated successfully',
       };
-    } catch (err: any) {
+    } catch {
       return {
         success: false,
         message: 'Unable to reach authentication server. Please check your connection and try again.',
@@ -8314,34 +9401,39 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     try {
       const res = await fetch('/api/admin/login', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'RedMode-Client' },
         credentials: 'include',
         body: JSON.stringify({
           googleEmail: email,
           googleIdToken: idToken,
           trustDevice: true,
-          staffUsers: adminUsers.filter((u) => u.role !== 'Super Admin'),
+          keepSignedIn: true,
         }),
       });
       const data = await res.json().catch(() => null);
       if (res.ok && data?.success) {
         if (data.token) {
-          sessionStorage.setItem('redmode_admin_token', data.token);
-          localStorage.setItem('redmode_admin_token', data.token);
+          setAdminSessionToken(String(data.token));
+        }
+        if (data.session) {
+          setAdminSessionMeta(data.session);
         }
         if (data.user) {
           setCurrentAdminUser(data.user);
-          localStorage.setItem('redmode_current_admin_user', JSON.stringify(data.user));
+          safeLocalSet('redmode_current_admin_user', JSON.stringify(data.user));
         }
         const nowStr = String(Date.now());
-        sessionStorage.setItem(ADMIN_LAST_ACTIVITY_KEY, nowStr);
-        localStorage.setItem(ADMIN_LAST_ACTIVITY_KEY, nowStr);
-        sessionStorage.removeItem('redmode_admin_expired_pending');
+        safeSessionSet(ADMIN_LAST_ACTIVITY_KEY, nowStr);
+        safeLocalSet(ADMIN_LAST_ACTIVITY_KEY, nowStr);
+        safeSessionRemove('redmode_admin_expired_pending');
+        safeSessionSet('redmode_admin_auth', 'true');
+        safeLocalSet(ADMIN_SESSION_HINT_KEY, 'true');
+        safeLocalSet('redmode_admin_trusted', 'true');
         setIsAdminSessionExpired(false);
         setAdminSessionExpiredReason(null);
+        setAdminSessionWarningSeconds(null);
+        setIsAdminAuthChecking(false);
         setIsAdminAuthenticated(true);
-        sessionStorage.setItem('redmode_admin_auth', 'true');
-        localStorage.setItem('redmode_admin_trusted', 'true');
       }
     } catch (err) {
       console.error('Admin Google session exchange failed:', err);
@@ -8349,45 +9441,32 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const adminLogout = () => {
-    const token =
-      sessionStorage.getItem('redmode_admin_token') ||
-      localStorage.getItem('redmode_admin_token') ||
-      '';
     fetch('/api/admin/logout', {
       method: 'POST',
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      headers: buildAdminAuthHeaders(false),
       credentials: 'include',
     }).catch(() => {});
 
-    setIsAdminAuthenticated(false);
+    clearLocalAdminSessionState();
+    setAdminSessionMeta(null);
     setIsAdminSessionExpired(false);
     setAdminSessionExpiredReason(null);
-    sessionStorage.removeItem('redmode_admin_auth');
-    sessionStorage.removeItem('redmode_admin_token');
-    sessionStorage.removeItem(ADMIN_LAST_ACTIVITY_KEY);
-    sessionStorage.removeItem('redmode_admin_expired_pending');
-    localStorage.removeItem('redmode_admin_trusted');
-    localStorage.removeItem('redmode_admin_token');
-    localStorage.removeItem('redmode_current_admin_user');
-    localStorage.removeItem(ADMIN_LAST_ACTIVITY_KEY);
-    const superAdmin =
-      adminUsers.find((u) => u.role === 'Super Admin') || INITIAL_ADMIN_USERS[0];
-    setCurrentAdminUser(superAdmin);
+    safeSessionRemove('redmode_admin_expired_pending');
+
+    // Notify other tabs in this browser of explicit sign-out
+    broadcastAdminAuthEvent({ type: 'logout', reason: 'manual' });
+    safeLocalSet(ADMIN_LOGOUT_SIGNAL_KEY, String(Date.now()));
+    safeLocalRemove(ADMIN_LOGOUT_SIGNAL_KEY);
+
     setActiveView('home');
   };
 
   const updateAdminPassword = (_newPassword: string) => {
-    // Password is now stored and verified exclusively on the backend (/api/admin/change-password).
-    // Strip any legacy plaintext password from localStorage settings or saved credentials.
+    // Password is stored and verified exclusively on the backend (/api/admin/change-password).
     setSettings((prev) => {
       const updated = { ...prev };
       delete (updated as any).adminPassword;
-      localStorage.setItem('redmode_settings', JSON.stringify(updated));
-      return updated;
-    });
-    setAdminSavedCredentials((prev) => {
-      const updated = { username: prev.username, saved: prev.saved };
-      localStorage.setItem('redmode_admin_credentials', JSON.stringify(updated));
+      safeLocalSet('redmode_settings', JSON.stringify(updated));
       return updated;
     });
   };
@@ -8465,6 +9544,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         saveCustomerAddress,
         deleteCustomerAddress,
         cancelCustomerOrder,
+        updateCustomerOrderBeforeDispatch,
         submitCustomerReturnRequest,
         markReviewHelpful,
         addProduct,
@@ -8497,7 +9577,14 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         updateCodVerificationStatus,
         confirmCustomerOrder,
         confirmOrderManually,
+        confirmOrdersBulk,
         cancelOrderAtomically,
+        generateShippingLabelAndMoveToRtd,
+        generateShippingLabelsBulk,
+        downloadBatchShippingLabels,
+        updateOrderRtdStatus,
+        runOrderLifecycleSync,
+        runCourierTrackingSync,
         retryOrderWhatsApp,
         markOrderForFollowUp,
         refreshOrdersFromServer,
@@ -8536,15 +9623,23 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         incrementProductViews,
         // Admin Auth
         isAdminAuthenticated,
+        isAdminAuthChecking,
+        adminConnectionError,
+        retryAdminSessionCheck,
+        adminSessionMeta,
+        adminSessionWarningSeconds,
+        continueAdminSession,
         isAdminSessionExpired,
         adminSessionExpiredReason,
         dismissAdminSessionExpired,
         expireAdminSession,
         adminLogin,
+        setupInitialAdminPassword,
         adminGoogleLogin,
         adminLogout,
         updateAdminPassword,
         adminSavedCredentials,
+        setRememberedAdminUsername,
         // Enterprise REDMODE Operating System Extensions
         inventoryLogs,
         adjustProductStockWithReason,

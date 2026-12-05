@@ -7,6 +7,7 @@ import { OrderPrintModal } from './OrderPrintModal';
 import { WhatsAppOrderModal } from './WhatsAppOrderModal';
 import { WhatsAppCustomerHub } from './WhatsAppCustomerHub';
 import { OrderManagementPanel } from './OrderManagementPanel';
+import { ProductCatalogPanel } from './ProductCatalogPanel';
 import { UniversalLogisticsPanel } from './UniversalLogisticsPanel';
 import { UniversalPaymentPanel } from './UniversalPaymentPanel';
 import { WhatsAppIntegrationPanel } from './WhatsAppIntegrationPanel';
@@ -80,6 +81,7 @@ import {
   Radio,
   Phone,
   PhoneCall,
+  Download,
 } from 'lucide-react';
 import { getOrderBatchStatus, getMetaWhatsAppTemplates } from '../../utils/orderTiming';
 import { AdminLoginGate } from './AdminLoginGate';
@@ -156,11 +158,6 @@ export const AdminPanel: React.FC = () => {
     (permission: AdminPermission): boolean => {
       return hasPermission(currentAdminUser, permission);
     },
-    [currentAdminUser]
-  );
-
-  const effectivePermissions = useMemo(
-    () => getEffectivePermissions(currentAdminUser),
     [currentAdminUser]
   );
   const [catalogExpanded, setCatalogExpanded] = useState(false);
@@ -335,10 +332,69 @@ export const AdminPanel: React.FC = () => {
     getDefaultPermissionsForRole('Listing Admin')
   );
   const [permissionEditorUser, setPermissionEditorUser] = useState<AdminUser | null>(null);
+  const [permissionEditorNameDraft, setPermissionEditorNameDraft] = useState('');
+  const [permissionEditorMobileDraft, setPermissionEditorMobileDraft] = useState('');
   const [permissionEditorDraft, setPermissionEditorDraft] = useState<AdminPermission[]>([]);
   const [permissionEditorRoleDraft, setPermissionEditorRoleDraft] = useState<
     'Listing Admin' | 'Label Admin' | 'Listing + Label Admin'
   >('Listing Admin');
+  const [adminPendingDelete, setAdminPendingDelete] = useState<{ id: string; name: string } | null>(null);
+
+  // Staff Members Filter & Search State
+  const [staffSearchQuery, setStaffSearchQuery] = useState('');
+  const [staffRoleFilter, setStaffRoleFilter] = useState<
+    'all' | 'Super Admin' | 'Listing Admin' | 'Label Admin' | 'Listing + Label Admin'
+  >('all');
+  const [staffStatusFilter, setStaffStatusFilter] = useState<'all' | 'active' | 'disabled'>('all');
+
+  const filteredAdminUsers = useMemo(() => {
+    const q = staffSearchQuery.trim().toLowerCase();
+    return localAdminUsers.filter((admin) => {
+      if (staffRoleFilter !== 'all' && admin.role !== staffRoleFilter) return false;
+      if (staffStatusFilter !== 'all' && admin.status !== staffStatusFilter) return false;
+      if (q) {
+        const nameMatch = (admin.name || '').toLowerCase().includes(q);
+        const emailMatch = (admin.email || '').toLowerCase().includes(q);
+        const phoneMatch = (admin.mobile || '').toLowerCase().includes(q);
+        const roleMatch = (admin.role || '').toLowerCase().includes(q);
+        if (!nameMatch && !emailMatch && !phoneMatch && !roleMatch) return false;
+      }
+      return true;
+    });
+  }, [localAdminUsers, staffSearchQuery, staffRoleFilter, staffStatusFilter]);
+
+  const handleExportStaffCSV = () => {
+    const headers = ['Staff ID', 'Name', 'Email', 'Assigned Role', 'Permissions Count', 'Status', 'Contact'];
+    const escapeCSV = (val: string | number | undefined | null) => {
+      if (val === undefined || val === null) return '""';
+      return `"${String(val).replace(/"/g, '""')}"`;
+    };
+    const rows = filteredAdminUsers.map((admin) => {
+      const perms = getEffectivePermissions(admin);
+      return [
+        escapeCSV(admin.id),
+        escapeCSV(admin.name),
+        escapeCSV(admin.email),
+        escapeCSV(admin.role),
+        escapeCSV(perms.length),
+        escapeCSV(admin.status === 'active' ? 'Active' : 'Inactive'),
+        escapeCSV(admin.mobile || '-'),
+      ].join(',');
+    });
+    const csvContent = [headers.join(','), ...rows].join('\n');
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.setAttribute('href', url);
+    link.setAttribute('download', `REDMODE_staff_members_${new Date().toISOString().slice(0, 10)}.csv`);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+    setAdminMgmtSuccess(`Exported ${filteredAdminUsers.length} staff member record(s) to CSV.`);
+    setTimeout(() => setAdminMgmtSuccess(null), 3500);
+  };
+
   const [formErrors, setFormErrors] = useState<{
     name?: string;
     email?: string;
@@ -370,13 +426,19 @@ export const AdminPanel: React.FC = () => {
   const handleOpenPermissionEditor = (targetAdmin: AdminUser) => {
     if (targetAdmin.role === 'Super Admin') return;
     setPermissionEditorUser(targetAdmin);
+    setPermissionEditorNameDraft(targetAdmin.name || '');
+    setPermissionEditorMobileDraft(targetAdmin.mobile || '');
     setPermissionEditorRoleDraft(targetAdmin.role);
     setPermissionEditorDraft(getEffectivePermissions(targetAdmin));
   };
 
   const handleSavePermissionEditor = () => {
     if (!permissionEditorUser) return;
+    const trimmedName = permissionEditorNameDraft.trim() || permissionEditorUser.name;
+    const trimmedMobile = permissionEditorMobileDraft.trim();
     const res = updateAdminUser(permissionEditorUser.id, {
+      name: trimmedName,
+      mobile: trimmedMobile,
       role: permissionEditorRoleDraft,
       permissions: permissionEditorDraft,
     });
@@ -384,16 +446,22 @@ export const AdminPanel: React.FC = () => {
       setLocalAdminUsers((prev) =>
         prev.map((u) =>
           u.id === permissionEditorUser.id
-            ? { ...u, role: permissionEditorRoleDraft, permissions: permissionEditorDraft }
+            ? {
+                ...u,
+                name: trimmedName,
+                mobile: trimmedMobile || undefined,
+                role: permissionEditorRoleDraft,
+                permissions: permissionEditorDraft,
+              }
             : u
         )
       );
       setAdminMgmtSuccess(
-        `Updated role (${permissionEditorRoleDraft}) and ${permissionEditorDraft.length} granular permissions for ${permissionEditorUser.name}.`
+        `Updated ${trimmedName} (${permissionEditorRoleDraft}, ${permissionEditorDraft.length} permissions).`
       );
       setTimeout(() => setAdminMgmtSuccess(null), 4000);
       logCriticalAdminAction(
-        `Updated granular permissions for '${permissionEditorUser.name}' (${permissionEditorRoleDraft})`,
+        `Updated granular permissions for '${trimmedName}' (${permissionEditorRoleDraft})`,
         'User',
         permissionEditorUser.id,
         {
@@ -460,23 +528,28 @@ export const AdminPanel: React.FC = () => {
   };
 
   const handleDeleteAdminUser = (id: string, name: string) => {
-    if (window.confirm(`Are you sure you want to remove administrator "${name}"?`)) {
-      deleteAdminUser(id);
-      setLocalAdminUsers((prev) => prev.filter((u) => u.id !== id));
-      setAdminMgmtSuccess(`Administrator "${name}" has been removed.`);
-      setTimeout(() => setAdminMgmtSuccess(null), 4000);
+    setAdminPendingDelete({ id, name });
+  };
 
-      logCriticalAdminAction(
-        `Deleted administrator account for '${name}' (ID: ${id})`,
-        'User',
-        id,
-        {
-          oldValue: 'Active Administrator',
-          newValue: 'Deleted Account',
-          metadata: { userId: id, userName: name },
-        }
-      );
-    }
+  const handleConfirmDeleteAdminUser = () => {
+    if (!adminPendingDelete) return;
+    const { id, name } = adminPendingDelete;
+    deleteAdminUser(id);
+    setLocalAdminUsers((prev) => prev.filter((u) => u.id !== id));
+    setAdminMgmtSuccess(`Administrator "${name}" has been removed.`);
+    setTimeout(() => setAdminMgmtSuccess(null), 4000);
+
+    logCriticalAdminAction(
+      `Deleted administrator account for '${name}' (ID: ${id})`,
+      'User',
+      id,
+      {
+        oldValue: 'Active Administrator',
+        newValue: 'Deleted Account',
+        metadata: { userId: id, userName: name },
+      }
+    );
+    setAdminPendingDelete(null);
   };
 
   const handleCreateAdmin = (e: React.FormEvent) => {
@@ -594,11 +667,6 @@ export const AdminPanel: React.FC = () => {
 
   const [catalogCategoryFilter, setCatalogCategoryFilter] = useState<string>('all');
   const [catalogSearch, setCatalogSearch] = useState<string>('');
-  const [catalogViewMode, setCatalogViewMode] = useState<'variants' | 'grouped'>('variants');
-  // Catalog Bulk Selection State (holds selected product IDs)
-  const [selectedCatalogProductIds, setSelectedCatalogProductIds] = useState<string[]>([]);
-  const [showBulkDeleteConfirmModal, setShowBulkDeleteConfirmModal] = useState<boolean>(false);
-  const [productToDelete, setProductToDelete] = useState<Product | null>(null);
 
   // Product Add / Edit Dedicated Page State
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
@@ -1347,9 +1415,6 @@ export const AdminPanel: React.FC = () => {
                               {currentAdminUser.role}
                             </span>
                           )}
-                          <span className="text-[9px] px-1.5 py-0.2 rounded bg-slate-100 text-slate-600 border border-slate-200 font-semibold">
-                            {effectivePermissions.length} Perms
-                          </span>
                         </div>
                       </div>
                     </div>
@@ -2747,1313 +2812,29 @@ export const AdminPanel: React.FC = () => {
           {/* VIEW: CATALOG (Guarded by view_products permission) */}
           {activeTab === 'catalog' && (
             can('view_products') ? (
-              <div className="space-y-6">
-              {/* Header */}
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                <div>
-                  <h2 className="text-lg font-bold text-slate-900">Product Catalog &amp; Inventory</h2>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    Organize listings by category, manage color and size variations, and update live prices
-                  </p>
-                </div>
-                <div className="flex items-center gap-2 self-start sm:self-auto">
-                  <PermissionGuard user={currentAdminUser} permission="manage_categories">
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab('categories-banners')}
-                      className="px-4 py-2.5 bg-white border border-slate-300 text-slate-800 text-xs font-semibold rounded-full hover:border-black hover:bg-slate-50 transition flex items-center gap-2 cursor-pointer shadow-2xs"
-                    >
-                      <Layers className="w-4 h-4 text-[#E52229]" />
-                      <span>Categories &amp; Banners</span>
-                    </button>
-                  </PermissionGuard>
-                  <PermissionGuard user={currentAdminUser} permission="add_product">
-                    <button
-                      type="button"
-                      onClick={handleOpenAddProduct}
-                      className="px-4 py-2.5 bg-black text-white text-xs font-semibold rounded-full hover:bg-slate-800 transition flex items-center gap-2 cursor-pointer shadow-sm"
-                    >
-                      <Plus className="w-4 h-4" />
-                      <span>Add Product</span>
-                    </button>
-                  </PermissionGuard>
-                </div>
-              </div>
-
-              {/* Listing Admin / Listing + Label Admin Activity Monitor */}
-              {(currentAdminUser.role === 'Listing Admin' || currentAdminUser.role === 'Listing + Label Admin') && (
-                <StaffActivityMonitor
-                  mode="role_dashboard"
-                  targetRole="Listing + Label Admin"
-                  title={`${currentAdminUser.role} — Catalog Activity Monitor`}
-                />
-              )}
-
-              {/* Category Pills, View Mode & Search Toolbar */}
-              <div className="space-y-3 bg-white p-3.5 rounded-2xl border border-slate-200/80 shadow-2xs">
-                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-                  {/* Category Pills */}
-                  <div className="flex items-center gap-1.5 overflow-x-auto pb-1 lg:pb-0 scrollbar-none">
-                    <button
-                      type="button"
-                      onClick={() => setCatalogCategoryFilter('all')}
-                      className={`px-3 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap transition cursor-pointer ${
-                        catalogCategoryFilter === 'all'
-                          ? 'bg-slate-900 text-white shadow-xs'
-                          : 'bg-slate-50 text-slate-600 hover:bg-slate-100'
-                      }`}
-                    >
-                      All Categories ({products.length})
-                    </button>
-
-                    {categories.map((cat) => {
-                      const count = products.filter(
-                        (p) =>
-                          p.category.toLowerCase().includes(cat.name.toLowerCase()) ||
-                          p.category.toLowerCase() === cat.slug.toLowerCase()
-                      ).length;
-
-                      return (
-                        <button
-                          key={cat.id}
-                          type="button"
-                          onClick={() => setCatalogCategoryFilter(cat.name.toLowerCase())}
-                          className={`px-3 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap transition cursor-pointer flex items-center gap-1.5 ${
-                            catalogCategoryFilter === cat.name.toLowerCase()
-                              ? 'bg-slate-900 text-white shadow-xs'
-                              : 'bg-slate-50 text-slate-600 hover:bg-slate-100'
-                          }`}
-                        >
-                          <span>{cat.name}</span>
-                          <span
-                            className={`text-[10px] px-1.5 py-0.2 rounded-full ${
-                              catalogCategoryFilter === cat.name.toLowerCase()
-                                ? 'bg-white/20 text-white'
-                                : 'bg-slate-200 text-slate-600'
-                            }`}
-                          >
-                            {count}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-
-                  {/* Right Controls: View Switcher + Search */}
-                  <div className="flex items-center gap-2.5 shrink-0">
-                    {/* View Switcher: Color-wise vs Grouped */}
-                    <div className="flex items-center bg-slate-100/90 p-0.5 rounded-xl border border-slate-200/80 text-xs">
-                      <button
-                        type="button"
-                        onClick={() => setCatalogViewMode('variants')}
-                        className={`px-2.5 py-1.5 rounded-lg font-semibold transition cursor-pointer flex items-center gap-1.5 ${
-                          catalogViewMode === 'variants'
-                            ? 'bg-white text-slate-900 shadow-xs'
-                            : 'text-slate-500 hover:text-slate-900'
-                        }`}
-                        title="Display every color variation as a separate list item with its own photo, stock, price, and SKU"
-                      >
-                        <Palette className="w-3.5 h-3.5 text-indigo-600" />
-                        <span>Color-Wise List</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setCatalogViewMode('grouped')}
-                        className={`px-2.5 py-1.5 rounded-lg font-semibold transition cursor-pointer flex items-center gap-1.5 ${
-                          catalogViewMode === 'grouped'
-                            ? 'bg-white text-slate-900 shadow-xs'
-                            : 'text-slate-500 hover:text-slate-900'
-                        }`}
-                        title="Group all colors under parent style"
-                      >
-                        <Layers className="w-3.5 h-3.5 text-slate-500" />
-                        <span>Grouped Styles</span>
-                      </button>
-                    </div>
-
-                    {/* Filter / Search within catalog */}
-                    <div className="relative w-full sm:w-56">
-                      <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                      <input
-                        type="text"
-                        placeholder="Search name, color, SKU..."
-                        value={catalogSearch}
-                        onChange={(e) => setCatalogSearch(e.target.value)}
-                        className="w-full bg-slate-50 hover:bg-white focus:bg-white text-xs text-slate-800 pl-8 pr-3 py-1.5 rounded-xl border border-slate-200 outline-none transition"
-                      />
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              {/* Products Table with Category & Color Variations */}
-              {(() => {
-                const filteredProducts = products.filter((p) => {
-                  if (catalogCategoryFilter !== 'all') {
-                    const matchCategory =
-                      p.category.toLowerCase().includes(catalogCategoryFilter) ||
-                      (catalogCategoryFilter === 'trouser' &&
-                        (p.category.toLowerCase().includes('trouser') ||
-                          p.category.toLowerCase().includes('bottom')));
-                    if (!matchCategory) return false;
-                  }
-                  if (catalogSearch.trim()) {
-                    const q = catalogSearch.toLowerCase();
-                    const matchSearch =
-                      p.name.toLowerCase().includes(q) ||
-                      (p.sku && p.sku.toLowerCase().includes(q)) ||
-                      (p.color && p.color.toLowerCase().includes(q)) ||
-                      (p.colorOptions &&
-                        p.colorOptions.some((co) => co.name.toLowerCase().includes(q)));
-                    if (!matchSearch) return false;
-                  }
-                  return true;
-                });
-
-                if (filteredProducts.length === 0) {
-                  return (
-                    <div className="p-12 text-center border border-slate-200/80 rounded-2xl bg-white shadow-2xs space-y-3">
-                      <Layers className="w-8 h-8 text-slate-300 mx-auto" />
-                      <p className="font-semibold text-slate-800 text-sm">No products found in this category</p>
-                      <p className="text-xs text-slate-400 max-w-sm mx-auto">
-                        Add your first product to this category or adjust your search keywords.
-                      </p>
-                      <button
-                        type="button"
-                        onClick={handleOpenAddProduct}
-                        className="px-4 py-2 bg-black text-white text-xs font-semibold rounded-full hover:bg-slate-800 transition inline-flex items-center gap-1.5 cursor-pointer shadow-xs"
-                      >
-                        <Plus className="w-3.5 h-3.5" />
-                        <span>Add Product</span>
-                      </button>
-                    </div>
-                  );
-                }
-
-                // If in Color-Wise Variant View:
-                if (catalogViewMode === 'variants') {
-                  // Flatten all color variants so each color is its own row:
-                  // Blue kurti, Black kurti, White kurti, etc.
-                  const allVariants = filteredProducts.flatMap((p) => {
-                    if (p.colorOptions && p.colorOptions.length > 0) {
-                      return p.colorOptions.map((col, idx) => ({
-                        product: p,
-                        colorIndex: idx,
-                        colorName: col.name,
-                        colorHex: col.hex || '#18181b',
-                        image: col.image || col.images?.[0] || p.mainImage,
-                        galleryCount: col.images?.length || 1,
-                        sku: col.sku || (p.sku ? `${p.sku}-${col.name.slice(0, 3).toUpperCase()}` : `${p.id}-${col.name}`),
-                        price: col.price ?? p.price,
-                        mrp: col.mrp ?? p.mrp,
-                        stockBySize: col.stockBySize || p.stockBySize || {},
-                        sizes: col.sizes || p.sizes || ['S', 'M', 'L', 'XL'],
-                        isFirstVariant: idx === 0,
-                        isLastVariant: idx === p.colorOptions!.length - 1,
-                        totalVariants: p.colorOptions!.length,
-                      }));
-                    }
-                    return [
-                      {
-                        product: p,
-                        colorIndex: 0,
-                        colorName: p.color || 'Standard',
-                        colorHex: '#18181b',
-                        image: p.mainImage,
-                        galleryCount: p.images?.length || 1,
-                        sku: p.sku || p.id,
-                        price: p.price,
-                        mrp: p.mrp,
-                        stockBySize: p.stockBySize || {},
-                        sizes: p.sizes || ['S', 'M', 'L', 'XL'],
-                        isFirstVariant: true,
-                        isLastVariant: true,
-                        totalVariants: 1,
-                      },
-                    ];
-                  });
-
-                  // Additional client filter for search query across variant color names or SKUs
-                  const displayedVariants = catalogSearch.trim()
-                    ? allVariants.filter((v) => {
-                        const q = catalogSearch.toLowerCase();
-                        return (
-                          v.product.name.toLowerCase().includes(q) ||
-                          v.colorName.toLowerCase().includes(q) ||
-                          v.sku.toLowerCase().includes(q) ||
-                          v.product.category.toLowerCase().includes(q)
-                        );
-                      })
-                    : allVariants;
-
-                  const allDisplayedProductIds = Array.from(new Set(displayedVariants.map((v) => v.product.id)));
-                  const isAllSelected =
-                    allDisplayedProductIds.length > 0 &&
-                    allDisplayedProductIds.every((id) => selectedCatalogProductIds.includes(id));
-
-                  const handleSelectAllDisplayed = () => {
-                    setSelectedCatalogProductIds((prev) =>
-                      Array.from(new Set([...prev, ...allDisplayedProductIds]))
-                    );
-                  };
-
-                  const handleDeselectAllDisplayed = () => {
-                    setSelectedCatalogProductIds([]);
-                  };
-
-                  const toggleSelectAll = () => {
-                    if (isAllSelected) {
-                      setSelectedCatalogProductIds((prev) =>
-                        prev.filter((id) => !allDisplayedProductIds.includes(id))
-                      );
-                    } else {
-                      handleSelectAllDisplayed();
-                    }
-                  };
-
-                  const handleBulkDelete = () => {
-                    if (selectedCatalogProductIds.length === 0) return;
-                    setShowBulkDeleteConfirmModal(true);
-                  };
-
-                  const handleBulkActivate = () => {
-                    if (selectedCatalogProductIds.length === 0) return;
-                    selectedCatalogProductIds.forEach((id) => {
-                      updateProduct(id, { published: true, inactiveRowKeys: [] });
-                    });
-                    setOrderActionFeedback({
-                      id: `bulk_act_${Date.now()}`,
-                      message: `Activated ${selectedCatalogProductIds.length} selected product${selectedCatalogProductIds.length === 1 ? '' : 's'}.`,
-                      type: 'success',
-                    });
-                    setTimeout(() => setOrderActionFeedback(null), 3500);
-                  };
-
-                  const handleBulkDeactivate = () => {
-                    if (selectedCatalogProductIds.length === 0) return;
-                    selectedCatalogProductIds.forEach((id) => {
-                      updateProduct(id, { published: false });
-                    });
-                    setOrderActionFeedback({
-                      id: `bulk_deact_${Date.now()}`,
-                      message: `Deactivated ${selectedCatalogProductIds.length} selected product${selectedCatalogProductIds.length === 1 ? '' : 's'}.`,
-                      type: 'success',
-                    });
-                    setTimeout(() => setOrderActionFeedback(null), 3500);
-                  };
-
-                  const handleBulkTag = (tagKey: 'isNewLaunch' | 'isBestseller' | 'isFestive', value: boolean) => {
-                    selectedCatalogProductIds.forEach((id) => {
-                      if (tagKey === 'isNewLaunch') {
-                        updateProduct(id, { isNewLaunch: value, isNewArrival: value });
-                      } else {
-                        updateProduct(id, { [tagKey]: value });
-                      }
-                    });
-                  };
-
-                  const handleBulkChangeCategory = (newCat: string) => {
-                    selectedCatalogProductIds.forEach((id) => {
-                      updateProduct(id, { category: newCat });
-                    });
-                    setSelectedCatalogProductIds([]);
-                  };
-
-                  return (
-                    <div className="border border-slate-200/80 rounded-2xl overflow-hidden bg-white shadow-2xs">
-                      {/* Bulk Selection Actions Bar when items are selected */}
-                      {selectedCatalogProductIds.length > 0 ? (
-                        <div className="px-4 py-3 bg-slate-900 text-white flex items-center justify-between flex-wrap gap-3 text-xs border-b border-slate-800">
-                          <div className="flex items-center gap-3 flex-wrap">
-                            <span className="inline-flex items-center gap-2 font-bold text-white bg-slate-800 px-3 py-1 rounded-lg border border-slate-700">
-                              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-                              <span>
-                                Selected: {selectedCatalogProductIds.length}{' '}
-                                {selectedCatalogProductIds.length === 1 ? 'Product' : 'Products'}
-                              </span>
-                            </span>
-                            <button
-                              type="button"
-                              onClick={handleSelectAllDisplayed}
-                              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 hover:text-white text-[11px] font-semibold border border-slate-700 transition cursor-pointer"
-                            >
-                              Select All ({allDisplayedProductIds.length})
-                            </button>
-                            <button
-                              type="button"
-                              onClick={handleDeselectAllDisplayed}
-                              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 hover:text-white text-[11px] font-semibold border border-slate-700 transition cursor-pointer"
-                            >
-                              Deselect All
-                            </button>
-                          </div>
-
-                          <div className="flex items-center gap-2 flex-wrap">
-                            {/* Activate / Deactivate Selected */}
-                            <button
-                              type="button"
-                              onClick={handleBulkActivate}
-                              className="px-3 py-1 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold rounded-lg transition cursor-pointer flex items-center gap-1.5 shadow-2xs"
-                              title="Activate selected products in store"
-                            >
-                              <Check className="w-3.5 h-3.5" />
-                              <span>Activate Selected</span>
-                            </button>
-
-                            <button
-                              type="button"
-                              onClick={handleBulkDeactivate}
-                              className="px-3 py-1 bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold rounded-lg transition cursor-pointer flex items-center gap-1.5 shadow-2xs"
-                              title="Deactivate selected products in store"
-                            >
-                              <span>Deactivate Selected</span>
-                            </button>
-
-                            {/* Category Assign Dropdown */}
-                            <div className="flex items-center gap-1.5 bg-slate-800 px-2.5 py-1 rounded-lg border border-slate-700">
-                              <span className="text-[10px] text-slate-400 font-medium">Move to:</span>
-                              <select
-                                onChange={(e) => {
-                                  if (e.target.value) {
-                                    handleBulkChangeCategory(e.target.value);
-                                    e.target.value = '';
-                                  }
-                                }}
-                                defaultValue=""
-                                className="bg-transparent text-white text-xs font-semibold outline-none cursor-pointer"
-                              >
-                                <option value="" disabled className="bg-slate-900 text-white">Select Category...</option>
-                                {categories.map((c) => (
-                                  <option key={c.id} value={c.name} className="bg-slate-900 text-white">{c.name}</option>
-                                ))}
-                              </select>
-                            </div>
-
-                            {/* Quick Bulk Tag Controls */}
-                            <button
-                              type="button"
-                              onClick={() => handleBulkTag('isNewLaunch', true)}
-                              className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-white text-xs font-semibold rounded-lg transition cursor-pointer flex items-center gap-1 border border-slate-700"
-                              title="Mark selected products as New Launch"
-                            >
-                              <span>✨ Launch</span>
-                            </button>
-
-                            <button
-                              type="button"
-                              onClick={() => handleBulkTag('isBestseller', true)}
-                              className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-white text-xs font-semibold rounded-lg transition cursor-pointer flex items-center gap-1 border border-slate-700"
-                              title="Mark selected products as Bestseller"
-                            >
-                              <span>🔥 Best</span>
-                            </button>
-
-                            {/* Bulk Delete Button (Strictly requires delete_product permission) */}
-                            {can('delete_product') && (
-                              <button
-                                type="button"
-                                onClick={handleBulkDelete}
-                                className="px-3 py-1 bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold rounded-lg transition cursor-pointer flex items-center gap-1.5 shadow-xs"
-                                title="Delete selected products permanently from store"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                                <span>Delete Selected</span>
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      ) : (
-                        <div className="px-4 py-3 bg-slate-50/70 border-b border-slate-100 flex items-center justify-between text-xs text-slate-500 flex-wrap gap-2">
-                          <div className="flex items-center gap-2">
-                            <span className="font-semibold text-slate-800">
-                              Showing {displayedVariants.length} Color Variation Listings
-                            </span>
-                            <span className="text-slate-400">across {filteredProducts.length} styles</span>
-                          </div>
-                          <div className="flex items-center gap-3">
-                            <button
-                              type="button"
-                              onClick={toggleSelectAll}
-                              className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 hover:border-slate-300 text-xs font-semibold text-slate-700 hover:text-black cursor-pointer flex items-center gap-1.5 shadow-2xs"
-                            >
-                              <CheckSquare className="w-3.5 h-3.5 text-slate-600" />
-                              <span>Select All ({allDisplayedProductIds.length})</span>
-                            </button>
-                            <span className="text-[11px] text-slate-400 hidden sm:inline">
-                              Each color has independent photo, SKU, stock &amp; price
-                            </span>
-                          </div>
-                        </div>
-                      )}
-
-                      <div className="overflow-x-auto">
-                        <table className="w-full text-left text-xs min-w-[760px]">
-                          <thead className="bg-slate-50/90 border-b border-slate-100 text-slate-500 font-semibold uppercase text-[11px] tracking-wider">
-                            <tr>
-                              <th className="py-3.5 px-3.5 w-12 text-center">
-                                <div className="flex items-center justify-center">
-                                  <input
-                                    type="checkbox"
-                                    checked={isAllSelected}
-                                    onChange={toggleSelectAll}
-                                    className="w-4 h-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900 cursor-pointer accent-slate-900"
-                                    title={isAllSelected ? "Deselect All" : "Select All Products"}
-                                  />
-                                </div>
-                              </th>
-                              <th className="py-3.5 px-4">Product &amp; Color Listing</th>
-                              <th className="py-3.5 px-4">Category</th>
-                              <th className="py-3.5 px-4">Color Swatch</th>
-                              <th className="py-3.5 px-4">Variant SKU</th>
-                              <th className="py-3.5 px-4">Price / MRP</th>
-                              <th className="py-3.5 px-4">Stock &amp; Sizes</th>
-                              <th className="py-3.5 px-4 text-right">Actions</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-slate-100 text-slate-800">
-                            {displayedVariants.map((v, i) => {
-                              const stock = Object.values(v.stockBySize).reduce<number>(
-                                (a, b) => a + (Number(b) || 0),
-                                0
-                              );
-                              const isSelected = selectedCatalogProductIds.includes(v.product.id);
-                              const isPublished = v.product.published !== false;
-
-                              return (
-                                <tr
-                                  key={`${v.product.id}-${v.colorName}-${i}`}
-                                  className={`hover:bg-slate-50/70 transition group ${
-                                    isSelected
-                                      ? 'bg-rose-50/30 font-medium'
-                                      : !isPublished
-                                      ? 'opacity-60 bg-slate-50/40'
-                                      : v.totalVariants > 1 && !v.isFirstVariant
-                                      ? 'bg-slate-50/20'
-                                      : ''
-                                  }`}
-                                >
-                                  {/* Checkbox Single Select */}
-                                  <td className="py-3.5 px-3.5 w-12 text-center" onClick={(e) => e.stopPropagation()}>
-                                    <div className="flex items-center justify-center">
-                                      <input
-                                        type="checkbox"
-                                        checked={isSelected}
-                                        onChange={() => {
-                                          setSelectedCatalogProductIds((prev) =>
-                                            prev.includes(v.product.id)
-                                              ? prev.filter((id) => id !== v.product.id)
-                                              : [...prev, v.product.id]
-                                          );
-                                        }}
-                                        className="w-4 h-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900 cursor-pointer accent-slate-900"
-                                        title={`Select ${v.product.name}`}
-                                      />
-                                    </div>
-                                  </td>
-
-                                  {/* Photo & Name */}
-                                  <td className="py-3.5 px-4">
-                                    <div className="flex items-center gap-3">
-                                      {/* Variant Specific Photo */}
-                                      <div className="relative shrink-0">
-                                        <img
-                                          src={v.image}
-                                          alt={`${v.product.name} - ${v.colorName}`}
-                                          className="w-12 h-16 rounded-xl object-cover border border-slate-200/90 shadow-2xs bg-slate-100"
-                                          onError={(e) => {
-                                            (e.target as HTMLImageElement).src =
-                                              'https://images.unsplash.com/photo-1617627143750-d86bc21e42bb?auto=format&fit=crop&w=400&q=80';
-                                          }}
-                                        />
-                                        {/* Color dot badge on thumbnail */}
-                                        <div
-                                          className="absolute -bottom-1 -right-1 w-4 h-4 rounded-full border-2 border-white shadow-2xs"
-                                          style={{ backgroundColor: v.colorHex }}
-                                          title={`Color: ${v.colorName}`}
-                                        />
-                                      </div>
-
-                                      <div className="min-w-0 max-w-[240px]">
-                                        <div className="flex items-center gap-1.5 flex-wrap">
-                                          <p className="font-semibold text-slate-900 truncate">
-                                            {v.product.name}
-                                          </p>
-                                          <button
-                                            type="button"
-                                            onClick={(e) => {
-                                              e.stopPropagation();
-                                              updateProduct(v.product.id, { published: !isPublished });
-                                            }}
-                                            className={`text-[9px] font-bold px-1.5 py-0.5 rounded border cursor-pointer transition ${
-                                              isPublished
-                                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                                                : 'bg-slate-100 text-slate-500 border-slate-200'
-                                            }`}
-                                            title="Click to toggle Active / Inactive status"
-                                          >
-                                            {isPublished ? 'Active' : 'Inactive'}
-                                          </button>
-                                        </div>
-
-                                        {/* Color Variant Highlight Tag */}
-                                        <div className="flex items-center gap-1.5 mt-1">
-                                          <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-white border border-slate-200 font-bold text-slate-800 text-[11px] shadow-2xs">
-                                            <span
-                                              className="w-2.5 h-2.5 rounded-full border border-black/20 shrink-0"
-                                              style={{ backgroundColor: v.colorHex }}
-                                            />
-                                            <span>{v.colorName}</span>
-                                          </span>
-
-                                          {v.totalVariants > 1 && (
-                                            <span className="text-[10px] text-slate-400 font-medium">
-                                              ({v.colorIndex + 1}/{v.totalVariants})
-                                            </span>
-                                          )}
-
-                                          {/* Quick Mark Launch / Bestseller / Festive / OfferTag */}
-                                          <div className="flex items-center gap-1 flex-wrap mt-1">
-                                            <button
-                                              type="button"
-                                              onClick={(e) => {
-                                                e.stopPropagation();
-                                                const next = !(v.product.isNewLaunch || v.product.isNewArrival);
-                                                updateProduct(v.product.id, { isNewLaunch: next, isNewArrival: next });
-                                              }}
-                                              className={`text-[9px] font-bold px-1.5 py-0.5 rounded cursor-pointer transition ${
-                                                v.product.isNewLaunch || v.product.isNewArrival
-                                                  ? 'bg-rose-100 text-rose-800 border border-rose-300 shadow-3xs'
-                                                  : 'bg-slate-100 text-slate-400 hover:text-slate-700'
-                                              }`}
-                                              title="1-Click toggle New Launch tag"
-                                            >
-                                              ✨ Launch
-                                            </button>
-
-                                            <button
-                                              type="button"
-                                              onClick={(e) => {
-                                                e.stopPropagation();
-                                                const next = !v.product.isBestseller;
-                                                updateProduct(v.product.id, { isBestseller: next });
-                                              }}
-                                              className={`text-[9px] font-bold px-1.5 py-0.5 rounded cursor-pointer transition ${
-                                                v.product.isBestseller
-                                                  ? 'bg-zinc-900 text-white shadow-3xs'
-                                                  : 'bg-slate-100 text-slate-400 hover:text-slate-700'
-                                              }`}
-                                              title="1-Click toggle Bestseller tag"
-                                            >
-                                              🔥 Best
-                                            </button>
-
-                                            <button
-                                              type="button"
-                                              onClick={(e) => {
-                                                e.stopPropagation();
-                                                const next = !v.product.isFestive;
-                                                updateProduct(v.product.id, { isFestive: next });
-                                              }}
-                                              className={`text-[9px] font-bold px-1.5 py-0.5 rounded cursor-pointer transition ${
-                                                v.product.isFestive
-                                                  ? 'bg-amber-100 text-amber-900 border border-amber-300 shadow-3xs'
-                                                  : 'bg-slate-100 text-slate-400 hover:text-slate-700'
-                                              }`}
-                                              title="1-Click toggle Festive tag"
-                                            >
-                                              🪔 Festive
-                                            </button>
-
-                                            {v.product.offerTag && (
-                                              <span className="text-[9px] font-bold bg-amber-100 text-amber-800 px-1.5 py-0.5 rounded">
-                                                {v.product.offerTag}
-                                              </span>
-                                            )}
-                                          </div>
-                                        </div>
-
-                                        <p className="text-[10px] text-slate-400 font-mono mt-0.5">
-                                          Parent Style: {v.product.sku || v.product.id}
-                                        </p>
-                                      </div>
-                                    </div>
-                                  </td>
-
-                                  {/* Category */}
-                                  <td className="py-3.5 px-4">
-                                    <span className="inline-block px-2.5 py-1 rounded-md bg-slate-100 text-slate-700 font-semibold text-[11px]">
-                                      {v.product.category}
-                                    </span>
-                                    {v.product.subcategory && (
-                                      <p className="text-[10px] text-slate-400 mt-1">{v.product.subcategory}</p>
-                                    )}
-                                  </td>
-
-                                  {/* Color Swatch & Sibling Color Options */}
-                                  <td className="py-3.5 px-4">
-                                    <div className="space-y-1">
-                                      <div className="flex items-center gap-2">
-                                        <div
-                                          className="w-5 h-5 rounded-full border-2 border-white ring-1 ring-slate-200 shadow-2xs shrink-0"
-                                          style={{ backgroundColor: v.colorHex }}
-                                        />
-                                        <div>
-                                          <p className="font-bold text-slate-800 text-xs">{v.colorName}</p>
-                                          <p className="text-[10px] text-slate-400 font-mono">{v.galleryCount} photos</p>
-                                        </div>
-                                      </div>
-                                      {v.product.colorOptions && v.product.colorOptions.length > 1 && (
-                                        <div className="flex items-center gap-1 pt-0.5">
-                                          <span className="text-[9px] text-slate-400">All colors:</span>
-                                          {v.product.colorOptions.map((co, cIdx) => (
-                                            <span
-                                              key={cIdx}
-                                              className={`w-2.5 h-2.5 rounded-full border border-black/20 shrink-0 ${
-                                                cIdx === v.colorIndex ? 'ring-1 ring-slate-900' : 'opacity-70'
-                                              }`}
-                                              style={{ backgroundColor: co.hex || '#000' }}
-                                              title={co.name}
-                                            />
-                                          ))}
-                                        </div>
-                                      )}
-                                    </div>
-                                  </td>
-
-                                  {/* Variant SKU */}
-                                  <td className="py-3.5 px-4">
-                                    <span className="px-2 py-1 bg-slate-50 border border-slate-200/80 rounded-md font-mono text-[11px] font-bold text-slate-700">
-                                      {v.sku}
-                                    </span>
-                                  </td>
-
-                                  {/* Price / MRP */}
-                                  <td className="py-3.5 px-4">
-                                    <div className="font-bold text-slate-900 text-sm">₹{v.price}</div>
-                                    {v.mrp && v.mrp > v.price && (
-                                      <div className="flex items-center gap-1.5 mt-0.5">
-                                        <span className="text-[10px] text-slate-400 line-through">
-                                          ₹{v.mrp}
-                                        </span>
-                                        <span className="text-[9px] font-bold text-emerald-600">
-                                          {Math.round(((v.mrp - v.price) / v.mrp) * 100)}% OFF
-                                        </span>
-                                      </div>
-                                    )}
-                                  </td>
-
-                                  {/* Stock & Size Breakdown */}
-                                  <td className="py-3.5 px-4">
-                                    <span
-                                      className={`px-2.5 py-1 rounded-full text-[10px] font-bold inline-block border ${getStockBadgeClass(stock)}`}
-                                    >
-                                      {stock} units in stock
-                                    </span>
-
-                                    {/* Per Size Badges */}
-                                    <div className="flex flex-wrap gap-1 mt-1.5 max-w-[190px]">
-                                      {Object.entries(v.stockBySize).map(([sz, qty]) => {
-                                        const num = Number(qty) || 0;
-                                        return (
-                                          <span
-                                            key={sz}
-                                            className="text-[10px] px-1.5 py-0.5 rounded font-mono font-medium border bg-white border-slate-200 text-slate-600 shadow-3xs"
-                                            title={`${sz}: ${num} units (${num >= 10 ? 'In Stock' : 'Low Stock Alert'})`}
-                                          >
-                                            {sz}: <span className={getStockNumberColor(num)}>{num}</span>
-                                          </span>
-                                        );
-                                      })}
-                                    </div>
-                                  </td>
-
-                                  {/* Actions */}
-                                  <td className="py-3.5 px-4 text-right">
-                                    <div className="flex items-center justify-end gap-1">
-                                      {can('edit_product') && (
-                                        <button
-                                          type="button"
-                                          onClick={() => handleOpenEditProduct(v.product, v.colorIndex)}
-                                          className="px-3 py-1.5 rounded-lg text-xs font-semibold text-slate-700 hover:text-black hover:bg-slate-100 transition cursor-pointer flex items-center gap-1.5"
-                                          title={`Edit ${v.colorName} Variation`}
-                                        >
-                                          <Edit2 className="w-3.5 h-3.5" />
-                                          <span>Edit</span>
-                                        </button>
-                                      )}
-                                      {can('delete_product') && (
-                                        <button
-                                          type="button"
-                                          onClick={() => setProductToDelete(v.product)}
-                                          className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition cursor-pointer"
-                                          title="Delete Product"
-                                        >
-                                          <Trash2 className="w-3.5 h-3.5" />
-                                        </button>
-                                      )}
-                                    </div>
-                                  </td>
-                                </tr>
-                              );
-                            })}
-                          </tbody>
-                        </table>
-                      </div>
-                    </div>
-                  );
-                }
-
-                // If in Grouped Styles View:
-                const allDisplayedProductIds = filteredProducts.map((p) => p.id);
-                const isAllSelected =
-                  allDisplayedProductIds.length > 0 &&
-                  allDisplayedProductIds.every((id) => selectedCatalogProductIds.includes(id));
-
-                const handleSelectAllDisplayed = () => {
-                  setSelectedCatalogProductIds((prev) =>
-                    Array.from(new Set([...prev, ...allDisplayedProductIds]))
-                  );
-                };
-
-                const handleDeselectAllDisplayed = () => {
-                  setSelectedCatalogProductIds([]);
-                };
-
-                const toggleSelectAll = () => {
-                  if (isAllSelected) {
-                    setSelectedCatalogProductIds((prev) =>
-                      prev.filter((id) => !allDisplayedProductIds.includes(id))
-                    );
-                  } else {
-                    handleSelectAllDisplayed();
-                  }
-                };
-
-                const handleBulkDelete = () => {
-                  if (selectedCatalogProductIds.length === 0) return;
-                  setShowBulkDeleteConfirmModal(true);
-                };
-
-                const handleBulkActivate = () => {
-                  if (selectedCatalogProductIds.length === 0) return;
-                  selectedCatalogProductIds.forEach((id) => {
-                    updateProduct(id, { published: true, inactiveRowKeys: [] });
-                  });
+              <ProductCatalogPanel
+                products={products}
+                categories={categories}
+                currentAdminUser={currentAdminUser}
+                can={can}
+                catalogCategoryFilter={catalogCategoryFilter}
+                setCatalogCategoryFilter={setCatalogCategoryFilter}
+                catalogSearch={catalogSearch}
+                setCatalogSearch={setCatalogSearch}
+                onOpenCategoriesAndBanners={() => setActiveTab('categories-banners')}
+                onOpenAddProduct={handleOpenAddProduct}
+                onEditProduct={handleOpenEditProduct}
+                onUpdateProduct={updateProduct}
+                onDeleteProduct={deleteProduct}
+                onShowFeedback={(message, type = 'success') => {
                   setOrderActionFeedback({
-                    id: `bulk_act_${Date.now()}`,
-                    message: `Activated ${selectedCatalogProductIds.length} selected product${selectedCatalogProductIds.length === 1 ? '' : 's'}.`,
-                    type: 'success',
+                    id: `catalog_${Date.now()}`,
+                    message,
+                    type,
                   });
                   setTimeout(() => setOrderActionFeedback(null), 3500);
-                };
-
-                const handleBulkDeactivate = () => {
-                  if (selectedCatalogProductIds.length === 0) return;
-                  selectedCatalogProductIds.forEach((id) => {
-                    updateProduct(id, { published: false });
-                  });
-                  setOrderActionFeedback({
-                    id: `bulk_deact_${Date.now()}`,
-                    message: `Deactivated ${selectedCatalogProductIds.length} selected product${selectedCatalogProductIds.length === 1 ? '' : 's'}.`,
-                    type: 'success',
-                  });
-                  setTimeout(() => setOrderActionFeedback(null), 3500);
-                };
-
-                const handleBulkTag = (tagKey: 'isNewLaunch' | 'isBestseller' | 'isFestive', value: boolean) => {
-                  selectedCatalogProductIds.forEach((id) => {
-                    if (tagKey === 'isNewLaunch') {
-                      updateProduct(id, { isNewLaunch: value, isNewArrival: value });
-                    } else {
-                      updateProduct(id, { [tagKey]: value });
-                    }
-                  });
-                };
-
-                const handleBulkChangeCategory = (newCat: string) => {
-                  selectedCatalogProductIds.forEach((id) => {
-                    updateProduct(id, { category: newCat });
-                  });
-                  setSelectedCatalogProductIds([]);
-                };
-
-                return (
-                  <div className="border border-slate-200/80 rounded-2xl overflow-hidden bg-white shadow-2xs">
-                    {/* Bulk Selection Actions Bar when items are selected */}
-                    {selectedCatalogProductIds.length > 0 ? (
-                      <div className="px-4 py-3 bg-slate-900 text-white flex items-center justify-between flex-wrap gap-3 text-xs border-b border-slate-800">
-                        <div className="flex items-center gap-3 flex-wrap">
-                          <span className="inline-flex items-center gap-2 font-bold text-white bg-slate-800 px-3 py-1 rounded-lg border border-slate-700">
-                            <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-                            <span>
-                              Selected: {selectedCatalogProductIds.length}{' '}
-                              {selectedCatalogProductIds.length === 1 ? 'Product' : 'Products'}
-                            </span>
-                          </span>
-                          <button
-                            type="button"
-                            onClick={handleSelectAllDisplayed}
-                            className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 hover:text-white text-[11px] font-semibold border border-slate-700 transition cursor-pointer"
-                          >
-                            Select All ({allDisplayedProductIds.length})
-                          </button>
-                          <button
-                            type="button"
-                            onClick={handleDeselectAllDisplayed}
-                            className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 hover:text-white text-[11px] font-semibold border border-slate-700 transition cursor-pointer"
-                          >
-                            Deselect All
-                          </button>
-                        </div>
-
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <button
-                            type="button"
-                            onClick={handleBulkActivate}
-                            className="px-3 py-1 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold rounded-lg transition cursor-pointer flex items-center gap-1.5 shadow-2xs"
-                            title="Activate selected products in store"
-                          >
-                            <Check className="w-3.5 h-3.5" />
-                            <span>Activate Selected</span>
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={handleBulkDeactivate}
-                            className="px-3 py-1 bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold rounded-lg transition cursor-pointer flex items-center gap-1.5 shadow-2xs"
-                            title="Deactivate selected products in store"
-                          >
-                            <span>Deactivate Selected</span>
-                          </button>
-
-                          <div className="flex items-center gap-1.5 bg-slate-800 px-2.5 py-1 rounded-lg border border-slate-700">
-                            <span className="text-[10px] text-slate-400 font-medium">Move to:</span>
-                            <select
-                              onChange={(e) => {
-                                if (e.target.value) {
-                                  handleBulkChangeCategory(e.target.value);
-                                  e.target.value = '';
-                                }
-                              }}
-                              defaultValue=""
-                              className="bg-transparent text-white text-xs font-semibold outline-none cursor-pointer"
-                            >
-                              <option value="" disabled className="bg-slate-900 text-white">Select Category...</option>
-                              {categories.map((c) => (
-                                <option key={c.id} value={c.name} className="bg-slate-900 text-white">{c.name}</option>
-                              ))}
-                            </select>
-                          </div>
-
-                          <button
-                            type="button"
-                            onClick={() => handleBulkTag('isNewLaunch', true)}
-                            className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-white text-xs font-semibold rounded-lg transition cursor-pointer flex items-center gap-1 border border-slate-700"
-                            title="Mark selected products as New Launch"
-                          >
-                            <span>✨ Launch</span>
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => handleBulkTag('isBestseller', true)}
-                            className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-white text-xs font-semibold rounded-lg transition cursor-pointer flex items-center gap-1 border border-slate-700"
-                            title="Mark selected products as Bestseller"
-                          >
-                            <span>🔥 Best</span>
-                          </button>
-
-                          {can('delete_product') && (
-                            <button
-                              type="button"
-                              onClick={handleBulkDelete}
-                              className="px-3 py-1 bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold rounded-lg transition cursor-pointer flex items-center gap-1.5 shadow-xs"
-                              title="Delete selected products permanently from store"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                              <span>Delete Selected</span>
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    ) : (
-                      <div className="px-4 py-3 bg-slate-50/70 border-b border-slate-100 flex items-center justify-between text-xs text-slate-500 flex-wrap gap-2">
-                        <div className="flex items-center gap-2">
-                          <span className="font-semibold text-slate-800">
-                            Showing {filteredProducts.length} Product Styles
-                          </span>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={toggleSelectAll}
-                          className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 hover:border-slate-300 text-xs font-semibold text-slate-700 hover:text-black cursor-pointer flex items-center gap-1.5 shadow-2xs"
-                        >
-                          <CheckSquare className="w-3.5 h-3.5 text-slate-600" />
-                          <span>Select All ({allDisplayedProductIds.length})</span>
-                        </button>
-                      </div>
-                    )}
-
-                    <div className="overflow-x-auto">
-                      <table className="w-full text-left text-xs min-w-[700px]">
-                        <thead className="bg-slate-50/80 border-b border-slate-100 text-slate-500 font-semibold uppercase text-[11px] tracking-wider">
-                          <tr>
-                            <th className="py-3.5 px-3.5 w-12 text-center">
-                              <div className="flex items-center justify-center">
-                                <input
-                                  type="checkbox"
-                                  checked={isAllSelected}
-                                  onChange={toggleSelectAll}
-                                  className="w-4 h-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900 cursor-pointer accent-slate-900"
-                                  title={isAllSelected ? "Deselect All" : "Select All Products"}
-                                />
-                              </div>
-                            </th>
-                            <th className="py-3.5 px-4">Product Details</th>
-                            <th className="py-3.5 px-4">Category</th>
-                            <th className="py-3.5 px-4">Color Variations</th>
-                            <th className="py-3.5 px-4">Price / MRP</th>
-                            <th className="py-3.5 px-4">Stock</th>
-                            <th className="py-3.5 px-4 text-right">Actions</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-100 text-slate-800">
-                          {filteredProducts.map((p) => {
-                            const stock = Object.values(p.stockBySize || {}).reduce<number>(
-                              (a, b) => a + (Number(b) || 0),
-                              0
-                            );
-                            const variantsCount = p.colorOptions?.length || 1;
-                            const isSelected = selectedCatalogProductIds.includes(p.id);
-                            const isPublished = p.published !== false;
-
-                            return (
-                              <tr
-                                key={p.id}
-                                className={`hover:bg-slate-50/60 transition group ${
-                                  isSelected
-                                    ? 'bg-rose-50/30 font-medium'
-                                    : !isPublished
-                                    ? 'opacity-60 bg-slate-50/40'
-                                    : ''
-                                }`}
-                              >
-                                {/* Checkbox Single Select */}
-                                <td className="py-3.5 px-3.5 w-12 text-center" onClick={(e) => e.stopPropagation()}>
-                                  <div className="flex items-center justify-center">
-                                    <input
-                                      type="checkbox"
-                                      checked={isSelected}
-                                      onChange={() => {
-                                        setSelectedCatalogProductIds((prev) =>
-                                          prev.includes(p.id)
-                                            ? prev.filter((id) => id !== p.id)
-                                            : [...prev, p.id]
-                                        );
-                                      }}
-                                      className="w-4 h-4 rounded border-slate-300 text-slate-900 focus:ring-slate-900 cursor-pointer accent-slate-900"
-                                      title={`Select ${p.name}`}
-                                    />
-                                  </div>
-                                </td>
-                                <td className="py-3.5 px-4 flex items-center gap-3">
-                                  <img
-                                    src={p.mainImage}
-                                    alt={p.name}
-                                    className="w-11 h-14 rounded-lg object-cover border border-slate-200 shrink-0 bg-slate-100"
-                                    onError={(e) => {
-                                      (e.target as HTMLImageElement).src =
-                                        'https://images.unsplash.com/photo-1617627143750-d86bc21e42bb?auto=format&fit=crop&w=400&q=80';
-                                    }}
-                                  />
-                                  <div className="min-w-0">
-                                    <div className="flex items-center gap-1.5 flex-wrap">
-                                      <p className="font-semibold text-slate-900 truncate max-w-[200px]">
-                                        {p.name}
-                                      </p>
-                                      <button
-                                        type="button"
-                                        onClick={(e) => {
-                                          e.stopPropagation();
-                                          updateProduct(p.id, { published: !isPublished });
-                                        }}
-                                        className={`text-[9px] font-bold px-1.5 py-0.5 rounded border cursor-pointer transition ${
-                                          isPublished
-                                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                                            : 'bg-slate-100 text-slate-500 border-slate-200'
-                                        }`}
-                                        title="Click to toggle Active / Inactive status"
-                                      >
-                                        {isPublished ? 'Active' : 'Inactive'}
-                                      </button>
-                                    </div>
-                                    <div className="flex items-center gap-2 mt-0.5">
-                                      <span className="text-[10px] text-slate-400 font-mono">
-                                        SKU: {p.sku || p.id}
-                                      </span>
-                                      {/* Quick Mark Launch / Bestseller / Festive / OfferTag */}
-                                      <div className="flex items-center gap-1 flex-wrap mt-1">
-                                        <button
-                                          type="button"
-                                          onClick={(e) => {
-                                            e.stopPropagation();
-                                            const next = !(p.isNewLaunch || p.isNewArrival);
-                                            updateProduct(p.id, { isNewLaunch: next, isNewArrival: next });
-                                          }}
-                                          className={`text-[9px] font-bold px-1.5 py-0.5 rounded cursor-pointer transition ${
-                                            p.isNewLaunch || p.isNewArrival
-                                              ? 'bg-rose-100 text-rose-800 border border-rose-300 shadow-3xs'
-                                              : 'bg-slate-100 text-slate-400 hover:text-slate-700'
-                                          }`}
-                                          title="1-Click toggle New Launch tag"
-                                        >
-                                          ✨ Launch
-                                        </button>
-
-                                        <button
-                                          type="button"
-                                          onClick={(e) => {
-                                            e.stopPropagation();
-                                            const next = !p.isBestseller;
-                                            updateProduct(p.id, { isBestseller: next });
-                                          }}
-                                          className={`text-[9px] font-bold px-1.5 py-0.5 rounded cursor-pointer transition ${
-                                            p.isBestseller
-                                              ? 'bg-zinc-900 text-white shadow-3xs'
-                                              : 'bg-slate-100 text-slate-400 hover:text-slate-700'
-                                          }`}
-                                          title="1-Click toggle Bestseller tag"
-                                        >
-                                          🔥 Best
-                                        </button>
-
-                                        <button
-                                          type="button"
-                                          onClick={(e) => {
-                                            e.stopPropagation();
-                                            const next = !p.isFestive;
-                                            updateProduct(p.id, { isFestive: next });
-                                          }}
-                                          className={`text-[9px] font-bold px-1.5 py-0.5 rounded cursor-pointer transition ${
-                                            p.isFestive
-                                              ? 'bg-amber-100 text-amber-900 border border-amber-300 shadow-3xs'
-                                              : 'bg-slate-100 text-slate-400 hover:text-slate-700'
-                                          }`}
-                                          title="1-Click toggle Festive tag"
-                                        >
-                                          🪔 Festive
-                                        </button>
-
-                                        {p.offerTag && (
-                                          <span className="text-[9px] font-bold bg-amber-100 text-amber-800 px-1.5 py-0.5 rounded">
-                                            {p.offerTag}
-                                          </span>
-                                        )}
-                                      </div>
-                                    </div>
-                                  </div>
-                                </td>
-
-                                <td className="py-3.5 px-4">
-                                  <span className="inline-block px-2.5 py-1 rounded-md bg-slate-100 text-slate-700 font-semibold text-[11px]">
-                                    {p.category}
-                                  </span>
-                                  {p.subcategory && (
-                                    <p className="text-[10px] text-slate-400 mt-1">{p.subcategory}</p>
-                                  )}
-                                </td>
-
-                                <td className="py-3.5 px-4">
-                                  <div className="space-y-1.5">
-                                    <div className="flex items-center gap-1.5 flex-wrap">
-                                      {p.colorOptions && p.colorOptions.length > 0 ? (
-                                        p.colorOptions.map((col, idx) => (
-                                          <button
-                                            key={idx}
-                                            type="button"
-                                            onClick={() => handleOpenEditProduct(p, idx)}
-                                            className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg border border-slate-200 bg-white hover:border-slate-400 hover:bg-slate-50 transition cursor-pointer text-xs font-semibold text-slate-800 shadow-3xs"
-                                            title={`Edit ${col.name} (${col.images?.length || 1} photos)`}
-                                          >
-                                            <span
-                                              className="w-2.5 h-2.5 rounded-full border border-black/20 shrink-0 shadow-3xs"
-                                              style={{ backgroundColor: col.hex || '#000' }}
-                                            />
-                                            <span className="text-[11px]">{col.name}</span>
-                                          </button>
-                                        ))
-                                      ) : (
-                                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-slate-200 bg-slate-50 text-[11px] text-slate-600 font-medium">
-                                          <span className="w-2 h-2 rounded-full bg-slate-400" />
-                                          <span>{p.color || 'Standard'}</span>
-                                        </span>
-                                      )}
-                                    </div>
-                                    <div className="flex items-center justify-between gap-2">
-                                      <p className="text-[10px] text-slate-500 font-medium">
-                                        {variantsCount} {variantsCount === 1 ? 'color option' : 'color variations'}
-                                      </p>
-                                      <button
-                                        type="button"
-                                        onClick={() => handleOpenEditProduct(p, p.colorOptions?.length || 0)}
-                                        className="text-[10px] font-bold text-indigo-600 hover:text-indigo-800 cursor-pointer"
-                                      >
-                                        + Add Color
-                                      </button>
-                                    </div>
-                                  </div>
-                                </td>
-
-                                <td className="py-3.5 px-4">
-                                  <div className="font-semibold text-slate-900">₹{p.price}</div>
-                                  {p.mrp && p.mrp > p.price && (
-                                    <span className="text-[10px] text-slate-400 line-through">
-                                      ₹{p.mrp}
-                                    </span>
-                                  )}
-                                </td>
-
-                                <td className="py-3.5 px-4">
-                                  <span
-                                    className={`px-2.5 py-1 rounded-full text-[10px] font-bold inline-block border ${getStockBadgeClass(stock)}`}
-                                  >
-                                    {stock} units
-                                  </span>
-                                  <div className="text-[10px] text-slate-400 mt-1 flex gap-1">
-                                    {p.sizes?.slice(0, 4).join(', ')}
-                                    {(p.sizes?.length || 0) > 4 && '...'}
-                                  </div>
-                                </td>
-
-                                <td className="py-3.5 px-4 text-right">
-                                  <div className="flex items-center justify-end gap-1">
-                                    {can('edit_product') && (
-                                      <button
-                                        type="button"
-                                        onClick={() => handleOpenEditProduct(p)}
-                                        className="px-3 py-1.5 rounded-lg text-xs font-semibold text-slate-700 hover:text-black hover:bg-slate-100 transition cursor-pointer flex items-center gap-1.5"
-                                        title="Edit Product Details & Variations"
-                                      >
-                                        <Edit2 className="w-3.5 h-3.5" />
-                                        <span>Edit</span>
-                                      </button>
-                                    )}
-                                    {can('delete_product') && (
-                                      <button
-                                        type="button"
-                                        onClick={() => setProductToDelete(p)}
-                                        className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition cursor-pointer"
-                                        title="Delete Product"
-                                      >
-                                        <Trash2 className="w-3.5 h-3.5" />
-                                      </button>
-                                    )}
-                                  </div>
-                                </td>
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
-                );
-              })()}
-
-              {/* Confirmation Modal for Bulk Deletion */}
-              {showBulkDeleteConfirmModal && (
-                <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in duration-150">
-                  <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 space-y-4">
-                    <div className="flex items-start gap-3">
-                      <div className="w-10 h-10 rounded-xl bg-rose-50 text-rose-600 flex items-center justify-center shrink-0">
-                        <AlertTriangle className="w-5 h-5" />
-                      </div>
-                      <div className="space-y-1">
-                        <h3 className="text-base font-bold text-slate-900">
-                          Delete {selectedCatalogProductIds.length} Selected{' '}
-                          {selectedCatalogProductIds.length === 1 ? 'Product' : 'Products'}?
-                        </h3>
-                        <p className="text-xs text-slate-500 leading-relaxed">
-                          Are you sure you want to permanently delete the {selectedCatalogProductIds.length} selected{' '}
-                          {selectedCatalogProductIds.length === 1 ? 'product' : 'products'}? This action cannot be undone.
-                        </p>
-                      </div>
-                    </div>
-                    <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
-                      <button
-                        type="button"
-                        onClick={() => setShowBulkDeleteConfirmModal(false)}
-                        className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 hover:bg-slate-100 transition cursor-pointer"
-                      >
-                        Cancel
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const count = selectedCatalogProductIds.length;
-                          selectedCatalogProductIds.forEach((id) => {
-                            deleteProduct(id);
-                          });
-                          setSelectedCatalogProductIds([]);
-                          setShowBulkDeleteConfirmModal(false);
-                          setOrderActionFeedback({
-                            id: `bulk_del_${Date.now()}`,
-                            message: `Deleted ${count} product${count === 1 ? '' : 's'} from catalog.`,
-                            type: 'success',
-                          });
-                          setTimeout(() => setOrderActionFeedback(null), 3500);
-                        }}
-                        className="px-4 py-2 rounded-xl text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white transition cursor-pointer shadow-xs"
-                      >
-                        Confirm Delete ({selectedCatalogProductIds.length})
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {/* Confirmation Modal for Single Product Deletion */}
-              {productToDelete && (
-                <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in duration-150">
-                  <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 space-y-4">
-                    <div className="flex items-start gap-3">
-                      <div className="w-10 h-10 rounded-xl bg-rose-50 text-rose-600 flex items-center justify-center shrink-0">
-                        <AlertTriangle className="w-5 h-5" />
-                      </div>
-                      <div className="space-y-1">
-                        <h3 className="text-base font-bold text-slate-900">Delete Product?</h3>
-                        <p className="text-xs text-slate-500 leading-relaxed">
-                          Are you sure you want to permanently delete{' '}
-                          <span className="font-semibold text-slate-800">"{productToDelete.name}"</span>? This action cannot be undone.
-                        </p>
-                      </div>
-                    </div>
-                    <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
-                      <button
-                        type="button"
-                        onClick={() => setProductToDelete(null)}
-                        className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 hover:bg-slate-100 transition cursor-pointer"
-                      >
-                        Cancel
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          deleteProduct(productToDelete.id);
-                          setSelectedCatalogProductIds((prev) =>
-                            prev.filter((id) => id !== productToDelete.id)
-                          );
-                          setProductToDelete(null);
-                        }}
-                        className="px-4 py-2 rounded-xl text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white transition cursor-pointer shadow-xs"
-                      >
-                        Delete Product
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              )}
-            </div>
+                }}
+              />
             ) : (
               <AccessDeniedNotice
                 role={currentAdminUser.role}
@@ -4636,354 +3417,535 @@ export const AdminPanel: React.FC = () => {
           {/* VIEW: ADMIN MANAGEMENT TAB */}
           {activeTab === 'admin-management' && (
             can('manage_admins') ? (
-              <div className="space-y-6">
-                <StaffActivityMonitor mode="super_admin" title="Staff Roles Live Activity Tracker" />
-                <div id="admin-management-section" className="bg-white border border-slate-200/90 rounded-2xl p-5 sm:p-7 md:p-8 space-y-6 shadow-2xs">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-100 pb-5">
-                    <div className="flex items-center gap-3">
-                      <div className="w-10 h-10 rounded-xl bg-slate-100 text-slate-800 flex items-center justify-center font-bold shrink-0">
-                        <Users className="w-5 h-5" />
-                      </div>
-                      <div>
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <h3 className="text-base sm:text-lg font-bold text-slate-900">Admin Management &amp; Granular RBAC</h3>
-                          <span className="px-2 py-0.5 rounded-full text-[10px] font-normal uppercase tracking-wider bg-red-50 text-red-600 border border-red-200">
-                            Super Admin Only
-                          </span>
-                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-slate-600 border border-slate-200">
-                            {localAdminUsers.length} Admin{localAdminUsers.length === 1 ? '' : 's'} ({localAdminUsers.filter((u) => u.status === 'active').length} Active)
-                          </span>
-                        </div>
-                        <p className="text-xs text-slate-500 mt-1">
-                          Manage administrative team members, assign operational staff roles (Listing Admin, Label Admin, Listing + Label Admin), and customize granular UI permissions.
-                        </p>
-                      </div>
-                    </div>
+              <div id="admin-management-section" className="space-y-6">
+                {/* SECTION A – COMPACT PAGE HEADER */}
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-zinc-200">
+                  <div>
+                    <h2 className="text-lg font-semibold text-zinc-900 tracking-tight">
+                      Admin Management
+                    </h2>
+                    <p className="text-xs text-zinc-500 mt-0.5">
+                      Manage staff members, roles and permissions.
+                    </p>
+                  </div>
 
+                  <button
+                    type="button"
+                    id="open-add-admin-modal-btn"
+                    data-testid="open-add-admin-modal-btn"
+                    onClick={handleOpenAddAdminModal}
+                    className="h-9 px-4 bg-zinc-900 hover:bg-zinc-800 text-white rounded-lg text-xs font-semibold transition inline-flex items-center justify-center gap-1.5 cursor-pointer shrink-0 self-start sm:self-auto whitespace-nowrap"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Add Admin</span>
+                  </button>
+                </div>
+
+                {/* Feedback Notification */}
+                {adminMgmtSuccess && (
+                  <div className="px-4 py-2.5 bg-white border border-zinc-200 rounded-lg text-xs font-medium text-zinc-800 flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                      <span className="truncate">{adminMgmtSuccess}</span>
+                    </div>
                     <button
                       type="button"
-                      id="open-add-admin-modal-btn"
-                      data-testid="open-add-admin-modal-btn"
-                      onClick={handleOpenAddAdminModal}
-                      className="inline-flex items-center gap-2 px-4 py-2.5 bg-slate-900 hover:bg-black active:scale-95 text-white rounded-xl text-xs font-bold transition shadow-xs cursor-pointer shrink-0 self-start sm:self-auto"
+                      onClick={() => setAdminMgmtSuccess(null)}
+                      className="text-zinc-400 hover:text-zinc-700 p-0.5 cursor-pointer shrink-0"
                     >
-                      <Plus className="w-4 h-4" />
-                      <span>Add Admin</span>
+                      <X className="w-3.5 h-3.5" />
                     </button>
                   </div>
+                )}
 
-                  {/* Role Permission Presets Overview Cards */}
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                    {(
-                      [
-                        {
-                          role: 'Super Admin' as const,
-                          badge: 'bg-red-50 text-red-600 border-red-200',
-                          title: 'Super Admin',
-                          summary: 'Full unrestricted access to Dashboard, Revenue, Catalog, Orders, Settings & Staff RBAC.',
-                        },
-                        {
-                          role: 'Listing Admin' as const,
-                          badge: 'bg-violet-50 text-violet-700 border-violet-200',
-                          title: 'Listing Admin',
-                          summary: 'Catalog, Add/Edit Products, Variants, Inventory & Categories. No Orders or Revenue access.',
-                        },
-                        {
-                          role: 'Label Admin' as const,
-                          badge: 'bg-emerald-50 text-emerald-700 border-emerald-200',
-                          title: 'Label Admin',
-                          summary: 'Orders Desk, AWB Generation, Thermal Shipping Labels & Manifests. No Catalog or Revenue access.',
-                        },
-                        {
-                          role: 'Listing + Label Admin' as const,
-                          badge: 'bg-blue-50 text-blue-700 border-blue-200',
-                          title: 'Listing + Label Admin',
-                          summary: 'Combined Product Listing & Inventory + Order Label & Dispatch operations.',
-                        },
-                      ]
-                    ).map((r) => (
-                      <div
-                        key={r.role}
-                        className="p-3.5 rounded-xl border border-slate-200/80 bg-slate-50/50 space-y-1.5"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className={`px-2 py-0.5 rounded-full text-[10px] border ${r.badge}`}>
-                            {r.title}
-                          </span>
-                          <span className="text-[10px] font-bold text-slate-500">
-                            {getDefaultPermissionsForRole(r.role).length} Perms
-                          </span>
-                        </div>
-                        <p className="text-[11px] text-slate-600 leading-relaxed">{r.summary}</p>
+                {/* SECTION B – STAFF MEMBERS (Primary Section) */}
+                <section className="bg-white border border-zinc-200 rounded-xl overflow-hidden">
+                  {/* Toolbar: Title, Count, Search, Filters, Export */}
+                  <div className="p-4 sm:px-5 border-b border-zinc-100 space-y-3">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div className="flex items-baseline gap-2.5 flex-wrap">
+                        <h3 className="text-sm font-semibold text-zinc-900">Staff Members</h3>
+                        <span className="text-xs text-zinc-500 tabular-nums">
+                          {filteredAdminUsers.length} of {localAdminUsers.length} staff
+                          <span className="mx-1.5 text-zinc-300" aria-hidden="true">·</span>
+                          {localAdminUsers.filter((u) => u.status === 'active').length} active
+                        </span>
                       </div>
-                    ))}
+
+                      {(staffSearchQuery || staffRoleFilter !== 'all' || staffStatusFilter !== 'all') && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setStaffSearchQuery('');
+                            setStaffRoleFilter('all');
+                            setStaffStatusFilter('all');
+                          }}
+                          className="text-xs font-medium text-zinc-500 hover:text-zinc-900 transition cursor-pointer self-start sm:self-auto"
+                        >
+                          Clear filters
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="flex flex-col md:flex-row md:items-center gap-2.5">
+                      {/* Staff Search */}
+                      <div className="relative flex-1 min-w-0">
+                        <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          type="text"
+                          value={staffSearchQuery}
+                          onChange={(e) => setStaffSearchQuery(e.target.value)}
+                          placeholder="Search staff by name, email or phone..."
+                          aria-label="Search staff members"
+                          className="w-full h-9 pl-8 pr-8 rounded-lg text-xs text-zinc-900 bg-white border border-zinc-200 hover:border-zinc-300 focus:border-zinc-900 focus:ring-1 focus:ring-zinc-900/15 outline-none transition placeholder:text-zinc-400"
+                        />
+                        {staffSearchQuery && (
+                          <button
+                            type="button"
+                            onClick={() => setStaffSearchQuery('')}
+                            className="absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-700 cursor-pointer"
+                            aria-label="Clear search"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+
+                      {/* Role Filter + Status Filter + Export */}
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <div className="relative">
+                          <select
+                            value={staffRoleFilter}
+                            onChange={(e) => setStaffRoleFilter(e.target.value as any)}
+                            aria-label="Filter by role"
+                            className="h-9 pl-3 pr-7 rounded-lg text-xs font-medium text-zinc-700 bg-white border border-zinc-200 hover:border-zinc-300 focus:border-zinc-900 outline-none appearance-none cursor-pointer transition"
+                          >
+                            <option value="all">All Roles</option>
+                            <option value="Super Admin">Super Admin</option>
+                            <option value="Listing Admin">Listing Admin</option>
+                            <option value="Label Admin">Label Admin</option>
+                            <option value="Listing + Label Admin">Listing + Label Admin</option>
+                          </select>
+                          <ChevronDown className="w-3.5 h-3.5 text-zinc-400 absolute right-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        </div>
+
+                        <div className="relative">
+                          <select
+                            value={staffStatusFilter}
+                            onChange={(e) => setStaffStatusFilter(e.target.value as any)}
+                            aria-label="Filter by status"
+                            className="h-9 pl-3 pr-7 rounded-lg text-xs font-medium text-zinc-700 bg-white border border-zinc-200 hover:border-zinc-300 focus:border-zinc-900 outline-none appearance-none cursor-pointer transition"
+                          >
+                            <option value="all">All Status</option>
+                            <option value="active">Active</option>
+                            <option value="disabled">Inactive</option>
+                          </select>
+                          <ChevronDown className="w-3.5 h-3.5 text-zinc-400 absolute right-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={handleExportStaffCSV}
+                          className="h-9 px-3 rounded-lg text-xs font-medium text-zinc-700 bg-white border border-zinc-200 hover:bg-zinc-50 hover:border-zinc-300 transition inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                          title="Export staff directory to CSV"
+                        >
+                          <Download className="w-3.5 h-3.5 text-zinc-500" />
+                          <span>Export CSV</span>
+                        </button>
+                      </div>
+                    </div>
                   </div>
 
-                  {/* Feedback Notification */}
-                  {adminMgmtSuccess && (
-                    <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-xl text-xs font-semibold text-emerald-800 flex items-center justify-between">
-                      <div className="flex items-center gap-2">
-                        <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                        <span>{adminMgmtSuccess}</span>
-                      </div>
+                  {/* Empty Search / Filter State */}
+                  {filteredAdminUsers.length === 0 ? (
+                    <div className="py-10 px-4 text-center space-y-2">
+                      <p className="text-xs font-medium text-zinc-700">
+                        No staff members match the current filters.
+                      </p>
                       <button
                         type="button"
-                        onClick={() => setAdminMgmtSuccess(null)}
-                        className="text-emerald-600 hover:text-emerald-800 cursor-pointer"
+                        onClick={() => {
+                          setStaffSearchQuery('');
+                          setStaffRoleFilter('all');
+                          setStaffStatusFilter('all');
+                        }}
+                        className="h-8 px-3 rounded-lg text-xs font-medium text-zinc-700 bg-white border border-zinc-200 hover:bg-zinc-50 transition cursor-pointer"
                       >
-                        <X className="w-3.5 h-3.5" />
+                        Reset filters
                       </button>
                     </div>
-                  )}
+                  ) : (
+                    <>
+                      {/* DESKTOP & TABLET TABLE (6 Clean Columns) */}
+                      <div className="hidden md:block overflow-x-auto">
+                        <table className="w-full text-left text-xs border-collapse">
+                          <thead>
+                            <tr className="bg-zinc-50/80 text-zinc-500 text-[11px] font-medium border-b border-zinc-200">
+                              <th className="py-2.5 pl-5 pr-3">Administrator</th>
+                              <th className="py-2.5 px-3">Assigned Role</th>
+                              <th className="py-2.5 px-3">Permissions</th>
+                              <th className="py-2.5 px-3">Status</th>
+                              <th className="py-2.5 px-3">Contact</th>
+                              <th className="py-2.5 pl-3 pr-5 text-right">Actions</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-zinc-100">
+                            {filteredAdminUsers.map((admin) => {
+                              const userPerms = getEffectivePermissions(admin);
+                              const initials = admin.name
+                                .split(/\s+/)
+                                .filter(Boolean)
+                                .slice(0, 2)
+                                .map((part) => part.charAt(0).toUpperCase())
+                                .join('') || 'AD';
+                              const roleAccent =
+                                admin.role === 'Super Admin'
+                                  ? { dot: 'bg-red-500', text: 'text-red-700' }
+                                  : admin.role === 'Listing Admin'
+                                  ? { dot: 'bg-violet-500', text: 'text-violet-700' }
+                                  : admin.role === 'Label Admin'
+                                  ? { dot: 'bg-emerald-600', text: 'text-emerald-700' }
+                                  : { dot: 'bg-blue-600', text: 'text-blue-700' };
 
-                  {/* RESPONSIVE TABLE FOR DESKTOP & TABLETS */}
-                  <div className="hidden md:block overflow-x-auto rounded-xl border border-slate-200">
-                    <table className="w-full text-left text-xs min-w-[720px]">
-                      <thead className="bg-slate-50 text-slate-500 uppercase font-semibold text-[10px] tracking-wider border-b border-slate-200">
-                        <tr>
-                          <th className="px-4 py-3">Administrator</th>
-                          <th className="px-4 py-3">Assigned Role &amp; Scope</th>
-                          <th className="px-4 py-3">Status</th>
-                          <th className="px-4 py-3">Contact</th>
-                          <th className="px-4 py-3 text-right">Actions</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100 font-medium">
-                        {localAdminUsers.map((admin) => {
-                          const userPerms = getEffectivePermissions(admin);
-                          const badgeInfo = getRoleBadgeInfo(admin.role);
-                          return (
-                            <tr key={admin.id} className="hover:bg-slate-50/70 transition">
-                              <td className="px-4 py-3.5">
-                                <div className="flex items-center gap-3">
-                                  <div className="w-9 h-9 rounded-full bg-slate-900 text-white font-bold text-xs flex items-center justify-center shrink-0 shadow-2xs">
-                                    {admin.name.charAt(0).toUpperCase()}
-                                  </div>
-                                  <div>
-                                    <div className="font-bold text-slate-900 flex items-center gap-1.5">
-                                      <span>{admin.name}</span>
-                                      {admin.id === currentAdminUser.id && (
-                                        <span className="text-[10px] text-slate-700 bg-slate-100 px-1.5 py-0.2 rounded font-normal border border-slate-200">
-                                          You (Active)
+                              return (
+                                <tr key={admin.id} className="hover:bg-zinc-50/70 transition-colors">
+                                  {/* 1. Administrator */}
+                                  <td className="py-2.5 pl-5 pr-3">
+                                    <div className="flex items-center gap-2.5 min-w-0">
+                                      <div className="w-8 h-8 rounded-full bg-zinc-900 text-white font-semibold text-[11px] flex items-center justify-center shrink-0">
+                                        {initials}
+                                      </div>
+                                      <div className="min-w-0">
+                                        <div className="font-medium text-zinc-900 flex items-center gap-1.5 truncate">
+                                          <span className="truncate">{admin.name}</span>
+                                          {admin.id === currentAdminUser.id && (
+                                            <span className="text-[11px] text-zinc-400 font-normal shrink-0">
+                                              (You)
+                                            </span>
+                                          )}
+                                        </div>
+                                        <div className="text-[11px] text-zinc-500 truncate">
+                                          {admin.email}
+                                        </div>
+                                      </div>
+                                    </div>
+                                  </td>
+
+                                  {/* 2. Assigned Role */}
+                                  <td className="py-2.5 px-3 whitespace-nowrap">
+                                    <span className={`inline-flex items-center gap-1.5 text-xs font-medium ${roleAccent.text}`}>
+                                      <span className={`w-1.5 h-1.5 rounded-full ${roleAccent.dot} shrink-0`} />
+                                      <span>{admin.role}</span>
+                                    </span>
+                                  </td>
+
+                                  {/* 3. Permissions */}
+                                  <td className="py-2.5 px-3 whitespace-nowrap tabular-nums">
+                                    {admin.role !== 'Super Admin' ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleOpenPermissionEditor(admin)}
+                                        className="text-xs text-zinc-700 hover:text-zinc-950 font-medium underline decoration-zinc-300 hover:decoration-zinc-700 underline-offset-2 transition cursor-pointer"
+                                        title="Edit role & granular permissions"
+                                      >
+                                        {userPerms.length} permissions
+                                      </button>
+                                    ) : (
+                                      <span className="text-xs text-zinc-600">
+                                        {userPerms.length} permissions
+                                      </span>
+                                    )}
+                                  </td>
+
+                                  {/* 4. Status */}
+                                  <td className="py-2.5 px-3 whitespace-nowrap">
+                                    <span
+                                      className={`inline-flex items-center gap-1.5 text-xs font-medium ${
+                                        admin.status === 'active' ? 'text-emerald-700' : 'text-zinc-500'
+                                      }`}
+                                    >
+                                      <span
+                                        className={`w-1.5 h-1.5 rounded-full ${
+                                          admin.status === 'active' ? 'bg-emerald-600' : 'bg-zinc-400'
+                                        }`}
+                                      />
+                                      <span>{admin.status === 'active' ? 'Active' : 'Inactive'}</span>
+                                    </span>
+                                  </td>
+
+                                  {/* 5. Contact */}
+                                  <td className="py-2.5 px-3 whitespace-nowrap text-zinc-600 tabular-nums">
+                                    {admin.mobile ? (
+                                      <span>{admin.mobile}</span>
+                                    ) : (
+                                      <span className="text-zinc-400">—</span>
+                                    )}
+                                  </td>
+
+                                  {/* 6. Actions */}
+                                  <td className="py-2.5 pl-3 pr-5 text-right whitespace-nowrap">
+                                    <div className="inline-flex items-center justify-end gap-1.5">
+                                      {admin.status === 'active' && admin.id !== currentAdminUser.id && (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            switchAdminUser(admin);
+                                            setActiveTab(getDefaultTabForRole(admin));
+                                          }}
+                                          className="h-7 px-2.5 rounded-md text-[11px] font-medium text-zinc-700 bg-white hover:bg-zinc-100 border border-zinc-200 transition cursor-pointer"
+                                          title={`Preview dashboard as ${admin.name} (${admin.role})`}
+                                        >
+                                          Preview
+                                        </button>
+                                      )}
+                                      {admin.role !== 'Super Admin' ? (
+                                        <>
+                                          <button
+                                            type="button"
+                                            onClick={() => handleOpenPermissionEditor(admin)}
+                                            className="h-7 px-2.5 rounded-md text-[11px] font-medium text-zinc-800 bg-white hover:bg-zinc-100 border border-zinc-200 transition cursor-pointer"
+                                            title="Edit staff details, role & granular permissions"
+                                          >
+                                            Edit
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => handleToggleAdminStatus(admin.id)}
+                                            className={`h-7 px-2.5 rounded-md text-[11px] font-medium border transition cursor-pointer ${
+                                              admin.status === 'active'
+                                                ? 'text-zinc-700 bg-white hover:bg-zinc-100 border-zinc-200'
+                                                : 'text-emerald-700 bg-white hover:bg-emerald-50 border-emerald-200'
+                                            }`}
+                                            title={admin.status === 'active' ? 'Deactivate staff account' : 'Reactivate staff account'}
+                                          >
+                                            {admin.status === 'active' ? 'Deactivate' : 'Reactivate'}
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => handleDeleteAdminUser(admin.id, admin.name)}
+                                            className="h-7 w-7 inline-flex items-center justify-center rounded-md text-zinc-400 hover:text-rose-600 hover:bg-rose-50 transition cursor-pointer"
+                                            title="Delete staff account"
+                                            aria-label={`Delete ${admin.name}`}
+                                          >
+                                            <Trash2 className="w-3.5 h-3.5" />
+                                          </button>
+                                        </>
+                                      ) : (
+                                        <span className="text-[11px] text-zinc-400 font-medium px-1.5">
+                                          Owner
                                         </span>
                                       )}
                                     </div>
-                                    <div className="text-[11px] text-slate-400 font-normal">{admin.email}</div>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+
+                      {/* MOBILE CARDS (< 768px) */}
+                      <div className="block md:hidden divide-y divide-zinc-100">
+                        {filteredAdminUsers.map((admin) => {
+                          const userPerms = getEffectivePermissions(admin);
+                          const initials = admin.name
+                            .split(/\s+/)
+                            .filter(Boolean)
+                            .slice(0, 2)
+                            .map((part) => part.charAt(0).toUpperCase())
+                            .join('') || 'AD';
+                          const roleAccent =
+                            admin.role === 'Super Admin'
+                              ? { dot: 'bg-red-500', text: 'text-red-700' }
+                              : admin.role === 'Listing Admin'
+                              ? { dot: 'bg-violet-500', text: 'text-violet-700' }
+                              : admin.role === 'Label Admin'
+                              ? { dot: 'bg-emerald-600', text: 'text-emerald-700' }
+                              : { dot: 'bg-blue-600', text: 'text-blue-700' };
+
+                          return (
+                            <div key={admin.id} className="p-4 space-y-2.5">
+                              <div className="flex items-start justify-between gap-3">
+                                <div className="flex items-center gap-2.5 min-w-0">
+                                  <div className="w-8 h-8 rounded-full bg-zinc-900 text-white font-semibold text-[11px] flex items-center justify-center shrink-0">
+                                    {initials}
+                                  </div>
+                                  <div className="min-w-0">
+                                    <div className="font-medium text-xs text-zinc-900 truncate">
+                                      {admin.name}
+                                      {admin.id === currentAdminUser.id && (
+                                        <span className="ml-1 text-[11px] text-zinc-400 font-normal">(You)</span>
+                                      )}
+                                    </div>
+                                    <div className="text-[11px] text-zinc-500 truncate">{admin.email}</div>
                                   </div>
                                 </div>
-                              </td>
-                              <td className="px-4 py-3.5">
-                                <div className="flex items-center gap-2 flex-wrap">
-                                  <span
-                                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] border ${badgeInfo.colorClass}`}
-                                  >
-                                    <span className={`w-1.5 h-1.5 rounded-full ${badgeInfo.dotClass}`} />
-                                    <span>{admin.role}</span>
-                                  </span>
-                                  <span className="text-[10px] px-2 py-0.5 rounded-md bg-slate-100 text-slate-600 border border-slate-200 font-semibold">
-                                    {userPerms.length} Permissions
-                                  </span>
-                                </div>
-                              </td>
-                              <td className="px-4 py-3.5">
+
                                 <span
-                                  className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
-                                    admin.status === 'active'
-                                      ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                                      : 'bg-slate-100 text-slate-500 border border-slate-200'
+                                  className={`inline-flex items-center gap-1.5 text-[11px] font-medium shrink-0 ${
+                                    admin.status === 'active' ? 'text-emerald-700' : 'text-zinc-500'
                                   }`}
                                 >
                                   <span
                                     className={`w-1.5 h-1.5 rounded-full ${
-                                      admin.status === 'active' ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400'
+                                      admin.status === 'active' ? 'bg-emerald-600' : 'bg-zinc-400'
                                     }`}
                                   />
-                                  <span className="capitalize">{admin.status}</span>
+                                  <span>{admin.status === 'active' ? 'Active' : 'Inactive'}</span>
                                 </span>
-                              </td>
-                              <td className="px-4 py-3.5 text-slate-600 text-[11px]">
-                                {admin.mobile ? (
-                                  <div className="flex items-center gap-1.5">
-                                    <Phone className="w-3 h-3 text-slate-400" />
-                                    <span>{admin.mobile}</span>
-                                  </div>
-                                ) : (
-                                  <span className="text-slate-400">—</span>
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-zinc-600">
+                                <span className={`inline-flex items-center gap-1.5 font-medium ${roleAccent.text}`}>
+                                  <span className={`w-1.5 h-1.5 rounded-full ${roleAccent.dot}`} />
+                                  <span>{admin.role}</span>
+                                </span>
+                                <span className="text-zinc-300" aria-hidden="true">·</span>
+                                <span className="tabular-nums">{userPerms.length} permissions</span>
+                                {admin.mobile && (
+                                  <>
+                                    <span className="text-zinc-300" aria-hidden="true">·</span>
+                                    <span className="tabular-nums">{admin.mobile}</span>
+                                  </>
                                 )}
-                              </td>
-                              <td className="px-4 py-3.5 text-right">
-                                <div className="flex items-center justify-end gap-1.5">
-                                  {admin.status === 'active' && admin.id !== currentAdminUser.id && (
+                              </div>
+
+                              <div className="flex items-center justify-end gap-1.5 pt-1 flex-wrap">
+                                {admin.status === 'active' && admin.id !== currentAdminUser.id && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      switchAdminUser(admin);
+                                      setActiveTab(getDefaultTabForRole(admin));
+                                    }}
+                                    className="h-8 px-3 bg-zinc-900 text-white rounded-md text-xs font-medium transition cursor-pointer"
+                                  >
+                                    Preview
+                                  </button>
+                                )}
+                                {admin.role !== 'Super Admin' ? (
+                                  <>
                                     <button
                                       type="button"
-                                      onClick={() => {
-                                        switchAdminUser(admin);
-                                        setActiveTab(getDefaultTabForRole(admin));
-                                      }}
-                                      className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-slate-100 hover:bg-slate-900 hover:text-white text-slate-700 border border-slate-200 transition cursor-pointer"
-                                      title={`Preview dashboard as ${admin.name} (${admin.role})`}
+                                      onClick={() => handleOpenPermissionEditor(admin)}
+                                      className="h-8 px-3 bg-white hover:bg-zinc-50 border border-zinc-200 text-zinc-800 rounded-md text-xs font-medium transition cursor-pointer"
                                     >
-                                      Preview Role
+                                      Edit
                                     </button>
-                                  )}
-                                  {admin.role !== 'Super Admin' ? (
-                                    <>
-                                      <button
-                                        type="button"
-                                        onClick={() => handleOpenPermissionEditor(admin)}
-                                        className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-white hover:bg-slate-50 text-slate-800 border border-slate-200 transition cursor-pointer"
-                                        title="Customize role & granular UI permissions"
-                                      >
-                                        Permissions
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => handleToggleAdminStatus(admin.id)}
-                                        className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition cursor-pointer ${
-                                          admin.status === 'active'
-                                            ? 'bg-amber-50 hover:bg-amber-100 text-amber-700 border border-amber-200'
-                                            : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200'
-                                        }`}
-                                        title={admin.status === 'active' ? 'Disable account' : 'Enable account'}
-                                      >
-                                        {admin.status === 'active' ? 'Disable' : 'Enable'}
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => handleDeleteAdminUser(admin.id, admin.name)}
-                                        className="p-1 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition cursor-pointer"
-                                        title="Delete staff account"
-                                      >
-                                        <Trash2 className="w-3.5 h-3.5" />
-                                      </button>
-                                    </>
-                                  ) : (
-                                    <span className="text-[10px] text-slate-400 font-semibold px-2 py-0.5 bg-slate-50 rounded border border-slate-100">
-                                      Owner
-                                    </span>
-                                  )}
-                                </div>
-                              </td>
-                            </tr>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleToggleAdminStatus(admin.id)}
+                                      className="h-8 px-3 bg-white hover:bg-zinc-50 border border-zinc-200 text-zinc-700 rounded-md text-xs font-medium transition cursor-pointer"
+                                    >
+                                      {admin.status === 'active' ? 'Deactivate' : 'Reactivate'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDeleteAdminUser(admin.id, admin.name)}
+                                      className="h-8 w-8 inline-flex items-center justify-center rounded-md text-zinc-400 hover:text-rose-600 hover:bg-rose-50 transition cursor-pointer"
+                                      title="Delete staff account"
+                                      aria-label={`Delete ${admin.name}`}
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  </>
+                                ) : (
+                                  <span className="text-[11px] text-zinc-400 font-medium">Owner</span>
+                                )}
+                              </div>
+                            </div>
                           );
                         })}
-                      </tbody>
-                    </table>
+                      </div>
+                    </>
+                  )}
+                </section>
+
+                {/* SECTION C – ROLES & PERMISSIONS */}
+                <section className="space-y-3">
+                  <div className="flex items-baseline justify-between gap-2 flex-wrap">
+                    <h3 className="text-sm font-semibold text-zinc-900">Roles &amp; Permissions</h3>
+                    <span className="text-xs text-zinc-500">
+                      Click a role card to filter staff members above
+                    </span>
                   </div>
 
-                  {/* RESPONSIVE MOBILE CARDS (< 768px) */}
-                  <div className="block md:hidden space-y-3">
-                    {localAdminUsers.map((admin) => {
-                      const badgeInfo = getRoleBadgeInfo(admin.role);
-                      const userPerms = getEffectivePermissions(admin);
+                  <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
+                    {(
+                      [
+                        {
+                          role: 'Super Admin' as const,
+                          dot: 'bg-red-500',
+                          titleText: 'text-red-700',
+                          activeRing: 'border-red-300 ring-1 ring-red-200',
+                          summary: 'Unrestricted access across dashboard, revenue, catalog, orders, settings and staff RBAC.',
+                        },
+                        {
+                          role: 'Listing Admin' as const,
+                          dot: 'bg-violet-500',
+                          titleText: 'text-violet-700',
+                          activeRing: 'border-violet-300 ring-1 ring-violet-200',
+                          summary: 'Product catalog, add/edit listings, variants, inventory and categories. No orders or revenue.',
+                        },
+                        {
+                          role: 'Label Admin' as const,
+                          dot: 'bg-emerald-600',
+                          titleText: 'text-emerald-700',
+                          activeRing: 'border-emerald-300 ring-1 ring-emerald-200',
+                          summary: 'Orders desk, AWB generation, thermal shipping labels and manifests. No catalog or revenue.',
+                        },
+                        {
+                          role: 'Listing + Label Admin' as const,
+                          dot: 'bg-blue-600',
+                          titleText: 'text-blue-700',
+                          activeRing: 'border-blue-300 ring-1 ring-blue-200',
+                          summary: 'Combined product catalog, inventory updates, order labels and dispatch fulfillment.',
+                        },
+                      ]
+                    ).map((r) => {
+                      const permCount = getDefaultPermissionsForRole(r.role).length;
+                      const memberCount = localAdminUsers.filter((u) => u.role === r.role).length;
+                      const isFiltered = staffRoleFilter === r.role;
                       return (
-                        <div
-                          key={admin.id}
-                          className="p-4 rounded-xl border border-slate-200 bg-slate-50/50 space-y-3"
+                        <button
+                          key={r.role}
+                          type="button"
+                          onClick={() =>
+                            setStaffRoleFilter((prev) => (prev === r.role ? 'all' : r.role))
+                          }
+                          className={`text-left p-4 rounded-xl bg-white border transition cursor-pointer flex flex-col justify-between gap-2.5 ${
+                            isFiltered
+                              ? r.activeRing
+                              : 'border-zinc-200 hover:border-zinc-300'
+                          }`}
                         >
-                          <div className="flex items-start justify-between gap-3">
-                            <div className="flex items-center gap-2.5">
-                              <div className="w-9 h-9 rounded-full bg-slate-900 text-white font-bold text-xs flex items-center justify-center shrink-0">
-                                {admin.name.charAt(0).toUpperCase()}
-                              </div>
-                              <div>
-                                <div className="font-bold text-xs text-slate-900 flex items-center gap-1.5">
-                                  <span>{admin.name}</span>
-                                  {admin.id === currentAdminUser.id && (
-                                    <span className="text-[9px] text-slate-700 bg-slate-100 px-1.5 py-0.2 rounded font-normal border border-slate-200">
-                                      You
-                                    </span>
-                                  )}
-                                </div>
-                                <div className="text-[11px] text-slate-500">{admin.email}</div>
-                              </div>
+                          <div className="space-y-1.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className={`inline-flex items-center gap-1.5 text-xs font-semibold ${r.titleText}`}>
+                                <span className={`w-2 h-2 rounded-full ${r.dot} shrink-0`} />
+                                <span>{r.role}</span>
+                              </span>
+                              {isFiltered && (
+                                <span className="text-[11px] font-medium text-zinc-500">Filtered</span>
+                              )}
                             </div>
+                            <p className="text-xs text-zinc-500 leading-relaxed">{r.summary}</p>
+                          </div>
 
-                            <span
-                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                                admin.status === 'active'
-                                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                                  : 'bg-slate-100 text-slate-500 border border-slate-200'
-                              }`}
-                            >
-                              <span
-                                className={`w-1.5 h-1.5 rounded-full ${
-                                  admin.status === 'active' ? 'bg-emerald-500' : 'bg-slate-400'
-                                }`}
-                              />
-                              <span className="capitalize">{admin.status}</span>
+                          <div className="pt-2 border-t border-zinc-100 flex items-center justify-between text-[11px] text-zinc-600 tabular-nums">
+                            <span className="font-medium">{permCount} permissions</span>
+                            <span className="text-zinc-400">
+                              {memberCount} {memberCount === 1 ? 'member' : 'members'}
                             </span>
                           </div>
-
-                          <div className="flex items-center justify-between text-xs pt-1 border-t border-slate-200/60">
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              <span
-                                className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] border ${badgeInfo.colorClass}`}
-                              >
-                                <span>{admin.role}</span>
-                              </span>
-                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-white text-slate-600 border border-slate-200 font-semibold">
-                                {userPerms.length} Perms
-                              </span>
-                            </div>
-
-                            {admin.mobile && (
-                              <span className="text-[11px] text-slate-500 flex items-center gap-1">
-                                <Phone className="w-3 h-3 text-slate-400" />
-                                {admin.mobile}
-                              </span>
-                            )}
-                          </div>
-
-                          <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200/60 flex-wrap">
-                            {admin.status === 'active' && admin.id !== currentAdminUser.id && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  switchAdminUser(admin);
-                                  setActiveTab(getDefaultTabForRole(admin));
-                                }}
-                                className="px-3 py-1 bg-slate-900 text-white rounded-lg text-xs font-semibold transition cursor-pointer"
-                              >
-                                Preview Role
-                              </button>
-                            )}
-                            {admin.role !== 'Super Admin' ? (
-                              <>
-                                <button
-                                  type="button"
-                                  onClick={() => handleOpenPermissionEditor(admin)}
-                                  className="px-3 py-1 bg-white hover:bg-slate-100 border border-slate-200 text-slate-800 rounded-lg text-xs font-semibold transition cursor-pointer"
-                                >
-                                  Permissions
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => handleToggleAdminStatus(admin.id)}
-                                  className="px-3 py-1 bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 rounded-lg text-xs font-semibold transition cursor-pointer"
-                                >
-                                  {admin.status === 'active' ? 'Disable' : 'Enable'}
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => handleDeleteAdminUser(admin.id, admin.name)}
-                                  className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition cursor-pointer"
-                                  title="Delete staff account"
-                                >
-                                  <Trash2 className="w-4 h-4" />
-                                </button>
-                              </>
-                            ) : (
-                              <span className="text-[10px] text-slate-400 font-semibold px-2 py-0.5 bg-slate-100 rounded">
-                                Owner
-                              </span>
-                            )}
-                          </div>
-                        </div>
+                        </button>
                       );
                     })}
                   </div>
-                </div>
+                </section>
+
+                {/* SECTION D – STAFF ACTIVITY TRACKER */}
+                <StaffActivityMonitor mode="super_admin" title="Staff Activity Tracker" />
               </div>
             ) : (
               <AccessDeniedNotice
@@ -5202,109 +4164,108 @@ export const AdminPanel: React.FC = () => {
       {/* ============================================================ */}
       {isAddAdminModalOpen && can('manage_admins') && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/65 backdrop-blur-xs overscroll-contain animate-in fade-in"
+          className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/50 backdrop-blur-xs overscroll-contain animate-in fade-in"
           onClick={(e) => {
             if (e.target === e.currentTarget) handleCloseAddAdminModal();
           }}
         >
           <div
-            className="relative bg-white rounded-2xl max-w-lg w-full max-h-[90vh] sm:max-h-[86vh] shadow-2xl border border-slate-200 flex flex-col overflow-hidden animate-in zoom-in-95 duration-150"
+            className="relative bg-white rounded-xl max-w-lg w-full max-h-[90vh] sm:max-h-[86vh] shadow-xl border border-zinc-200 flex flex-col overflow-hidden animate-in zoom-in-95 duration-150"
             onClick={(e) => e.stopPropagation()}
           >
-            {/* Sticky Header with prominent Close Cross Button */}
-            <div className="sticky top-0 z-20 flex items-center justify-between border-b border-slate-100 px-5 sm:px-6 py-3.5 bg-white/95 backdrop-blur-xs shrink-0">
-              <div className="flex items-center gap-2.5">
-                <div className="w-8 h-8 rounded-lg bg-slate-100 text-slate-800 flex items-center justify-center shrink-0">
-                  <Users className="w-4 h-4" />
-                </div>
-                <div>
-                  <h3 className="text-sm sm:text-base font-bold text-slate-900 leading-tight">Add New Admin</h3>
-                  <p className="text-[11px] text-slate-500">Create staff account with role &amp; granular permissions</p>
-                </div>
+            {/* Sticky Header */}
+            <div className="sticky top-0 z-20 flex items-center justify-between border-b border-zinc-100 px-5 py-3.5 bg-white shrink-0">
+              <div>
+                <h3 className="text-sm font-semibold text-zinc-900">Add Admin</h3>
+                <p className="text-[11px] text-zinc-500 mt-0.5">
+                  Create a staff account with role and granular permissions.
+                </p>
               </div>
               <button
                 type="button"
                 onClick={handleCloseAddAdminModal}
-                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-900 hover:bg-slate-100 transition cursor-pointer"
+                className="p-1.5 rounded-md text-zinc-400 hover:text-zinc-900 hover:bg-zinc-100 transition cursor-pointer"
                 title="Close modal (Esc)"
               >
-                <X className="w-5 h-5" />
+                <X className="w-4 h-4" />
               </button>
             </div>
 
             {/* Scrollable Form Body */}
             <form onSubmit={handleCreateAdmin} noValidate className="flex flex-col flex-1 min-h-0 overflow-hidden">
-              <div className="flex-1 overflow-y-auto px-5 sm:px-6 py-4 space-y-4 overscroll-contain">
+              <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4 overscroll-contain">
                 {adminMgmtError && (
-                  <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs font-semibold text-rose-800 flex items-center gap-2">
-                    <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+                  <div className="px-3 py-2.5 bg-rose-50 border border-rose-200 rounded-lg text-xs font-medium text-rose-800 flex items-center gap-2">
+                    <AlertTriangle className="w-3.5 h-3.5 text-rose-600 shrink-0" />
                     <span>{adminMgmtError}</span>
                   </div>
                 )}
 
-                <div>
-                  <label htmlFor="add-admin-name" className="block text-xs font-bold text-slate-700 mb-1">
-                    Full Name <span className="text-rose-500">*</span>
-                  </label>
-                  <input
-                    id="add-admin-name"
-                    type="text"
-                    placeholder="e.g. Priya Nair"
-                    value={newAdminName}
-                    onChange={(e) => {
-                      setNewAdminName(e.target.value);
-                      if (formErrors.name) setFormErrors((prev) => ({ ...prev, name: undefined }));
-                      if (adminMgmtError) setAdminMgmtError(null);
-                    }}
-                    aria-invalid={!!formErrors.name}
-                    aria-describedby={formErrors.name ? 'add-admin-name-error' : undefined}
-                    className={`w-full text-xs px-3.5 py-2.5 rounded-xl border outline-none transition ${
-                      formErrors.name
-                        ? 'border-rose-400 bg-rose-50/20 focus:border-rose-500 focus:ring-1 focus:ring-rose-500'
-                        : 'border-slate-200 focus:border-slate-900 focus:ring-1 focus:ring-slate-900'
-                    }`}
-                  />
-                  {formErrors.name && (
-                    <p id="add-admin-name-error" className="text-[11px] text-rose-600 font-medium mt-1.5 flex items-center gap-1.5">
-                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                      <span>{formErrors.name}</span>
-                    </p>
-                  )}
-                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label htmlFor="add-admin-name" className="block text-xs font-medium text-zinc-700 mb-1">
+                      Full Name <span className="text-rose-500">*</span>
+                    </label>
+                    <input
+                      id="add-admin-name"
+                      type="text"
+                      placeholder="e.g. Priya Nair"
+                      value={newAdminName}
+                      onChange={(e) => {
+                        setNewAdminName(e.target.value);
+                        if (formErrors.name) setFormErrors((prev) => ({ ...prev, name: undefined }));
+                        if (adminMgmtError) setAdminMgmtError(null);
+                      }}
+                      aria-invalid={!!formErrors.name}
+                      aria-describedby={formErrors.name ? 'add-admin-name-error' : undefined}
+                      className={`w-full h-9 text-xs px-3 rounded-lg border outline-none transition ${
+                        formErrors.name
+                          ? 'border-rose-400 bg-rose-50/20 focus:border-rose-500'
+                          : 'border-zinc-200 hover:border-zinc-300 focus:border-zinc-900 focus:ring-1 focus:ring-zinc-900/15'
+                      }`}
+                    />
+                    {formErrors.name && (
+                      <p id="add-admin-name-error" className="text-[11px] text-rose-600 mt-1 flex items-center gap-1">
+                        <AlertCircle className="w-3 h-3 shrink-0" />
+                        <span>{formErrors.name}</span>
+                      </p>
+                    )}
+                  </div>
 
-                <div>
-                  <label htmlFor="add-admin-email" className="block text-xs font-bold text-slate-700 mb-1">
-                    Email Address <span className="text-rose-500">*</span>
-                  </label>
-                  <input
-                    id="add-admin-email"
-                    type="email"
-                    placeholder="staff@redmode.in"
-                    value={newAdminEmail}
-                    onChange={(e) => {
-                      setNewAdminEmail(e.target.value);
-                      if (formErrors.email) setFormErrors((prev) => ({ ...prev, email: undefined }));
-                      if (adminMgmtError) setAdminMgmtError(null);
-                    }}
-                    aria-invalid={!!formErrors.email}
-                    aria-describedby={formErrors.email ? 'add-admin-email-error' : undefined}
-                    className={`w-full text-xs px-3.5 py-2.5 rounded-xl border outline-none transition ${
-                      formErrors.email
-                        ? 'border-rose-400 bg-rose-50/20 focus:border-rose-500 focus:ring-1 focus:ring-rose-500'
-                        : 'border-slate-200 focus:border-slate-900 focus:ring-1 focus:ring-slate-900'
-                    }`}
-                  />
-                  {formErrors.email && (
-                    <p id="add-admin-email-error" className="text-[11px] text-rose-600 font-medium mt-1.5 flex items-center gap-1.5">
-                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                      <span>{formErrors.email}</span>
-                    </p>
-                  )}
+                  <div>
+                    <label htmlFor="add-admin-email" className="block text-xs font-medium text-zinc-700 mb-1">
+                      Email Address <span className="text-rose-500">*</span>
+                    </label>
+                    <input
+                      id="add-admin-email"
+                      type="email"
+                      placeholder="staff@redmode.in"
+                      value={newAdminEmail}
+                      onChange={(e) => {
+                        setNewAdminEmail(e.target.value);
+                        if (formErrors.email) setFormErrors((prev) => ({ ...prev, email: undefined }));
+                        if (adminMgmtError) setAdminMgmtError(null);
+                      }}
+                      aria-invalid={!!formErrors.email}
+                      aria-describedby={formErrors.email ? 'add-admin-email-error' : undefined}
+                      className={`w-full h-9 text-xs px-3 rounded-lg border outline-none transition ${
+                        formErrors.email
+                          ? 'border-rose-400 bg-rose-50/20 focus:border-rose-500'
+                          : 'border-zinc-200 hover:border-zinc-300 focus:border-zinc-900 focus:ring-1 focus:ring-zinc-900/15'
+                      }`}
+                    />
+                    {formErrors.email && (
+                      <p id="add-admin-email-error" className="text-[11px] text-rose-600 mt-1 flex items-center gap-1">
+                        <AlertCircle className="w-3 h-3 shrink-0" />
+                        <span>{formErrors.email}</span>
+                      </p>
+                    )}
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
-                    <label htmlFor="add-admin-mobile" className="block text-xs font-bold text-slate-700 mb-1">
+                    <label htmlFor="add-admin-mobile" className="block text-xs font-medium text-zinc-700 mb-1">
                       Mobile Number
                     </label>
                     <input
@@ -5319,22 +4280,22 @@ export const AdminPanel: React.FC = () => {
                       }}
                       aria-invalid={!!formErrors.mobile}
                       aria-describedby={formErrors.mobile ? 'add-admin-mobile-error' : undefined}
-                      className={`w-full text-xs px-3.5 py-2.5 rounded-xl border outline-none transition ${
+                      className={`w-full h-9 text-xs px-3 rounded-lg border outline-none transition ${
                         formErrors.mobile
-                          ? 'border-rose-400 bg-rose-50/20 focus:border-rose-500 focus:ring-1 focus:ring-rose-500'
-                          : 'border-slate-200 focus:border-slate-900 focus:ring-1 focus:ring-slate-900'
+                          ? 'border-rose-400 bg-rose-50/20 focus:border-rose-500'
+                          : 'border-zinc-200 hover:border-zinc-300 focus:border-zinc-900 focus:ring-1 focus:ring-zinc-900/15'
                       }`}
                     />
                     {formErrors.mobile && (
-                      <p id="add-admin-mobile-error" className="text-[11px] text-rose-600 font-medium mt-1.5 flex items-center gap-1.5">
-                        <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                      <p id="add-admin-mobile-error" className="text-[11px] text-rose-600 mt-1 flex items-center gap-1">
+                        <AlertCircle className="w-3 h-3 shrink-0" />
                         <span>{formErrors.mobile}</span>
                       </p>
                     )}
                   </div>
 
                   <div>
-                    <label htmlFor="add-admin-password" className="block text-xs font-bold text-slate-700 mb-1">
+                    <label htmlFor="add-admin-password" className="block text-xs font-medium text-zinc-700 mb-1">
                       Initial Password
                     </label>
                     <input
@@ -5349,15 +4310,15 @@ export const AdminPanel: React.FC = () => {
                       }}
                       aria-invalid={!!formErrors.password}
                       aria-describedby={formErrors.password ? 'add-admin-password-error' : undefined}
-                      className={`w-full text-xs px-3.5 py-2.5 rounded-xl border outline-none transition ${
+                      className={`w-full h-9 text-xs px-3 rounded-lg border outline-none transition ${
                         formErrors.password
-                          ? 'border-rose-400 bg-rose-50/20 focus:border-rose-500 focus:ring-1 focus:ring-rose-500'
-                          : 'border-slate-200 focus:border-slate-900 focus:ring-1 focus:ring-slate-900'
+                          ? 'border-rose-400 bg-rose-50/20 focus:border-rose-500'
+                          : 'border-zinc-200 hover:border-zinc-300 focus:border-zinc-900 focus:ring-1 focus:ring-zinc-900/15'
                       }`}
                     />
                     {formErrors.password && (
-                      <p id="add-admin-password-error" className="text-[11px] text-rose-600 font-medium mt-1.5 flex items-center gap-1.5">
-                        <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                      <p id="add-admin-password-error" className="text-[11px] text-rose-600 mt-1 flex items-center gap-1">
+                        <AlertCircle className="w-3 h-3 shrink-0" />
                         <span>{formErrors.password}</span>
                       </p>
                     )}
@@ -5365,90 +4326,80 @@ export const AdminPanel: React.FC = () => {
                 </div>
 
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                  <label className="block text-xs font-medium text-zinc-700 mb-1.5">
                     Assign Role <span className="text-rose-500">*</span>
                   </label>
                   <div
-                    className={`space-y-2 rounded-xl p-1 transition ${
-                      formErrors.role ? 'ring-1 ring-rose-400 bg-rose-50/20' : ''
+                    className={`space-y-2 rounded-lg transition ${
+                      formErrors.role ? 'ring-1 ring-rose-400 p-1 bg-rose-50/20' : ''
                     }`}
                     role="radiogroup"
                     aria-invalid={!!formErrors.role}
                     aria-describedby={formErrors.role ? 'add-admin-role-error' : undefined}
                   >
-                    <label className={`flex items-start gap-3 p-3 rounded-xl border cursor-pointer transition ${newAdminRole === 'Listing Admin' ? 'border-slate-900 bg-slate-50' : 'border-slate-200 hover:bg-slate-50'}`}>
-                      <input
-                        type="radio"
-                        name="adminRole"
-                        value="Listing Admin"
-                        checked={newAdminRole === 'Listing Admin'}
-                        onChange={() => {
-                          setNewAdminRole('Listing Admin');
-                          setNewAdminPermissions(getDefaultPermissionsForRole('Listing Admin'));
-                          if (formErrors.role) setFormErrors((prev) => ({ ...prev, role: undefined }));
-                          if (adminMgmtError) setAdminMgmtError(null);
-                        }}
-                        className="mt-0.5 text-slate-900 focus:ring-slate-900"
-                      />
-                      <div>
-                        <div className="text-xs font-bold text-slate-900">Listing Admin</div>
-                        <div className="text-[11px] text-slate-500">Access to Product Catalog, Add/Edit Listings, Color Variants, Inventory &amp; Categories. Strictly NO access to Orders, Labels, Revenue, or Settings.</div>
-                      </div>
-                    </label>
-
-                    <label className={`flex items-start gap-3 p-3 rounded-xl border cursor-pointer transition ${newAdminRole === 'Label Admin' ? 'border-slate-900 bg-slate-50' : 'border-slate-200 hover:bg-slate-50'}`}>
-                      <input
-                        type="radio"
-                        name="adminRole"
-                        value="Label Admin"
-                        checked={newAdminRole === 'Label Admin'}
-                        onChange={() => {
-                          setNewAdminRole('Label Admin');
-                          setNewAdminPermissions(getDefaultPermissionsForRole('Label Admin'));
-                          if (formErrors.role) setFormErrors((prev) => ({ ...prev, role: undefined }));
-                          if (adminMgmtError) setAdminMgmtError(null);
-                        }}
-                        className="mt-0.5 text-slate-900 focus:ring-slate-900"
-                      />
-                      <div>
-                        <div className="text-xs font-bold text-slate-900">Label Admin</div>
-                        <div className="text-[11px] text-slate-500">Access to Orders, Shipping Labels, AWB generation, manifests &amp; shipment tracking. Strictly NO access to Catalog, Revenue, or Analytics.</div>
-                      </div>
-                    </label>
-
-                    <label className={`flex items-start gap-3 p-3 rounded-xl border cursor-pointer transition ${newAdminRole === 'Listing + Label Admin' ? 'border-slate-900 bg-slate-50' : 'border-slate-200 hover:bg-slate-50'}`}>
-                      <input
-                        type="radio"
-                        name="adminRole"
-                        value="Listing + Label Admin"
-                        checked={newAdminRole === 'Listing + Label Admin'}
-                        onChange={() => {
-                          setNewAdminRole('Listing + Label Admin');
-                          setNewAdminPermissions(getDefaultPermissionsForRole('Listing + Label Admin'));
-                          if (formErrors.role) setFormErrors((prev) => ({ ...prev, role: undefined }));
-                          if (adminMgmtError) setAdminMgmtError(null);
-                        }}
-                        className="mt-0.5 text-slate-900 focus:ring-slate-900"
-                      />
-                      <div>
-                        <div className="text-xs font-bold text-slate-900">Listing + Label Admin</div>
-                        <div className="text-[11px] text-slate-500">Manage products, listings &amp; inventory PLUS complete order label &amp; shipping capabilities.</div>
-                      </div>
-                    </label>
+                    {(
+                      [
+                        {
+                          value: 'Listing Admin' as const,
+                          dot: 'bg-violet-500',
+                          desc: 'Catalog, Add/Edit Listings, Color Variants, Inventory & Categories. No Orders, Revenue or Settings.',
+                        },
+                        {
+                          value: 'Label Admin' as const,
+                          dot: 'bg-emerald-600',
+                          desc: 'Orders Desk, Shipping Labels, AWB generation, manifests & shipment tracking. No Catalog or Revenue.',
+                        },
+                        {
+                          value: 'Listing + Label Admin' as const,
+                          dot: 'bg-blue-600',
+                          desc: 'Manage products, listings & inventory plus complete order label & shipping dispatch.',
+                        },
+                      ]
+                    ).map((opt) => (
+                      <label
+                        key={opt.value}
+                        className={`flex items-start gap-2.5 p-3 rounded-lg border cursor-pointer transition ${
+                          newAdminRole === opt.value
+                            ? 'border-zinc-900 bg-zinc-50'
+                            : 'border-zinc-200 hover:bg-zinc-50/70'
+                        }`}
+                      >
+                        <input
+                          type="radio"
+                          name="adminRole"
+                          value={opt.value}
+                          checked={newAdminRole === opt.value}
+                          onChange={() => {
+                            setNewAdminRole(opt.value);
+                            setNewAdminPermissions(getDefaultPermissionsForRole(opt.value));
+                            if (formErrors.role) setFormErrors((prev) => ({ ...prev, role: undefined }));
+                            if (adminMgmtError) setAdminMgmtError(null);
+                          }}
+                          className="mt-0.5 accent-zinc-900"
+                        />
+                        <div>
+                          <div className="text-xs font-semibold text-zinc-900 flex items-center gap-1.5">
+                            <span className={`w-1.5 h-1.5 rounded-full ${opt.dot}`} />
+                            <span>{opt.value}</span>
+                          </div>
+                          <div className="text-[11px] text-zinc-500 mt-0.5 leading-snug">{opt.desc}</div>
+                        </div>
+                      </label>
+                    ))}
                   </div>
                   {formErrors.role && (
-                    <p id="add-admin-role-error" className="text-[11px] text-rose-600 font-medium mt-1.5 flex items-center gap-1.5">
-                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                    <p id="add-admin-role-error" className="text-[11px] text-rose-600 mt-1 flex items-center gap-1">
+                      <AlertCircle className="w-3 h-3 shrink-0" />
                       <span>{formErrors.role}</span>
                     </p>
                   )}
                 </div>
 
                 {/* Granular Permission Checkboxes */}
-                <div className="border border-slate-200 rounded-xl p-3.5 bg-slate-50/60 space-y-2.5">
+                <div className="border border-zinc-200 rounded-lg p-3 bg-zinc-50/70 space-y-2">
                   <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold text-slate-800">
-                      Granular UI Permissions ({newAdminPermissions.length} active)
+                    <span className="text-xs font-medium text-zinc-800 tabular-nums">
+                      Granular Permissions ({newAdminPermissions.length} selected)
                     </span>
                     {newAdminRole && (
                       <button
@@ -5460,9 +4411,9 @@ export const AdminPanel: React.FC = () => {
                             )
                           )
                         }
-                        className="text-[10px] font-semibold text-slate-600 hover:text-slate-900 underline cursor-pointer"
+                        className="text-[11px] font-medium text-zinc-600 hover:text-zinc-900 underline underline-offset-2 cursor-pointer"
                       >
-                        Reset to Role Default
+                        Reset to role default
                       </button>
                     )}
                   </div>
@@ -5472,10 +4423,10 @@ export const AdminPanel: React.FC = () => {
                       return (
                         <label
                           key={perm.key}
-                          className={`flex items-start gap-2 p-2 rounded-lg border text-[11px] cursor-pointer transition ${
+                          className={`flex items-start gap-2 p-2 rounded-md border text-[11px] cursor-pointer transition ${
                             checked
-                              ? 'bg-white border-slate-300 text-slate-900 font-semibold'
-                              : 'bg-transparent border-slate-200/70 text-slate-500'
+                              ? 'bg-white border-zinc-300 text-zinc-900 font-medium'
+                              : 'bg-transparent border-zinc-200/70 text-zinc-500'
                           }`}
                         >
                           <input
@@ -5492,7 +4443,7 @@ export const AdminPanel: React.FC = () => {
                                 );
                               }
                             }}
-                            className="mt-0.5 rounded text-slate-900 focus:ring-slate-900"
+                            className="mt-0.5 rounded accent-zinc-900"
                           />
                           <span className="leading-tight">{perm.label}</span>
                         </label>
@@ -5503,17 +4454,17 @@ export const AdminPanel: React.FC = () => {
               </div>
 
               {/* Sticky Footer */}
-              <div className="sticky bottom-0 z-20 flex items-center justify-end gap-2.5 px-5 sm:px-6 py-3 bg-slate-50/95 backdrop-blur-xs border-t border-slate-100 shrink-0">
+              <div className="sticky bottom-0 z-20 flex items-center justify-end gap-2 px-5 py-3 bg-zinc-50 border-t border-zinc-100 shrink-0">
                 <button
                   type="button"
                   onClick={handleCloseAddAdminModal}
-                  className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-bold text-slate-700 hover:bg-white transition cursor-pointer"
+                  className="h-9 px-3.5 rounded-lg border border-zinc-200 bg-white text-xs font-medium text-zinc-700 hover:bg-zinc-50 transition cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 rounded-xl bg-slate-900 hover:bg-black text-white text-xs font-bold transition shadow-xs cursor-pointer active:scale-95"
+                  className="h-9 px-4 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-white text-xs font-semibold transition cursor-pointer"
                 >
                   Add Admin
                 </button>
@@ -5524,50 +4475,73 @@ export const AdminPanel: React.FC = () => {
       )}
 
       {/* ============================================================ */}
-      {/* GRANULAR PERMISSION EDITOR MODAL (Super Admin Only)          */}
+      {/* EDIT STAFF & GRANULAR PERMISSION EDITOR MODAL                */}
       {/* ============================================================ */}
       {permissionEditorUser && can('manage_admins') && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/65 backdrop-blur-xs overscroll-contain animate-in fade-in"
+          className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/50 backdrop-blur-xs overscroll-contain animate-in fade-in"
           onClick={(e) => {
             if (e.target === e.currentTarget) setPermissionEditorUser(null);
           }}
         >
           <div
-            className="relative bg-white rounded-2xl max-w-2xl w-full max-h-[90vh] shadow-2xl border border-slate-200 flex flex-col overflow-hidden animate-in zoom-in-95 duration-150"
+            className="relative bg-white rounded-xl max-w-2xl w-full max-h-[90vh] shadow-xl border border-zinc-200 flex flex-col overflow-hidden animate-in zoom-in-95 duration-150"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between border-b border-slate-100 px-5 sm:px-6 py-4 bg-white shrink-0">
+            <div className="flex items-center justify-between border-b border-zinc-100 px-5 py-3.5 bg-white shrink-0">
               <div>
-                <h3 className="text-base font-bold text-slate-900">
-                  Granular Permissions — {permissionEditorUser.name}
+                <h3 className="text-sm font-semibold text-zinc-900">
+                  Edit Staff &amp; Permissions — {permissionEditorUser.name}
                 </h3>
-                <p className="text-xs text-slate-500">
-                  {permissionEditorUser.email} • Customize role preset and individual UI capabilities
+                <p className="text-[11px] text-zinc-500 mt-0.5">
+                  {permissionEditorUser.email}
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => setPermissionEditorUser(null)}
-                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-900 hover:bg-slate-100 transition cursor-pointer"
+                className="p-1.5 rounded-md text-zinc-400 hover:text-zinc-900 hover:bg-zinc-100 transition cursor-pointer"
               >
-                <X className="w-5 h-5" />
+                <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="flex-1 overflow-y-auto px-5 sm:px-6 py-4 space-y-5">
+            <div className="flex-1 overflow-y-auto px-5 py-4 space-y-5">
+              {/* Staff Details Row */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-zinc-700 mb-1">Full Name</label>
+                  <input
+                    type="text"
+                    value={permissionEditorNameDraft}
+                    onChange={(e) => setPermissionEditorNameDraft(e.target.value)}
+                    className="w-full h-9 px-3 rounded-lg text-xs text-zinc-900 bg-white border border-zinc-200 hover:border-zinc-300 focus:border-zinc-900 outline-none transition"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-zinc-700 mb-1">Contact Number</label>
+                  <input
+                    type="tel"
+                    placeholder="+91 98765 43210"
+                    value={permissionEditorMobileDraft}
+                    onChange={(e) => setPermissionEditorMobileDraft(e.target.value)}
+                    className="w-full h-9 px-3 rounded-lg text-xs text-zinc-900 bg-white border border-zinc-200 hover:border-zinc-300 focus:border-zinc-900 outline-none transition"
+                  />
+                </div>
+              </div>
+
               {/* Role Preset Switcher */}
               <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <label className="text-xs font-bold text-slate-800">Assigned Staff Role Preset</label>
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs font-medium text-zinc-800">Assigned Role Preset</label>
                   <button
                     type="button"
                     onClick={() =>
                       setPermissionEditorDraft(getDefaultPermissionsForRole(permissionEditorRoleDraft))
                     }
-                    className="text-xs font-semibold text-red-600 hover:text-red-700 cursor-pointer"
+                    className="text-[11px] font-medium text-zinc-600 hover:text-zinc-900 underline underline-offset-2 cursor-pointer"
                   >
-                    Reset to {permissionEditorRoleDraft} Defaults
+                    Reset to {permissionEditorRoleDraft} defaults
                   </button>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
@@ -5579,16 +4553,16 @@ export const AdminPanel: React.FC = () => {
                         setPermissionEditorRoleDraft(r);
                         setPermissionEditorDraft(getDefaultPermissionsForRole(r));
                       }}
-                      className={`p-2.5 rounded-xl border text-left transition cursor-pointer ${
+                      className={`p-2.5 rounded-lg border text-left transition cursor-pointer ${
                         permissionEditorRoleDraft === r
-                          ? 'border-slate-900 bg-slate-900 text-white'
-                          : 'border-slate-200 bg-slate-50 hover:bg-white text-slate-800'
+                          ? 'border-zinc-900 bg-zinc-900 text-white'
+                          : 'border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-800'
                       }`}
                     >
-                      <div className="text-xs font-bold">{r}</div>
+                      <div className="text-xs font-semibold">{r}</div>
                       <div
-                        className={`text-[10px] mt-0.5 ${
-                          permissionEditorRoleDraft === r ? 'text-slate-300' : 'text-slate-500'
+                        className={`text-[11px] mt-0.5 tabular-nums ${
+                          permissionEditorRoleDraft === r ? 'text-zinc-300' : 'text-zinc-500'
                         }`}
                       >
                         {getDefaultPermissionsForRole(r).length} default permissions
@@ -5612,7 +4586,7 @@ export const AdminPanel: React.FC = () => {
                 );
                 return (
                   <div key={cat} className="space-y-2">
-                    <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 border-b border-slate-100 pb-1">
+                    <h4 className="text-xs font-semibold text-zinc-600 border-b border-zinc-100 pb-1">
                       {cat}
                     </h4>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -5621,10 +4595,10 @@ export const AdminPanel: React.FC = () => {
                         return (
                           <label
                             key={perm.key}
-                            className={`flex items-start gap-2.5 p-2.5 rounded-xl border cursor-pointer transition ${
+                            className={`flex items-start gap-2.5 p-2.5 rounded-lg border cursor-pointer transition ${
                               isChecked
-                                ? 'bg-slate-50 border-slate-900/80'
-                                : 'bg-white border-slate-200 hover:bg-slate-50/50'
+                                ? 'bg-zinc-50 border-zinc-900/70'
+                                : 'bg-white border-zinc-200 hover:bg-zinc-50/50'
                             }`}
                           >
                             <input
@@ -5641,11 +4615,11 @@ export const AdminPanel: React.FC = () => {
                                   );
                                 }
                               }}
-                              className="mt-0.5 rounded text-slate-900 focus:ring-slate-900"
+                              className="mt-0.5 rounded accent-zinc-900"
                             />
                             <div>
-                              <div className="text-xs font-bold text-slate-900">{perm.label}</div>
-                              <div className="text-[10px] text-slate-500 leading-snug mt-0.5">
+                              <div className="text-xs font-medium text-zinc-900">{perm.label}</div>
+                              <div className="text-[11px] text-zinc-500 leading-snug mt-0.5">
                                 {perm.description}
                               </div>
                             </div>
@@ -5658,26 +4632,66 @@ export const AdminPanel: React.FC = () => {
               })}
             </div>
 
-            <div className="flex items-center justify-between px-5 sm:px-6 py-3.5 bg-slate-50 border-t border-slate-100 shrink-0">
-              <span className="text-xs font-semibold text-slate-600">
+            <div className="flex items-center justify-between px-5 py-3 bg-zinc-50 border-t border-zinc-100 shrink-0">
+              <span className="text-xs font-medium text-zinc-600 tabular-nums">
                 {permissionEditorDraft.length} permissions enabled
               </span>
               <div className="flex items-center gap-2">
                 <button
                   type="button"
                   onClick={() => setPermissionEditorUser(null)}
-                  className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-bold text-slate-700 hover:bg-white transition cursor-pointer"
+                  className="h-9 px-3.5 rounded-lg border border-zinc-200 bg-white text-xs font-medium text-zinc-700 hover:bg-zinc-50 transition cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
                   type="button"
                   onClick={handleSavePermissionEditor}
-                  className="px-5 py-2 rounded-xl bg-slate-900 hover:bg-black text-white text-xs font-bold transition cursor-pointer"
+                  className="h-9 px-4 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-white text-xs font-semibold transition cursor-pointer"
                 >
-                  Save Permissions
+                  Save Changes
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ============================================================ */}
+      {/* DELETE STAFF CONFIRMATION MODAL                              */}
+      {/* ============================================================ */}
+      {adminPendingDelete && can('manage_admins') && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs animate-in fade-in"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setAdminPendingDelete(null);
+          }}
+        >
+          <div
+            className="bg-white rounded-xl max-w-sm w-full p-5 shadow-xl border border-zinc-200 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="space-y-1">
+              <h3 className="text-sm font-semibold text-zinc-900">Remove Staff Account</h3>
+              <p className="text-xs text-zinc-500 leading-relaxed">
+                Are you sure you want to remove <span className="font-medium text-zinc-800">{adminPendingDelete.name}</span>? They will immediately lose access to the admin panel.
+              </p>
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-zinc-100">
+              <button
+                type="button"
+                onClick={() => setAdminPendingDelete(null)}
+                className="h-9 px-3.5 rounded-lg border border-zinc-200 bg-white text-xs font-medium text-zinc-700 hover:bg-zinc-50 transition cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDeleteAdminUser}
+                className="h-9 px-4 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold transition cursor-pointer"
+              >
+                Remove Staff
+              </button>
             </div>
           </div>
         </div>

@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { getAdminAuthHeaders as buildAdminAuthHeaders, setAdminSessionToken } from '../../utils/authSession';
 import {
   User,
   Shield,
@@ -296,14 +297,7 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
   const [isLoggedOutOtherDevices, setIsLoggedOutOtherDevices] = useState(false);
 
   const getAdminAuthHeaders = (): Record<string, string> => {
-    const token =
-      sessionStorage.getItem('redmode_admin_token') ||
-      localStorage.getItem('redmode_admin_token') ||
-      '';
-    return {
-      'Content-Type': 'application/json',
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    };
+    return buildAdminAuthHeaders(true);
   };
 
   const handleUpdatePassword = async (e: React.FormEvent) => {
@@ -312,8 +306,8 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
       showStatus('Please enter your current security password.', 'error');
       return;
     }
-    if (newPassword.length < 6) {
-      showStatus('New password must be at least 6 characters long.', 'error');
+    if (newPassword.length < 8) {
+      showStatus('New password must be at least 8 characters long.', 'error');
       return;
     }
     if (newPassword !== confirmPassword) {
@@ -338,10 +332,7 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
       }
 
       if (data.token) {
-        sessionStorage.setItem('redmode_admin_token', data.token);
-        if (localStorage.getItem('redmode_admin_trusted') === 'true') {
-          localStorage.setItem('redmode_admin_token', data.token);
-        }
+        setAdminSessionToken(String(data.token));
       }
 
       setCurrentPassword('');
@@ -367,10 +358,7 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
       }
 
       if (data.token) {
-        sessionStorage.setItem('redmode_admin_token', data.token);
-        if (localStorage.getItem('redmode_admin_trusted') === 'true') {
-          localStorage.setItem('redmode_admin_token', data.token);
-        }
+        setAdminSessionToken(String(data.token));
       }
       setIsLoggedOutOtherDevices(true);
       showStatus('All other active device sessions have been invalidated on the server. ✅');
@@ -420,6 +408,8 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
         : '1807 Zakir Hussain Colony, Meerut, Uttar Pradesh, 250002, India',
     currency: settings.storeCurrency || 'INR (₹)',
     timezone: settings.storeTimezone || 'IST (Asia/Kolkata, UTC+05:30)',
+    prepaidDiscountAmount: Number(settings.prepaidDiscountAmount ?? 50),
+    codFee: Number(settings.codFee ?? settings.codCharges ?? 0),
   });
 
   const [logoInputUrl, setLogoInputUrl] = useState(settings.logoUrl || '/assets/2.png');
@@ -494,9 +484,12 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
       contactInfo: storeData.storeAddress,
       storeCurrency: storeData.currency,
       storeTimezone: storeData.timezone,
+      prepaidDiscountAmount: Math.max(0, Number(storeData.prepaidDiscountAmount) || 0),
+      codFee: Math.max(0, Number(storeData.codFee) || 0),
+      codCharges: Math.max(0, Number(storeData.codFee) || 0),
     };
     updateSettings(updated);
-    showStatus('Store preferences and brand settings saved successfully! ✅');
+    showStatus('Store preferences and checkout incentives saved successfully! ✅');
   };
 
   // -------------------------------------------------------------
@@ -935,6 +928,44 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
                     className="w-full text-xs font-semibold pl-10 pr-3.5 py-2.5 bg-slate-100 border border-slate-200 rounded-xl text-slate-600 outline-none"
                   />
                 </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                  Prepaid Instant Discount (₹ OFF)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={500}
+                  value={storeData.prepaidDiscountAmount}
+                  onChange={(e) =>
+                    setStoreData({ ...storeData, prepaidDiscountAmount: Math.max(0, Number(e.target.value) || 0) })
+                  }
+                  className="w-full text-xs font-mono font-bold px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:border-slate-900 outline-none"
+                />
+                <p className="text-[11px] text-slate-500 mt-1">
+                  Auto-applied on domestic Prepaid checkout (set 0 to disable).
+                </p>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                  COD Handling Fee (₹ Extra)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={300}
+                  value={storeData.codFee}
+                  onChange={(e) =>
+                    setStoreData({ ...storeData, codFee: Math.max(0, Number(e.target.value) || 0) })
+                  }
+                  className="w-full text-xs font-mono font-bold px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:border-slate-900 outline-none"
+                />
+                <p className="text-[11px] text-slate-500 mt-1">
+                  Optional fee on COD orders to encourage Prepaid conversions (default ₹0).
+                </p>
               </div>
 
               <div className="sm:col-span-2">

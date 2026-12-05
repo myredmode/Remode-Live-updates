@@ -19,6 +19,8 @@ import {
   ShieldCheck,
   X,
 } from 'lucide-react';
+import { CustomerEditOrderModal } from './CustomerEditOrderModal';
+import { isOrderModifiableBeforeDispatch } from '../utils/orderModification';
 
 export const MyAccount: React.FC = () => {
   const {
@@ -71,6 +73,9 @@ export const MyAccount: React.FC = () => {
   const [returnReason, setReturnReason] = useState('Size Exchange Needed');
   const [returnNotes, setReturnNotes] = useState('');
 
+  // Pre-Dispatch Edit Order (Address / Size / Color) modal state
+  const [editingOrder, setEditingOrder] = useState<Order | null>(null);
+
   const normalizePhone = (val: string = '') => {
     const digits = val.replace(/\D/g, '');
     if (digits.length === 12 && digits.startsWith('91')) return digits.slice(2);
@@ -84,7 +89,8 @@ export const MyAccount: React.FC = () => {
     return orders
       .filter((o) => {
         const orderPhone = normalizePhone(o.customer?.mobile || o.customer?.phone || '');
-        return orderPhone === customerMobile;
+        const acctPhone = normalizePhone(o.accountMobile || '');
+        return orderPhone === customerMobile || (acctPhone && acctPhone === customerMobile);
       })
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
   }, [orders, userProfile.isLoggedIn, customerMobile]);
@@ -415,6 +421,11 @@ export const MyAccount: React.FC = () => {
                           >
                             {order.orderStatus}
                           </span>
+                          {order.customerModifiedBeforeDispatch && (
+                            <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 border bg-emerald-50 text-emerald-700 border-emerald-200">
+                              Updated
+                            </span>
+                          )}
                         </div>
                         <p className="text-[11px] text-zinc-500 mt-0.5">
                           Placed on{' '}
@@ -484,6 +495,17 @@ export const MyAccount: React.FC = () => {
                           <Truck className="w-3.5 h-3.5" />
                           <span>Track Order</span>
                         </button>
+
+                        {isOrderModifiableBeforeDispatch(order) && (
+                          <button
+                            type="button"
+                            onClick={() => setEditingOrder(order)}
+                            className="px-3.5 py-2 border border-zinc-900 bg-zinc-950 hover:bg-zinc-800 text-white text-[11px] font-bold uppercase tracking-wider flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <Edit3 className="w-3.5 h-3.5" />
+                            <span>Edit Address / Size / Color</span>
+                          </button>
+                        )}
 
                         {isOrderCancellable(order.orderStatus) && (
                           <button
@@ -985,6 +1007,19 @@ export const MyAccount: React.FC = () => {
             </div>
           </form>
         </div>
+      )}
+      {/* Pre-Dispatch Edit Order Modal (Address / Size / Color) */}
+      {editingOrder && (
+        <CustomerEditOrderModal
+          order={editingOrder}
+          isOpen={Boolean(editingOrder)}
+          requesterMobile={customerMobile}
+          onClose={() => setEditingOrder(null)}
+          onSuccess={(_updated, msg) => {
+            setFeedbackMsg({ type: 'success', text: msg });
+            setTimeout(() => setFeedbackMsg(null), 5000);
+          }}
+        />
       )}
     </div>
   );

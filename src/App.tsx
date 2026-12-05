@@ -1,38 +1,90 @@
-import React, { useEffect, useRef, useCallback, useState } from 'react';
+import React, { useEffect, useRef, useCallback, useState, lazy, Suspense } from 'react';
 import { motion, AnimatePresence, useReducedMotion } from 'framer-motion';
 import { StoreProvider, useStore } from './context/StoreContext';
+import { verifyAdminSession } from './utils/authSession';
 import { Category } from './types';
 import { Header } from './components/Header';
 import { HomeView } from './components/HomeView';
-import { ProductDetail } from './components/ProductDetail';
 import { CartDrawer } from './components/CartDrawer';
-import { Checkout } from './components/Checkout';
-import { TrackOrder } from './components/TrackOrder';
-import { MyAccount } from './components/MyAccount';
-import { ContactUs } from './components/ContactUs';
-import { Catalogue } from './components/Catalogue';
-import { AllProductsPage } from './components/AllProductsPage';
-import { Blogs } from './components/Blogs';
-import { WishlistView } from './components/WishlistView';
-import { SearchModal } from './components/SearchModal';
 import { LoginModal } from './components/LoginModal';
 import { Footer } from './components/Footer';
-import { AdminPanel } from './components/admin/AdminPanel';
-import { AdminLoginGate } from './components/admin/AdminLoginGate';
 import { AdminSessionExpiredModal } from './components/admin/AdminSessionExpiredModal';
-import { PrivacyPolicy } from './components/PrivacyPolicy';
-import { TermsAndConditions } from './components/TermsAndConditions';
-import { CancellationPolicy } from './components/CancellationPolicy';
-import { ShippingPolicy } from './components/ShippingPolicy';
-import { ReturnsExchange } from './components/ReturnsExchange';
-import { StitchingServices } from './components/StitchingServices';
-import { SizeGuide } from './components/SizeGuide';
-import { FAQs } from './components/FAQs';
 import { SeoManager } from './components/SeoManager';
 import { resolveCanonicalPath } from './utils/seo';
 import { db } from './firebase';
 import { doc, getDoc } from 'firebase/firestore';
 import { useNavigationAnalytics } from './hooks/useNavigationAnalytics';
+
+// Lazy-loaded routes & heavy modules to keep storefront initial bundle fast and lightweight
+const ProductDetail = lazy(() =>
+  import('./components/ProductDetail').then((m) => ({ default: m.ProductDetail }))
+);
+const Checkout = lazy(() =>
+  import('./components/Checkout').then((m) => ({ default: m.Checkout }))
+);
+const TrackOrder = lazy(() =>
+  import('./components/TrackOrder').then((m) => ({ default: m.TrackOrder }))
+);
+const MyAccount = lazy(() =>
+  import('./components/MyAccount').then((m) => ({ default: m.MyAccount }))
+);
+const ContactUs = lazy(() =>
+  import('./components/ContactUs').then((m) => ({ default: m.ContactUs }))
+);
+const Catalogue = lazy(() =>
+  import('./components/Catalogue').then((m) => ({ default: m.Catalogue }))
+);
+const AllProductsPage = lazy(() =>
+  import('./components/AllProductsPage').then((m) => ({ default: m.AllProductsPage }))
+);
+const Blogs = lazy(() =>
+  import('./components/Blogs').then((m) => ({ default: m.Blogs }))
+);
+const WishlistView = lazy(() =>
+  import('./components/WishlistView').then((m) => ({ default: m.WishlistView }))
+);
+const SearchModal = lazy(() =>
+  import('./components/SearchModal').then((m) => ({ default: m.SearchModal }))
+);
+const AdminPanel = lazy(() =>
+  import('./components/admin/AdminPanel').then((m) => ({ default: m.AdminPanel }))
+);
+const AdminLoginGate = lazy(() =>
+  import('./components/admin/AdminLoginGate').then((m) => ({ default: m.AdminLoginGate }))
+);
+const PrivacyPolicy = lazy(() =>
+  import('./components/PrivacyPolicy').then((m) => ({ default: m.PrivacyPolicy }))
+);
+const TermsAndConditions = lazy(() =>
+  import('./components/TermsAndConditions').then((m) => ({ default: m.TermsAndConditions }))
+);
+const CancellationPolicy = lazy(() =>
+  import('./components/CancellationPolicy').then((m) => ({ default: m.CancellationPolicy }))
+);
+const ShippingPolicy = lazy(() =>
+  import('./components/ShippingPolicy').then((m) => ({ default: m.ShippingPolicy }))
+);
+const ReturnsExchange = lazy(() =>
+  import('./components/ReturnsExchange').then((m) => ({ default: m.ReturnsExchange }))
+);
+const StitchingServices = lazy(() =>
+  import('./components/StitchingServices').then((m) => ({ default: m.StitchingServices }))
+);
+const SizeGuide = lazy(() =>
+  import('./components/SizeGuide').then((m) => ({ default: m.SizeGuide }))
+);
+const FAQs = lazy(() =>
+  import('./components/FAQs').then((m) => ({ default: m.FAQs }))
+);
+
+const RouteLoadingFallback: React.FC = () => (
+  <div className="min-h-[55vh] w-full flex flex-col items-center justify-center p-8 bg-white">
+    <div className="w-8 h-8 border-2 border-zinc-200 border-t-[#D91E2A] rounded-full animate-spin mb-3" />
+    <span className="text-[11px] font-medium uppercase tracking-[0.2em] text-zinc-400">
+      Loading
+    </span>
+  </div>
+);
 
 // Option 1: Ultra-Fast Micro Dissolve (200ms) - Clean, instantaneous feel, zero lag
 const microDissolveVariants = {
@@ -58,7 +110,8 @@ interface AdminFirestoreGuardProps {
  */
 const AdminFirestoreGuard: React.FC<AdminFirestoreGuardProps> = ({ onUnauthorizedRedirect }) => {
   const { isAdminAuthenticated, currentAdminUser, expireAdminSession } = useStore();
-  const [authStatus, setAuthStatus] = useState<'checking' | 'authorized' | 'unauthorized'>('checking');
+  const [authStatus, setAuthStatus] = useState<'checking' | 'authorized' | 'reconnecting' | 'unauthorized'>('checking');
+  const [retryCounter, setRetryCounter] = useState(0);
 
   useEffect(() => {
     let isSubscribed = true;
@@ -86,72 +139,31 @@ const AdminFirestoreGuard: React.FC<AdminFirestoreGuardProps> = ({ onUnauthorize
         return;
       }
 
-      try {
-        // 2. Verify cryptographic admin session token with backend (/api/admin/verify-session)
-        const token =
-          sessionStorage.getItem('redmode_admin_token') ||
-          localStorage.getItem('redmode_admin_token') ||
-          '';
+      // 2. Verify cryptographic admin session with backend (with retry on temporary network/5xx errors)
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const result = await verifyAdminSession();
+        if (!isSubscribed) return;
 
-        const res = await fetch('/api/admin/verify-session', {
-          method: 'GET',
-          headers: token ? { Authorization: `Bearer ${token}` } : {},
-          credentials: 'include',
-        });
-
-        if (res.status === 401 || res.status === 403) {
-          if (isSubscribed) {
-            setAuthStatus('unauthorized');
-            expireAdminSession('token_invalidated');
-          }
-          return;
-        }
-
-        if (res.ok) {
-          const data = await res.json().catch(() => null);
-          if (data?.authenticated && data?.user?.role && validAdminRoles.includes(data.user.role)) {
-            if (isSubscribed) {
-              setAuthStatus('authorized');
-            }
-            return;
-          }
-        }
-
-        // 3. Fallback: verify admin record in Firestore if accessible
-        try {
-          const adminDocRef = doc(db, 'admins', currentAdminUser.id);
-          const docSnap = await getDoc(adminDocRef);
-          if (docSnap.exists()) {
-            const docData = docSnap.data();
-            if (
-              docData?.role &&
-              validAdminRoles.includes(docData.role) &&
-              docData?.status === 'active'
-            ) {
-              if (isSubscribed) {
-                setAuthStatus('authorized');
-              }
-              return;
-            }
-          }
-        } catch {
-          // If Firestore getDoc is restricted for unauthenticated Firebase Auth client, rely on verified token
-        }
-
-        if (token && isSubscribed) {
-          setAuthStatus('authorized');
-          return;
-        }
-
-        if (isSubscribed) {
+        if (result.status === 'unauthorized') {
           setAuthStatus('unauthorized');
-          onUnauthorizedRedirect();
+          expireAdminSession(result.reason || 'token_invalidated', false);
+          return;
         }
-      } catch (err) {
-        console.error('[Admin Guard] Error verifying admin authorization:', err);
-        if (isSubscribed) {
+
+        if (result.status === 'authenticated' && result.user?.role && validAdminRoles.includes(result.user.role)) {
           setAuthStatus('authorized');
+          return;
         }
+
+        // Transient network error / server restart: retry before showing reconnecting notice
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 1200 * (attempt + 1)));
+        }
+      }
+
+      // Temporary network outage: DO NOT log the admin out or redirect away
+      if (isSubscribed) {
+        setAuthStatus('reconnecting');
       }
     }
 
@@ -160,7 +172,7 @@ const AdminFirestoreGuard: React.FC<AdminFirestoreGuardProps> = ({ onUnauthorize
     return () => {
       isSubscribed = false;
     };
-  }, [isAdminAuthenticated, currentAdminUser, onUnauthorizedRedirect]);
+  }, [isAdminAuthenticated, currentAdminUser, onUnauthorizedRedirect, expireAdminSession, retryCounter]);
 
   if (authStatus === 'checking') {
     return (
@@ -183,8 +195,43 @@ const AdminFirestoreGuard: React.FC<AdminFirestoreGuardProps> = ({ onUnauthorize
     );
   }
 
+  if (authStatus === 'reconnecting') {
+    return (
+      <div className="min-h-screen bg-[#F8F9FA] flex flex-col items-center justify-center p-6 text-zinc-900">
+        <div className="w-full max-w-[400px] bg-white rounded-2xl border border-zinc-200/90 shadow-lg p-6 text-center space-y-3">
+          <div>
+            <span className="font-display text-base font-extrabold tracking-[0.18em] uppercase select-none">
+              <span className="text-[#D91E2A]">RED</span>
+              <span className="text-zinc-900">MODE</span>
+            </span>
+          </div>
+          <h2 className="text-sm font-semibold text-zinc-900">
+            Temporarily Unable to Reach Server
+          </h2>
+          <p className="text-xs text-zinc-500 leading-relaxed">
+            A network interruption or server restart occurred. Your admin session has not been cleared.
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              setAuthStatus('checking');
+              setRetryCounter((c) => c + 1);
+            }}
+            className="w-full py-2.5 px-4 bg-zinc-900 hover:bg-zinc-800 text-white text-xs font-semibold rounded-xl transition cursor-pointer"
+          >
+            Retry Connection
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   if (authStatus === 'authorized') {
-    return <AdminPanel />;
+    return (
+      <Suspense fallback={<RouteLoadingFallback />}>
+        <AdminPanel />
+      </Suspense>
+    );
   }
 
   return null;
@@ -206,6 +253,9 @@ const StoreContent: React.FC = () => {
     categories,
     products,
     isAdminAuthenticated,
+    isAdminAuthChecking,
+    adminConnectionError,
+    retryAdminSessionCheck,
   } = useStore();
 
   // Track navigation across view changes in StoreContent and push events to analytics service
@@ -603,18 +653,75 @@ const StoreContent: React.FC = () => {
   }, [setActiveView]);
 
   if (activeView === 'admin') {
-    // If not authenticated, always show the secure Admin Login Gate + Session Expired modal if triggered
+    // Wait for initial server session bootstrap before flashing login gate on reload/restart
+    if (isAdminAuthChecking) {
+      return (
+        <>
+          <SeoManager />
+          <div className="min-h-screen bg-[#F8F9FA] flex flex-col items-center justify-center p-6 text-zinc-900">
+            <div className="w-full max-w-[380px] bg-white rounded-2xl border border-zinc-200/90 shadow-lg p-6 text-center">
+              <div className="mb-2">
+                <span className="font-display text-base font-extrabold tracking-[0.18em] uppercase select-none">
+                  <span className="text-[#D91E2A]">RED</span>
+                  <span className="text-zinc-900">MODE</span>
+                </span>
+              </div>
+              <h2 className="text-sm font-semibold text-zinc-900">
+                Restoring Admin Session...
+              </h2>
+              <p className="text-xs text-zinc-500 mt-1">
+                Verifying your session with the server
+              </p>
+            </div>
+          </div>
+        </>
+      );
+    }
+
+    // Transient network interruption during session bootstrap: do NOT kick out to login gate
+    if (!isAdminAuthenticated && adminConnectionError) {
+      return (
+        <>
+          <SeoManager />
+          <div className="min-h-screen bg-[#F8F9FA] flex flex-col items-center justify-center p-6 text-zinc-900">
+            <div className="w-full max-w-[400px] bg-white rounded-2xl border border-zinc-200/90 shadow-lg p-6 text-center space-y-3">
+              <div>
+                <span className="font-display text-base font-extrabold tracking-[0.18em] uppercase select-none">
+                  <span className="text-[#D91E2A]">RED</span>
+                  <span className="text-zinc-900">MODE</span>
+                </span>
+              </div>
+              <h2 className="text-sm font-semibold text-zinc-900">
+                Reconnecting to Admin Server
+              </h2>
+              <p className="text-xs text-zinc-500 leading-relaxed">{adminConnectionError}</p>
+              <button
+                type="button"
+                onClick={() => void retryAdminSessionCheck()}
+                className="w-full py-2.5 px-4 bg-zinc-900 hover:bg-zinc-800 text-white text-xs font-semibold rounded-xl transition cursor-pointer"
+              >
+                Retry Connection
+              </button>
+            </div>
+          </div>
+        </>
+      );
+    }
+
+    // If not authenticated, show the secure Admin Login Gate + Session Expired modal if triggered
     if (!isAdminAuthenticated) {
       return (
         <>
           <SeoManager />
-          <AdminLoginGate />
+          <Suspense fallback={<RouteLoadingFallback />}>
+            <AdminLoginGate />
+          </Suspense>
           <AdminSessionExpiredModal />
         </>
       );
     }
 
-    // Once logged in, strictly verify role in Firestore before rendering AdminPanel
+    // Once logged in, verify role before rendering AdminPanel
     return (
       <>
         <SeoManager />
@@ -689,7 +796,9 @@ const StoreContent: React.FC = () => {
             exit={shouldReduceMotion ? undefined : 'exit'}
             className="w-full flex-1 flex flex-col"
           >
-            {renderActiveView()}
+            <Suspense fallback={<RouteLoadingFallback />}>
+              {renderActiveView()}
+            </Suspense>
           </motion.div>
         </AnimatePresence>
       </main>

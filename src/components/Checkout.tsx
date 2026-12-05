@@ -122,6 +122,20 @@ export const Checkout: React.FC = () => {
   const [confirmedOrder, setConfirmedOrder] = useState<Order | null>(lastConfirmedOrder);
   const [formError, setFormError] = useState<string | null>(null);
 
+  // Prepaid Instant Discount (default ₹50 OFF) & optional COD Handling Fee (default ₹0)
+  const configuredPrepaidDiscount = !isInternational
+    ? Math.max(0, Number(settings.prepaidDiscountAmount ?? 50))
+    : 0;
+  const configuredCodFee = !isInternational
+    ? Math.max(0, Number(settings.codFee ?? settings.codCharges ?? 0))
+    : 0;
+  const activePrepaidDiscount =
+    paymentMode === 'Prepaid' && !isInternational
+      ? Math.min(configuredPrepaidDiscount, Math.max(0, cartTotalAmount - 1))
+      : 0;
+  const activeCodFee = paymentMode === 'COD' && !isInternational ? configuredCodFee : 0;
+  const payableTotal = Math.max(1, cartTotalAmount - activePrepaidDiscount + activeCodFee);
+
   // Optional manual coupon input
   const [couponCode, setCouponCode] = useState('');
   const [couponMessage, setCouponMessage] = useState<string | null>(null);
@@ -458,7 +472,7 @@ export const Checkout: React.FC = () => {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          amount: cartTotalAmount,
+          amount: payableTotal,
           receipt: `rcpt_${Date.now()}`,
           notes: {
             customerMobile: address.mobile,
@@ -528,7 +542,7 @@ export const Checkout: React.FC = () => {
                 razorpay_order_id: response.razorpay_order_id,
                 razorpay_payment_id: response.razorpay_payment_id,
                 razorpay_signature: response.razorpay_signature,
-                expectedAmountInr: cartTotalAmount,
+                expectedAmountInr: payableTotal,
                 keyIdOverride: effectiveKeyId,
                 keySecretOverride: keySecret,
               }),
@@ -1154,16 +1168,23 @@ export const Checkout: React.FC = () => {
                           className="mt-1 accent-zinc-950 cursor-pointer"
                         />
                         <div className="flex-1">
-                          <div className="flex items-center justify-between">
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
                             <span className="font-bold text-zinc-900 text-sm">
                               {activeDomesticGateway.name || 'Prepaid (UPI / Cards / Net Banking)'}
                             </span>
-                            <span className="text-[10px] uppercase font-bold text-emerald-700 bg-emerald-100 px-2 py-0.5">
-                              Instant Verification
-                            </span>
+                            {configuredPrepaidDiscount > 0 ? (
+                              <span className="text-[10px] uppercase font-bold text-emerald-800 bg-emerald-100 border border-emerald-200 px-2 py-0.5">
+                                Save ₹{configuredPrepaidDiscount} Instantly
+                              </span>
+                            ) : (
+                              <span className="text-[10px] uppercase font-bold text-emerald-700 bg-emerald-100 px-2 py-0.5">
+                                Instant Verification
+                              </span>
+                            )}
                           </div>
                           <p className="text-xs text-zinc-500 mt-1">
-                            Pay securely via Google Pay, PhonePe, Paytm, BHIM, Cards, or Net Banking.
+                            Pay securely via Google Pay, PhonePe, Paytm, BHIM, Cards, or Net Banking
+                            {configuredPrepaidDiscount > 0 ? ` — extra ₹${configuredPrepaidDiscount} OFF applied automatically.` : '.'}
                           </p>
 
                           {paymentMode === 'Prepaid' && selectedPaymentProvider === 'razorpay' && (
@@ -1231,12 +1252,13 @@ export const Checkout: React.FC = () => {
                               </span>
                             ) : (
                               <span className="text-[10px] uppercase font-bold text-zinc-600 bg-zinc-200 px-2 py-0.5">
-                                Pay at Doorstep
+                                {configuredCodFee > 0 ? `+₹${configuredCodFee} COD Fee` : 'Pay at Doorstep'}
                               </span>
                             )}
                           </div>
                           <p className="text-xs text-zinc-500 mt-1">
                             Pay cash or UPI directly to the delivery agent upon receiving your order.
+                            {configuredPrepaidDiscount > 0 ? ` Switch to Prepaid above to save ₹${configuredPrepaidDiscount}.` : ''}
                           </p>
 
                           {/* COD Restriction notice if genuine RTO occurred */}
@@ -1302,7 +1324,7 @@ export const Checkout: React.FC = () => {
                     onClick={handlePlaceOrderCOD}
                     className="w-full py-4 bg-zinc-950 hover:bg-zinc-800 text-white text-xs sm:text-sm font-bold tracking-widest uppercase transition flex items-center justify-center gap-2 shadow-lg cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                   >
-                    <span>Place COD Order (₹{cartTotalAmount})</span>
+                    <span>Place COD Order (₹{payableTotal})</span>
                     <ArrowRight className="w-4 h-4" />
                   </button>
                 ) : (
@@ -1316,7 +1338,7 @@ export const Checkout: React.FC = () => {
                     <span>
                       {!activeDomesticGateway
                         ? 'Online Payment Currently Deactivated'
-                        : `Proceed to Pay Online (₹${cartTotalAmount})`}
+                        : `Proceed to Pay Online (₹${payableTotal})`}
                     </span>
                   </button>
                 )}
@@ -1444,9 +1466,23 @@ export const Checkout: React.FC = () => {
                   </span>
                 </div>
 
+                {activePrepaidDiscount > 0 && (
+                  <div className="flex justify-between text-emerald-800 font-semibold bg-emerald-50 border border-emerald-200/70 p-2 rounded">
+                    <span>Prepaid Instant Discount</span>
+                    <span>- ₹{activePrepaidDiscount}</span>
+                  </div>
+                )}
+
+                {activeCodFee > 0 && (
+                  <div className="flex justify-between text-amber-800 font-semibold bg-amber-50 border border-amber-200/70 p-2 rounded">
+                    <span>COD Handling Fee</span>
+                    <span>+ ₹{activeCodFee}</span>
+                  </div>
+                )}
+
                 <div className="border-t border-zinc-200 pt-3 flex justify-between text-lg font-extrabold text-zinc-950">
                   <span>Final Amount</span>
-                  <span>₹{cartTotalAmount}</span>
+                  <span>₹{payableTotal}</span>
                 </div>
               </div>
             </div>

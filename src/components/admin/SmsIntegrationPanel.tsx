@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { getAdminAuthHeaders } from '../../utils/authSession';
 import {
   CheckCircle2,
   X,
@@ -33,37 +34,37 @@ export const SmsIntegrationPanel: React.FC<SmsIntegrationPanelProps> = ({
 
   const defaultSettings: SmsIntegrationSettings = {
     enabled: true,
-    activeProviderId: 'twofactor',
-    fallbackProviderId: 'meta_whatsapp',
+    activeProviderId: 'meta_whatsapp',
+    fallbackProviderId: undefined,
     otpExpiryMinutes: 10,
     maxDailyOtpPerNumber: 5,
     gateways: [
-      {
-        id: 'twofactor',
-        name: '2Factor.in SMS Gateway (India #1 Transactional Route)',
-        provider: 'twofactor',
-        enabled: true,
-        isPrimary: true,
-        apiKey: '',
-        senderId: 'REDMOD',
-        route: 'otp',
-        otpVerificationEnabled: true,
-        orderUpdatesEnabled: false,
-        codVerificationEnabled: true,
-      },
       {
         id: 'meta_whatsapp',
         name: 'Meta WhatsApp Cloud OTP (Official Meta API)',
         provider: 'meta_whatsapp',
         enabled: true,
-        isPrimary: false,
+        isPrimary: true,
         phoneNumberId: '1375149605673144',
         wabaId: '2745819689145292',
         accessToken: '',
         templateName: 'redmode_otp_verification',
-        languageCode: 'en_US',
+        languageCode: 'en',
         otpVerificationEnabled: true,
         orderUpdatesEnabled: true,
+        codVerificationEnabled: true,
+      },
+      {
+        id: 'twofactor',
+        name: '2Factor.in SMS Gateway (Optional Fallback)',
+        provider: 'twofactor',
+        enabled: false,
+        isPrimary: false,
+        apiKey: '',
+        senderId: 'REDMOD',
+        route: 'otp',
+        otpVerificationEnabled: true,
+        orderUpdatesEnabled: false,
         codVerificationEnabled: true,
       },
     ],
@@ -79,12 +80,8 @@ export const SmsIntegrationPanel: React.FC<SmsIntegrationPanelProps> = ({
   const [twoFactorBalance, setTwoFactorBalance] = useState<string | null>(null);
 
   useEffect(() => {
-    const adminToken =
-      sessionStorage.getItem('redmode_admin_token') ||
-      localStorage.getItem('redmode_admin_token') ||
-      '';
     fetch('/api/admin/sms-settings', {
-      headers: adminToken ? { Authorization: `Bearer ${adminToken}` } : {},
+      headers: getAdminAuthHeaders(false),
       credentials: 'include',
     })
       .then(async (r) => {
@@ -203,6 +200,8 @@ export const SmsIntegrationPanel: React.FC<SmsIntegrationPanelProps> = ({
   const [saveError, setSaveError] = useState<string | null>(null);
   const [testButtonState, setTestButtonState] = useState<TestButtonState>('idle');
   const [testResult, setTestResult] = useState<{ success: boolean; message: string } | null>(null);
+  const [testOtpPhone, setTestOtpPhone] = useState('');
+  const [isSendingTestOtp, setIsSendingTestOtp] = useState(false);
 
   const saveTimerRef = useRef<number | null>(null);
   const testTimerRef = useRef<number | null>(null);
@@ -369,8 +368,8 @@ export const SmsIntegrationPanel: React.FC<SmsIntegrationPanelProps> = ({
         phoneNumberId: (g.phoneNumberId || '').trim(),
         wabaId: (g.wabaId || '').trim(),
         senderId: (g.senderId || '').trim().toUpperCase(),
-        templateName: (g.templateName || '').trim(),
-        languageCode: (g.languageCode || 'en_US').trim(),
+        templateName: (g.templateName || 'redmode_otp_verification').trim(),
+        languageCode: (g.languageCode || 'en').trim(),
       })),
     };
 
@@ -401,13 +400,7 @@ export const SmsIntegrationPanel: React.FC<SmsIntegrationPanelProps> = ({
     setTestResult(null);
     setTestButtonState('testing');
 
-    const adminToken =
-      sessionStorage.getItem('redmode_admin_token') ||
-      localStorage.getItem('redmode_admin_token') ||
-      '';
-    const authHeaders: Record<string, string> = adminToken
-      ? { Authorization: `Bearer ${adminToken}` }
-      : {};
+    const authHeaders = getAdminAuthHeaders(false);
 
     try {
       if (currentGateway.provider === 'meta_whatsapp') {
@@ -463,6 +456,46 @@ export const SmsIntegrationPanel: React.FC<SmsIntegrationPanelProps> = ({
       setTestButtonState('failed');
     } finally {
       testTimerRef.current = window.setTimeout(() => setTestButtonState('idle'), 2000);
+    }
+  };
+
+  const handleSendTestOtp = async () => {
+    if (!currentGateway || isSendingTestOtp) return;
+    const cleanPhone = testOtpPhone.replace(/\D/g, '').slice(-10);
+    if (cleanPhone.length !== 10 || !/^[6-9]\d{9}$/.test(cleanPhone)) {
+      setTestResult({
+        success: false,
+        message: 'Enter a valid 10-digit WhatsApp number (different from your Business Sender number) to test OTP delivery.',
+      });
+      return;
+    }
+
+    setIsSendingTestOtp(true);
+    setTestResult(null);
+    try {
+      const res = await fetch('/api/sms/test-send', {
+        method: 'POST',
+        headers: getAdminAuthHeaders(true),
+        credentials: 'include',
+        body: JSON.stringify({
+          mobile: cleanPhone,
+          providerId: currentGateway.provider,
+          gatewayConfig: currentGateway,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      const isOk = Boolean(res.ok && data?.success);
+      setTestResult({
+        success: isOk,
+        message: data?.message || data?.error || (isOk ? 'Test OTP sent successfully.' : 'Failed to send Test OTP.'),
+      });
+    } catch (err: any) {
+      setTestResult({
+        success: false,
+        message: err?.message || 'Network error while sending test OTP.',
+      });
+    } finally {
+      setIsSendingTestOtp(false);
     }
   };
 
@@ -890,13 +923,46 @@ export const SmsIntegrationPanel: React.FC<SmsIntegrationPanelProps> = ({
                   </label>
                   <input
                     type="text"
-                    value={currentGateway.languageCode || 'en_US'}
+                    value={currentGateway.languageCode || 'en'}
                     onChange={(e) =>
                       handleUpdateGateway(currentGateway.id, { languageCode: e.target.value })
                     }
-                    placeholder="en_US"
+                    placeholder="en"
                     className="w-full h-9 px-3 text-xs text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-slate-900 focus:ring-1 focus:ring-slate-900/10 transition"
                   />
+                </div>
+
+                <div className="md:col-span-2 rounded-lg border border-emerald-200/80 bg-emerald-50/50 px-3.5 py-2.5 text-[11px] text-emerald-900 leading-relaxed">
+                  <strong>Shared Meta Cloud Token:</strong> Leaving Access Token blank automatically uses your existing Meta WhatsApp Cloud credentials (<code className="font-mono">WHATSAPP_CLOUD_TOKEN</code> / WhatsApp Automation settings). Create an <strong>Authentication</strong> template named <code className="font-mono font-semibold">{currentGateway.templateName || 'redmode_otp_verification'}</code> in Meta Business Manager (English <code className="font-mono">en</code> or <code className="font-mono">en_US</code>).
+                </div>
+
+                <div className="md:col-span-2 rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 flex flex-col sm:flex-row sm:items-center gap-2.5">
+                  <div className="flex-1 min-w-0">
+                    <label className="block text-xs font-medium text-slate-800 mb-1">
+                      Send Live Test OTP on WhatsApp
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <span className="h-9 px-2.5 inline-flex items-center rounded-lg border border-slate-300 bg-white text-xs font-mono text-slate-600">
+                        +91
+                      </span>
+                      <input
+                        type="tel"
+                        maxLength={10}
+                        value={testOtpPhone}
+                        onChange={(e) => setTestOtpPhone(e.target.value.replace(/\D/g, ''))}
+                        placeholder="Enter 10-digit WhatsApp number"
+                        className="flex-1 h-9 px-3 text-xs font-mono text-slate-900 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-slate-900"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleSendTestOtp}
+                        disabled={isSendingTestOtp}
+                        className="h-9 px-3.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white text-xs font-medium transition cursor-pointer shrink-0"
+                      >
+                        {isSendingTestOtp ? 'Sending...' : 'Send Test OTP'}
+                      </button>
+                    </div>
+                  </div>
                 </div>
               </div>
             )}

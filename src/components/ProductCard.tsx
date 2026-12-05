@@ -31,15 +31,13 @@ export const ProductCard: React.FC<ProductCardProps> = ({
     userProfile,
     setIsLoginOpen,
     formatPrice,
-    submitStockNotification,
   } = useStore();
 
   const [isHovered, setIsHovered] = useState(false);
   const [isSizeSelectorOpen, setIsSizeSelectorOpen] = useState(false);
   const [addedSize, setAddedSize] = useState<string | null>(null);
   const [isImageLoaded, setIsImageLoaded] = useState(false);
-  const [isNotifyDrawerOpen, setIsNotifyDrawerOpen] = useState(false);
-  const [notifyContact, setNotifyContact] = useState(userProfile.mobileOrEmail || '');
+  const [isAnimatingNotify, setIsAnimatingNotify] = useState(false);
   const [isNotified, setIsNotified] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem('redmode_notify_me_list');
@@ -168,36 +166,23 @@ export const ProductCard: React.FC<ProductCardProps> = ({
   const totalStock = stockEntries.reduce((sum, [, count]) => sum + (Number(count) || 0), 0);
   const isOutOfStock = product.inStock === false || (totalStock <= 0 && stockEntries.length > 0);
 
-  const saveNotifyRequest = (contactVal: string) => {
-    const resolvedContact = contactVal || userProfile.mobileOrEmail || 'Customer';
-    submitStockNotification(
-      product.id,
-      product.name,
-      'ALL',
-      effectiveColor || '',
-      resolvedContact
-    ).catch(() => {});
-    setIsNotified(true);
-    setIsNotifyDrawerOpen(false);
-  };
-
   const handleNotifyMeClick = (e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
-    if (isNotified) return;
-    if (userProfile.isLoggedIn && userProfile.mobileOrEmail) {
-      saveNotifyRequest(userProfile.mobileOrEmail);
-      return;
-    }
-    setNotifyContact(userProfile.mobileOrEmail || '');
-    setIsNotifyDrawerOpen((prev) => !prev);
-  };
-
-  const handleNotifySubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
-    if (!notifyContact.trim()) return;
-    saveNotifyRequest(notifyContact.trim());
+    const nextState = !isNotified;
+    setIsNotified(nextState);
+    setIsAnimatingNotify(true);
+    setTimeout(() => setIsAnimatingNotify(false), 380);
+    try {
+      const saved = localStorage.getItem('redmode_notify_me_list');
+      const parsed = saved ? JSON.parse(saved) : [];
+      const list = Array.isArray(parsed) ? parsed : [];
+      const filtered = list.filter((item: any) => item.productId !== product.id);
+      const updated = nextState
+        ? [{ productId: product.id, size: 'ALL', createdAt: new Date().toISOString() }, ...filtered]
+        : filtered;
+      localStorage.setItem('redmode_notify_me_list', JSON.stringify(updated));
+    } catch {}
   };
 
   // Pricing
@@ -401,79 +386,15 @@ export const ProductCard: React.FC<ProductCardProps> = ({
           </button>
         )}
 
-        {/* Out of Stock Badge & Notify Me (Photo remains 100% clear, no blur) */}
+        {/* Clean minimal Out of Stock tag (keeps photo uncluttered) */}
         {isOutOfStock && (
-          <div className="absolute inset-x-0 bottom-0 p-2 flex items-center justify-between gap-1.5 bg-gradient-to-t from-black/65 via-black/25 to-transparent z-10">
-            <span className="font-sans bg-zinc-950/90 text-white text-[9.5px] sm:text-[10px] uppercase tracking-wider px-2 py-1 font-semibold">
+          <div className="absolute left-2 bottom-2 z-10 pointer-events-none">
+            <span className="font-sans inline-block bg-zinc-950/85 text-white text-[9px] sm:text-[10px] uppercase tracking-[0.14em] px-2 py-1 font-medium">
               Out of Stock
             </span>
-            {!photoOnly && (
-              <button
-                type="button"
-                onClick={handleNotifyMeClick}
-                className={`font-sans text-[9.5px] sm:text-[10px] uppercase tracking-wider px-2.5 py-1 font-semibold flex items-center gap-1 transition cursor-pointer shadow-xs ${
-                  isNotified
-                    ? 'bg-emerald-600 text-white'
-                    : 'bg-white text-zinc-950 hover:bg-zinc-100'
-                }`}
-              >
-                {isNotified ? (
-                  <>
-                    <Check className="w-3 h-3" />
-                    <span>Notified</span>
-                  </>
-                ) : (
-                  <>
-                    <Bell className="w-3 h-3" />
-                    <span>Notify Me</span>
-                  </>
-                )}
-              </button>
-            )}
           </div>
         )}
       </div>
-
-      {/* Quick Notify Me Drawer (Opens when product is Out of Stock and user clicks Notify Me) */}
-      {!photoOnly && isOutOfStock && isNotifyDrawerOpen && !isNotified && (
-        <form
-          onSubmit={handleNotifySubmit}
-          onClick={(e) => e.stopPropagation()}
-          className="bg-zinc-50 border-t border-b border-zinc-200 px-2.5 py-2 space-y-1.5"
-        >
-          <div className="flex items-center justify-between">
-            <span className="font-sans text-[10px] uppercase tracking-wider font-semibold text-zinc-900">
-              Get Restock Alert
-            </span>
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                setIsNotifyDrawerOpen(false);
-              }}
-              className="text-zinc-400 hover:text-zinc-900 p-0.5 cursor-pointer"
-            >
-              <X className="w-3 h-3" />
-            </button>
-          </div>
-          <div className="flex items-center gap-1">
-            <input
-              type="text"
-              required
-              placeholder="Mobile or Email..."
-              value={notifyContact}
-              onChange={(e) => setNotifyContact(e.target.value)}
-              className="flex-1 min-w-0 px-2 py-1 text-[11px] bg-white border border-zinc-300 text-zinc-900 outline-none focus:border-zinc-950"
-            />
-            <button
-              type="submit"
-              className="px-2.5 py-1 bg-zinc-950 text-white text-[10px] font-semibold uppercase tracking-wider hover:bg-zinc-800 cursor-pointer shrink-0"
-            >
-              Notify
-            </button>
-          </div>
-        </form>
-      )}
 
       {/* Quick Size Selector Drawer (Opens when clicking cart icon) */}
       {!photoOnly && isSizeSelectorOpen && (
@@ -561,14 +482,20 @@ export const ProductCard: React.FC<ProductCardProps> = ({
                 <button
                   type="button"
                   onClick={handleNotifyMeClick}
-                  className={`px-1.5 py-0.5 text-[10px] font-medium flex items-center gap-1 border transition cursor-pointer shrink-0 ${
+                  className={`px-2 py-0.5 text-[10px] font-medium flex items-center gap-1 border transition-all duration-300 ease-out active:scale-95 cursor-pointer shrink-0 ${
+                    isAnimatingNotify ? 'scale-105' : 'scale-100'
+                  } ${
                     isNotified
-                      ? 'border-emerald-600 text-emerald-700 bg-emerald-50'
-                      : 'border-zinc-300 text-zinc-800 hover:border-zinc-950 bg-zinc-50'
+                      ? 'border-emerald-600/80 text-emerald-700 bg-emerald-50/70'
+                      : 'border-zinc-300 text-zinc-800 hover:border-zinc-950 hover:bg-zinc-950 hover:text-white bg-white'
                   }`}
-                  title={isNotified ? 'Restock alert active' : 'Notify me when back in stock'}
+                  title={isNotified ? 'Restock alert saved' : 'Notify me when back in stock'}
                 >
-                  {isNotified ? <Check className="w-3 h-3" /> : <Bell className="w-3 h-3" />}
+                  {isNotified ? (
+                    <Check className="w-3 h-3 animate-in zoom-in-75 duration-200" />
+                  ) : (
+                    <Bell className="w-3 h-3" />
+                  )}
                   <span>{isNotified ? 'Notified' : 'Notify Me'}</span>
                 </button>
               ) : (

@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { getAdminAuthHeaders } from '../../utils/authSession';
 import {
   CreditCard,
   Plus,
@@ -488,14 +489,7 @@ export const UniversalPaymentPanel: React.FC<UniversalPaymentPanelProps> = ({
       }
     };
 
-    const adminToken =
-      sessionStorage.getItem('redmode_admin_token') ||
-      localStorage.getItem('redmode_admin_token') ||
-      '';
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-      ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
-    };
+    const headers = getAdminAuthHeaders(true);
 
     try {
       let ok = false;

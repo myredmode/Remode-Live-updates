@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { getAdminAuthHeaders } from '../../utils/authSession';
 import {
   Truck,
   Plus,
@@ -440,16 +441,9 @@ export const UniversalLogisticsPanel: React.FC<UniversalLogisticsPanelProps> = (
     setTestResult(null);
 
     try {
-      const adminToken =
-        sessionStorage.getItem('redmode_admin_token') ||
-        localStorage.getItem('redmode_admin_token') ||
-        '';
       const res = await fetch('/api/shipping/test-channel', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
-        },
+        headers: getAdminAuthHeaders(true),
         credentials: 'include',
         body: JSON.stringify({
           provider: currentChannel.provider,
@@ -513,16 +507,9 @@ export const UniversalLogisticsPanel: React.FC<UniversalLogisticsPanelProps> = (
     setPickupResult(null);
 
     try {
-      const adminToken =
-        sessionStorage.getItem('redmode_admin_token') ||
-        localStorage.getItem('redmode_admin_token') ||
-        '';
       const res = await fetch('/api/delhivery/schedule-pickup', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
-        },
+        headers: getAdminAuthHeaders(true),
         credentials: 'include',
         body: JSON.stringify({
           pickupDate,
