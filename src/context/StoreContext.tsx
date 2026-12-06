@@ -910,8 +910,8 @@ interface StoreContextType {
   markReviewHelpful: (productId: string, reviewId: string) => void;
 
   // Admin Actions
-  addProduct: (product: Omit<Product, 'id' | 'views' | 'salesCount' | 'createdAt'>) => void;
-  updateProduct: (id: string, product: Partial<Product>) => void;
+  addProduct: (product: Omit<Product, 'id' | 'views' | 'salesCount' | 'createdAt'>) => Promise<{ success: boolean; product?: Product; error?: string }>;
+  updateProduct: (id: string, product: Partial<Product>) => Promise<{ success: boolean; product?: Product; error?: string }>;
   deleteProduct: (id: string) => void;
   togglePublishProduct: (id: string) => void;
 
@@ -1127,9 +1127,10 @@ interface StoreContextType {
     saveDevice: boolean,
     trustDevice: boolean
   ) =>
-    | Promise<{ success: boolean; message: string; needsInitialSetup?: boolean }>
-    | { success: boolean; message: string; needsInitialSetup?: boolean };
+    | Promise<{ success: boolean; message: string }>
+    | { success: boolean; message: string };
   setupInitialAdminPassword: (
+    setupToken: string,
     password: string,
     confirmPassword: string,
     trustDevice?: boolean
@@ -3156,71 +3157,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     localStorage.setItem('redmode_orders', JSON.stringify(orders));
   }, [orders]);
 
-  // Automatic 24-Hour Expiration Check:
-  // If an unconfirmed order exceeds 24 hours without customer reply,
-  // mark it as Expired (Grey status), cancel it automatically, and send NO message to customer.
-  useEffect(() => {
-    const checkAndExpireUnconfirmed = () => {
-      setOrders((prev) => {
-        let changed = false;
-        const now = Date.now();
-        const updated = prev.map((order) => {
-          const isConfirmed =
-            order.customerConfirmed ||
-            order.codVerificationStatus === 'CONFIRMED' ||
-            order.orderStatus === 'Confirmed' ||
-            order.orderStatus === 'Shipped' ||
-            order.orderStatus === 'SHIPPED' ||
-            order.orderStatus === 'Delivered' ||
-            order.orderStatus === 'DELIVERED';
-          const isCancelled =
-            order.orderStatus === 'Cancelled' ||
-            (order.orderStatus as any) === 'CANCELLED' ||
-            order.codVerificationStatus === 'REJECTED';
-          const isAlreadyExpired = order.orderStatus === 'Expired' || order.isExpired === true;
-
-          if (isConfirmed || isCancelled || isAlreadyExpired) return order;
-
-          const refTime = order.confirmationSentAt
-            ? new Date(order.confirmationSentAt).getTime()
-            : order.scheduledConfirmationTime
-            ? new Date(order.scheduledConfirmationTime).getTime()
-            : new Date(order.createdAt || now).getTime();
-
-          const hoursElapsed = (now - refTime) / (1000 * 60 * 60);
-
-          // If 24 hours over without reply: automatically move to Cancelled (24h Expired), send NO message to customer
-          if (hoursElapsed >= 24) {
-            changed = true;
-            return {
-              ...order,
-              orderStatus: 'Cancelled' as OrderStatus,
-              isExpired: true,
-              expiredAt: order.expiredAt || new Date().toISOString(),
-            };
-          }
-
-          // If 23 hours reached without reply: trigger 23-hour gentle follow-up message
-          if (hoursElapsed >= 23 && !order.reminder23hSent) {
-            changed = true;
-            return {
-              ...order,
-              reminder23hSent: true,
-              reminder23hSentAt: new Date().toISOString(),
-            };
-          }
-
-          return order;
-        });
-
-        return changed ? updated : prev;
-      });
-    };
-
-    checkAndExpireUnconfirmed();
-    const timer = setInterval(checkAndExpireUnconfirmed, 60000);
-    return () => clearInterval(timer);
-  }, []);
+  // Order lifecycle timers (23h WhatsApp reminder, 26h manual follow-up flag,
+  // and 8:00 AM IST Confirmed batch) are executed exclusively on the backend
+  // scheduler/cron (/api/cron/order-lifecycle) — never via browser intervals.
 
   useEffect(() => {
     localStorage.setItem('redmode_settings', JSON.stringify(settings));
@@ -4831,19 +4770,58 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     );
   };
 
+  const sanitizeProductStockClient = <T extends Partial<Product>>(prod: T): T => {
+    const cleanStockMap = (map?: Record<string, number>) => {
+      if (!map || typeof map !== 'object') return map;
+      const out: Record<string, number> = {};
+      for (const [k, v] of Object.entries(map)) {
+        const n = Number(v);
+        out[k] = Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+      }
+      return out;
+    };
+    const next: any = { ...prod };
+    if (next.stockBySize) {
+      next.stockBySize = cleanStockMap(next.stockBySize);
+    }
+    if (Array.isArray(next.colorOptions)) {
+      next.colorOptions = next.colorOptions.map((c: any) =>
+        c && c.stockBySize ? { ...c, stockBySize: cleanStockMap(c.stockBySize) } : c
+      );
+    }
+    if (typeof next.stock === 'number' || typeof next.stock === 'string') {
+      const s = Number(next.stock);
+      next.stock = Number.isFinite(s) && s > 0 ? Math.floor(s) : 0;
+    }
+    return next as T;
+  };
+
   // Admin Actions
-  const addProduct = (productData: Omit<Product, 'id' | 'views' | 'salesCount' | 'createdAt'>) => {
+  const addProduct = async (
+    productData: Omit<Product, 'id' | 'views' | 'salesCount' | 'createdAt'>
+  ): Promise<{ success: boolean; product?: Product; error?: string }> => {
     const nowIso = new Date().toISOString();
+    const sanitizedInput = sanitizeProductStockClient(productData);
     const newProduct: Product = {
-      ...productData,
-      id: (productData as any).id || `prod-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-      published: (productData as any).published !== false,
-      inStock: (productData as any).inStock !== false,
+      ...sanitizedInput,
+      id: (sanitizedInput as any).id || `prod-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+      published: (sanitizedInput as any).published !== false,
+      inStock: (sanitizedInput as any).inStock !== false,
       views: 0,
       salesCount: 0,
       createdAt: nowIso,
       updatedAt: nowIso,
     };
+
+    // Ensure newly created product ID is never blacklisted locally
+    setDeletedIds((prev) => {
+      if (!prev.deletedProductIds.includes(newProduct.id)) return prev;
+      const cleaned = prev.deletedProductIds.filter((pid) => pid !== newProduct.id);
+      try {
+        localStorage.setItem('redmode_deleted_product_ids', JSON.stringify(cleaned));
+      } catch {}
+      return { ...prev, deletedProductIds: cleaned };
+    });
 
     // 1. Immediately update React state, IndexedDB, and localStorage
     setProducts((prev) => {
@@ -4857,12 +4835,38 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return next;
     });
 
-    // 2. Immediately sync the deduplicated, self-contained product record to Cloud Firestore
-    // so it goes live across all devices in real time without waiting on local server calls
-    ensureCompactProductForFirestore(newProduct)
+    // 2. Sync to backend database API (/api/products) with authenticated adminFetch and auto-refresh
+    let persistedProduct = newProduct;
+    let apiError: string | undefined;
+    try {
+      const response = await adminFetch('/api/products', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(newProduct),
+      });
+      const json = await response.json().catch(() => ({}));
+      if (!response.ok || json?.success === false) {
+        apiError = json?.message || json?.error || `Server rejected product save (${response.status}).`;
+      } else if (json?.product && json.product.id) {
+        persistedProduct = { ...newProduct, ...json.product, updatedAt: json.product.updatedAt || nowIso };
+        setProducts((prev) => {
+          const next = [persistedProduct, ...prev.filter((p) => p.id !== persistedProduct.id)];
+          idbSet('redmode_products_v2', next).catch(() => {});
+          try {
+            localStorage.setItem('redmode_products', JSON.stringify(next));
+          } catch {}
+          return next;
+        });
+      }
+    } catch (err: any) {
+      apiError = err?.message || 'Network error while saving product to server.';
+    }
+
+    // 3. Also sync the deduplicated, self-contained product record to Cloud Firestore
+    ensureCompactProductForFirestore(persistedProduct)
       .then((compactProd) => {
         const firestorePayload = prepareProductForFirestore(compactProd);
-        return setDoc(doc(db, 'products', newProduct.id), firestorePayload, {
+        return setDoc(doc(db, 'products', persistedProduct.id), firestorePayload, {
           merge: true,
         });
       })
@@ -4872,39 +4876,40 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     setDoc(
       doc(db, 'settings', 'system_deletions'),
       {
-        deletedProductIds: arrayRemove(newProduct.id),
+        deletedProductIds: arrayRemove(persistedProduct.id),
         updatedAt: new Date().toISOString(),
       },
       { merge: true }
     ).catch(() => {});
 
-    // 3. Also persist to optional backend API (/api/products) if running
-    fetch('/api/products', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...getAdminAuthHeaders() },
-      credentials: 'include',
-      body: JSON.stringify(newProduct),
-    }).catch(() => {});
+    if (apiError) {
+      return { success: false, product: persistedProduct, error: apiError };
+    }
 
     logAdminActivity({
       adminId: currentAdminUser.id,
       adminName: currentAdminUser.name,
       role: currentAdminUser.role,
-      action: `Created new product listing '${newProduct.name}'`,
+      action: `Created new product listing '${persistedProduct.name}'`,
       type: 'product_create',
-      target: newProduct.id,
+      target: persistedProduct.id,
     });
+    return { success: true, product: persistedProduct };
   };
 
-  const updateProduct = (id: string, updatedFields: Partial<Product>) => {
+  const updateProduct = async (
+    id: string,
+    updatedFields: Partial<Product>
+  ): Promise<{ success: boolean; product?: Product; error?: string }> => {
     const targetProduct = products.find((p) => p.id === id);
     const nowIso = new Date().toISOString();
+    const sanitizedFields = sanitizeProductStockClient(updatedFields);
     const updatedProd = {
       ...(targetProduct || {}),
-      ...updatedFields,
+      ...sanitizedFields,
       id,
-      published: updatedFields.published !== undefined ? updatedFields.published : (targetProduct?.published !== false),
-      inStock: updatedFields.inStock !== undefined ? updatedFields.inStock : (targetProduct?.inStock !== false),
+      published: sanitizedFields.published !== undefined ? sanitizedFields.published : (targetProduct?.published !== false),
+      inStock: sanitizedFields.inStock !== undefined ? sanitizedFields.inStock : (targetProduct?.inStock !== false),
       updatedAt: nowIso,
     } as Product;
 
@@ -4931,8 +4936,36 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return next;
     });
 
+    // Persist to backend database API (/api/products/:id) with authenticated adminFetch
+    let persistedProduct = updatedProd;
+    let apiError: string | undefined;
+    try {
+      const response = await adminFetch(`/api/products/${encodeURIComponent(id)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(updatedProd),
+      });
+      const json = await response.json().catch(() => ({}));
+      if (!response.ok || json?.success === false) {
+        apiError = json?.message || json?.error || `Server rejected product update (${response.status}).`;
+      } else if (json?.product && json.product.id) {
+        persistedProduct = { ...updatedProd, ...json.product, updatedAt: json.product.updatedAt || nowIso };
+        setProducts((prev) => {
+          const exists = prev.some((p) => p.id === id);
+          const next = exists ? prev.map((p) => (p.id === id ? persistedProduct : p)) : [persistedProduct, ...prev];
+          idbSet('redmode_products_v2', next).catch(() => {});
+          try {
+            localStorage.setItem('redmode_products', JSON.stringify(next));
+          } catch {}
+          return next;
+        });
+      }
+    } catch (err: any) {
+      apiError = err?.message || 'Network error while updating product on server.';
+    }
+
     // Immediately overwrite the full product document in Cloud Firestore across all devices so deleted photos never linger
-    ensureCompactProductForFirestore(updatedProd)
+    ensureCompactProductForFirestore(persistedProduct)
       .then((compactProd) => {
         const firestorePayload = prepareProductForFirestore(compactProd);
         return setDoc(doc(db, 'products', id), firestorePayload);
@@ -4941,13 +4974,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         console.error('Firestore product update sync error:', err);
       });
 
-    // Also persist to optional backend API (/api/products) if running
-    fetch(`/api/products/${encodeURIComponent(id)}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json', ...getAdminAuthHeaders() },
-      credentials: 'include',
-      body: JSON.stringify(updatedProd),
-    }).catch(() => {});
+    if (apiError) {
+      return { success: false, product: persistedProduct, error: apiError };
+    }
 
     if (targetProduct) {
       logAdminActivity({
@@ -4959,13 +4988,14 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         target: id,
       });
       addAuditLog(
-        `Updated product '${targetProduct.name}' (Price: ₹${updatedProd.price ?? targetProduct.price})`,
+        `Updated product '${targetProduct.name}' (Price: ₹${persistedProduct.price ?? targetProduct.price})`,
         'Product',
         id,
         `Price: ₹${targetProduct.price}, Category: ${targetProduct.category}`,
-        `Price: ₹${updatedProd.price ?? targetProduct.price}, Category: ${updatedProd.category ?? targetProduct.category}`
+        `Price: ₹${persistedProduct.price ?? targetProduct.price}, Category: ${persistedProduct.category ?? targetProduct.category}`
       );
     }
+    return { success: true, product: persistedProduct };
   };
 
   const deleteProduct = (id: string) => {
@@ -6563,34 +6593,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
   };
 
-  // Helper to generate official format AWB for non-Delhivery carriers only
-  const generateAwbForChannel = (channel?: ShippingChannelConfig): string => {
-    if (!channel) {
-      return `606696${Math.floor(10000000 + Math.random() * 90000000)}`;
-    }
-    switch (channel.provider) {
-      case 'amazon':
-        return `ATS${Math.floor(1000000000 + Math.random() * 9000000000)}IN`;
-      case 'shiprocket':
-        return `SR${Math.floor(100000000 + Math.random() * 900000000)}`;
-      case 'bluedart':
-        return `BD${Math.floor(100000000 + Math.random() * 900000000)}`;
-      case 'dtdc':
-        return `DT${Math.floor(100000000 + Math.random() * 900000000)}`;
-      case 'xpressbees':
-        return `XB${Math.floor(100000000 + Math.random() * 900000000)}`;
-      case 'shadowfax':
-        return `SF${Math.floor(100000000 + Math.random() * 900000000)}`;
-      case 'custom': {
-        const clean = channel.name.replace(/[^A-Za-z]/g, '').slice(0, 3).toUpperCase() || 'CUS';
-        return `${clean}${Math.floor(100000000 + Math.random() * 900000000)}`;
-      }
-      case 'delhivery':
-      default:
-        return `606696${Math.floor(10000000 + Math.random() * 90000000)}`;
-    }
-  };
-
+  // Strict policy: NEVER fabricate fake/random AWBs. Real AWBs must come from courier APIs.
   const manifestOrderOnDelhivery = (
     targetOrder: Order,
     _activeChannel?: ShippingChannelConfig,
@@ -7816,120 +7819,45 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     return { count: target.length, filename };
   };
 
-  // Direct Carrier Shipment Creation
+  // Strict policy: Never fabricate placeholder Shipmozo AWBs locally.
   const createShipmozoShipment = (orderId: string, courierName: string) => {
-    const courierCode = courierName.replace(/[^A-Za-z]/g, '').substring(0, 3).toUpperCase() || 'EXP';
-    const awbNumber = `${courierCode}-${Math.floor(10000000 + Math.random() * 90000000)}`;
-
-    const deliveryDate = new Date();
-    deliveryDate.setDate(deliveryDate.getDate() + 3);
-
-    setOrders((prev) =>
-      prev.map((order) => {
-        if (order.id !== orderId) return order;
-
-        const updated: Order = {
-          ...order,
-          orderStatus: 'BOOKED',
-          awb_number: awbNumber,
-          selected_courier_name: courierName,
-          shipmozo: {
-            courier: courierName,
-            awb: awbNumber,
-            trackingUrl: `https://redmode.in/track?awb=${awbNumber}`,
-            status: 'Booked',
-            labelGenerated: true,
-            shippedAt: new Date().toISOString(),
-            estimatedDelivery: deliveryDate.toISOString().split('T')[0],
-            history: [
-              {
-                status: 'Dispatched via Courier Partner',
-                location: 'REDMODE B2C Hub, Meerut (250002)',
-                timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-                note: `Air Waybill ${awbNumber} allocated with ${courierName}`,
-              },
-            ],
-          },
-        };
-        persistOrderUpdate(updated);
-        return updated;
-      })
+    console.warn(
+      `[Logistics] Blocked local placeholder AWB creation for order ${orderId} (${courierName}). Use official courier API.`
     );
   };
 
-  // Direct Delhivery & Multi-Carrier Logistics Shipment Creation
+  // Direct Delhivery Shipment Creation: strictly requires genuine Delhivery API (zero fake AWBs)
   const createDelhiveryShipment = (
     orderId: string,
     mode: 'Surface' | 'Express' = 'Surface'
   ): { success: boolean; awb: string; courier: string; message: string } => {
-    const activeChannel = settings.activeShippingChannelId
-      ? settings.shippingChannels?.find(
-          (c) => c.id === settings.activeShippingChannelId && c.enabled !== false
-        )
-      : undefined;
-
-    // Generate courier AWB based on active provider (or standard manual AWB if couriers are deactivated)
-    const awbNumber = generateAwbForChannel(activeChannel);
-
-    const deliveryDays = mode === 'Express' ? 2 : 4;
-    const deliveryDate = new Date();
-    deliveryDate.setDate(deliveryDate.getDate() + deliveryDays);
-    const courierTitle =
-      activeChannel?.name ||
-      (activeChannel === undefined ? 'Manual Store Dispatch' : mode === 'Express' ? 'Delhivery Express Air' : 'Delhivery Surface Logistics');
-    const trackingUrl = activeChannel?.trackingUrlTemplate
-      ? activeChannel.trackingUrlTemplate.replace('{{awb}}', awbNumber)
-      : `https://www.delhivery.com/track/package/${awbNumber}`;
-
-    const originHub = (activeChannel?.warehouseName || settings.delhiverySettings?.warehouseName)
-      ? `${activeChannel?.warehouseName || settings.delhiverySettings?.warehouseName}, Meerut (${activeChannel?.pickupPincode || settings.delhiverySettings?.pickupPincode || '250002'})`
-      : 'REDMODE B2C, Meerut (250002)';
-
-    let targetOrderRef: Order | undefined;
-    setOrders((prev) =>
-      prev.map((order) => {
-        if (order.id !== orderId) return order;
-
-        const updated: Order = {
-          ...order,
-          orderStatus: 'Shipped',
-          awb_number: awbNumber,
-          selected_courier_name: courierTitle,
-          shipment_status: 'Shipped',
-          shipmozo: {
-            courier: courierTitle,
-            awb: awbNumber,
-            trackingUrl,
-            status: 'Shipped',
-            labelGenerated: true,
-            shippedAt: new Date().toISOString(),
-            estimatedDelivery: deliveryDate.toISOString().split('T')[0],
-            history: [
-              {
-                status: 'Waybill Generated & Manifested',
-                location: originHub,
-                timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-                note: `Official ${courierTitle} AWB #${awbNumber} generated for ${originHub}. Ready for dispatch courier pickup.`,
-              },
-            ],
-          },
-        };
-        targetOrderRef = updated;
-        persistOrderUpdate(updated);
-        return updated;
-      })
-    );
-
-    // Invoke server-side Delhivery CMU shipment creation endpoint ONLY when Delhivery is the active enabled courier
-    if (targetOrderRef && activeChannel && activeChannel.provider === 'delhivery' && activeChannel.enabled !== false) {
-      manifestOrderOnDelhivery(targetOrderRef, activeChannel, mode);
+    const targetOrder = orders.find((o) => o.id === orderId);
+    if (!targetOrder) {
+      return {
+        success: false,
+        awb: '',
+        courier: 'Delhivery',
+        message: `Order ${orderId} not found.`,
+      };
     }
 
+    const existingAwb = String(targetOrder.awb_number || targetOrder.shipmozo?.awb || '').trim();
+    if (existingAwb && hasRealDelhiveryAwb(targetOrder)) {
+      return {
+        success: true,
+        awb: existingAwb,
+        courier: targetOrder.selected_courier_name || 'Delhivery',
+        message: `Genuine Delhivery AWB #${existingAwb} already assigned.`,
+      };
+    }
+
+    // Trigger asynchronous real Delhivery API manifestation without fabricating a fake AWB
+    void generateDelhiveryAwbForConfirmedOrder(targetOrder, mode);
     return {
-      success: true,
-      awb: awbNumber,
-      courier: courierTitle,
-      message: `Shipment created successfully! AWB: ${awbNumber}`,
+      success: false,
+      awb: '',
+      courier: mode === 'Express' ? 'Delhivery Express Air' : 'Delhivery Surface Logistics',
+      message: 'Requesting genuine AWB from Delhivery API. Fake/random AWBs are disabled.',
     };
   };
 
@@ -9246,8 +9174,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     return () => clearInterval(timer);
   }, [adminSessionWarningSeconds !== null]);
 
-  // First-Run Super Admin Initial Password Setup (Atomically locks once claimed on server)
+  // Token-Authorized First-Run Super Admin Initial Password Setup (Atomically locks once claimed on server)
   const setupInitialAdminPassword = async (
+    setupTokenInput: string,
     passwordInput: string,
     confirmPasswordInput: string,
     trustDevice = true
@@ -9258,6 +9187,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'RedMode-Client' },
         credentials: 'include',
         body: JSON.stringify({
+          setupToken: setupTokenInput.trim(),
           password: passwordInput,
           confirmPassword: confirmPasswordInput,
           trustDevice,
@@ -9316,7 +9246,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     passwordInput: string,
     saveDevice: boolean,
     trustDevice: boolean
-  ): Promise<{ success: boolean; message: string; needsInitialSetup?: boolean }> => {
+  ): Promise<{ success: boolean; message: string }> => {
     try {
       const res = await fetch('/api/admin/login', {
         method: 'POST',
@@ -9334,7 +9264,6 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       if (!res.ok || !data?.success) {
         return {
           success: false,
-          needsInitialSetup: Boolean(data?.needsInitialSetup || res.status === 428),
           message: data?.message || 'Invalid username or password. Please verify your credentials and try again.',
         };
       }

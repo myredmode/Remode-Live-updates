@@ -39,13 +39,17 @@ import {
   Layers,
   CheckSquare,
 } from 'lucide-react';
-import { Order, WhatsAppHealthState } from '../../types';
+import { Order, WhatsAppHealthState, WhatsAppMessageLog } from '../../types';
 import { useStore } from '../../context/StoreContext';
 import { OrderPrintModal } from './OrderPrintModal';
 import { WhatsAppOrderModal } from './WhatsAppOrderModal';
 import { OrderActivityLog } from './OrderActivityLog';
 import { logAdminActivity } from '../../utils/activityLogger';
 import { getOrderAwbNumber, hasRealDelhiveryAwb } from '../../utils/barcode128';
+import {
+  FINALIZED_CANCELLATION_REASONS,
+  normalizeCancellationReason,
+} from '../../utils/cancellationReasons';
 
 export type PrimaryOrderStatus = 'ALL' | 'Upcoming' | 'Confirmed' | 'RTD' | 'In Transit' | 'Completed' | 'Cancelled';
 
@@ -175,6 +179,8 @@ export const OrderManagementPanel: React.FC<OrderManagementPanelProps> = ({ init
 
   // Modals & Drawers
   const [selectedOrderForDetails, setSelectedOrderForDetails] = useState<Order | null>(null);
+  const [detailWhatsAppLogs, setDetailWhatsAppLogs] = useState<WhatsAppMessageLog[]>([]);
+  const [detailWhatsAppLogsLoading, setDetailWhatsAppLogsLoading] = useState(false);
   const [selectedOrderForWhatsApp, setSelectedOrderForWhatsApp] = useState<Order | null>(null);
   const [selectedOrderForPrint, setSelectedOrderForPrint] = useState<Order | null>(null);
   const [selectedBulkOrdersForPrint, setSelectedBulkOrdersForPrint] = useState<Order[] | null>(null);
@@ -185,6 +191,39 @@ export const OrderManagementPanel: React.FC<OrderManagementPanelProps> = ({ init
   const getAdminAuthHeaders = (): Record<string, string> => {
     return buildAdminAuthHeaders(false);
   };
+
+  useEffect(() => {
+    if (!selectedOrderForDetails?.id) {
+      setDetailWhatsAppLogs([]);
+      return;
+    }
+    let cancelled = false;
+    setDetailWhatsAppLogsLoading(true);
+    const q = encodeURIComponent(selectedOrderForDetails.id);
+    fetch(`/api/admin/whatsapp/logs?q=${q}`, {
+      headers: buildAdminAuthHeaders(false),
+      credentials: 'include',
+    })
+      .then((res) => res.json().catch(() => null))
+      .then((data) => {
+        if (cancelled) return;
+        const rawLogs: WhatsAppMessageLog[] = Array.isArray(data?.logs) ? data.logs : [];
+        const targetId = selectedOrderForDetails.id.replace(/^#/, '').toUpperCase();
+        const exact = rawLogs.filter(
+          (l) => String(l.orderId || '').replace(/^#/, '').toUpperCase() === targetId
+        );
+        setDetailWhatsAppLogs(exact);
+      })
+      .catch(() => {
+        if (!cancelled) setDetailWhatsAppLogs([]);
+      })
+      .finally(() => {
+        if (!cancelled) setDetailWhatsAppLogsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedOrderForDetails?.id]);
 
   const fetchWhatsAppHealth = useCallback(async (forceRefresh = false) => {
     setWaHealthLoading(true);
@@ -349,6 +388,9 @@ export const OrderManagementPanel: React.FC<OrderManagementPanelProps> = ({ init
     const paymentVerifSelections = selectedFilters.filter(
       (f) => f === 'PAYMENT_VERIFIED' || f === 'PAYMENT_PENDING'
     );
+    const cancelReasonSelections = selectedFilters
+      .filter((f) => f.startsWith('CANCEL_REASON::'))
+      .map((f) => f.slice('CANCEL_REASON::'.length));
 
     const effectiveScopeAll = activeStatus === 'ALL' || (Boolean(searchQuery.trim()) && searchScope === 'ALL');
 
@@ -431,6 +473,15 @@ export const OrderManagementPanel: React.FC<OrderManagementPanelProps> = ({ init
           return false;
         });
         if (!matchesVerif) return false;
+      }
+
+      // 5b. Multi-select Cancellation Reason Filter (Exact 7 Finalized Reasons)
+      if (cancelReasonSelections.length > 0) {
+        if (orderCat !== 'Cancelled') return false;
+        const normalizedOrderReason = normalizeCancellationReason(
+          order.cancellationReasonExact || order.cancellationReason || order.whatsappReply
+        );
+        if (!cancelReasonSelections.includes(normalizedOrderReason)) return false;
       }
 
       // 6. Date Filter (including Last 30 Days & Custom Range)
@@ -1203,6 +1254,9 @@ export const OrderManagementPanel: React.FC<OrderManagementPanelProps> = ({ init
     AUTO_CONFIRMED: 'Auto-confirmed',
     PAYMENT_VERIFIED: 'Payment Verified',
     PAYMENT_PENDING: 'Payment Pending',
+    ...Object.fromEntries(
+      FINALIZED_CANCELLATION_REASONS.map((r) => [`CANCEL_REASON::${r}`, `Reason: ${r}`])
+    ),
   };
 
   const renderSectionRowActions = (order: Order, orderCat: PrimaryOrderStatus) => {
@@ -1887,7 +1941,7 @@ export const OrderManagementPanel: React.FC<OrderManagementPanelProps> = ({ init
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search Order ID, Customer Name, Phone Number..."
+                placeholder="Search Order ID, Customer Name, Phone, Product Name..."
                 className="w-full pl-9 pr-8 py-2 bg-white border border-slate-200 rounded-lg text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition"
               />
               {searchQuery && (
@@ -2032,6 +2086,32 @@ export const OrderManagementPanel: React.FC<OrderManagementPanelProps> = ({ init
                           <span>{opt.label}</span>
                         </label>
                       ))}
+                    </div>
+                  </div>
+
+                  {/* Cancellation Reason Group (7 Finalized Reasons) */}
+                  <div>
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 mb-1.5">
+                      Cancellation Reason
+                    </div>
+                    <div className="space-y-1 max-h-40 overflow-y-auto pr-1">
+                      {FINALIZED_CANCELLATION_REASONS.map((reason) => {
+                        const filterKey = `CANCEL_REASON::${reason}`;
+                        return (
+                          <label
+                            key={filterKey}
+                            className="flex items-center gap-2 px-2 py-1 rounded-md hover:bg-slate-50 text-xs text-slate-700 cursor-pointer select-none"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={selectedFilters.includes(filterKey)}
+                              onChange={() => toggleFilterOption(filterKey)}
+                              className="rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                            />
+                            <span className="truncate">{reason}</span>
+                          </label>
+                        );
+                      })}
                     </div>
                   </div>
 
@@ -3393,6 +3473,133 @@ export const OrderManagementPanel: React.FC<OrderManagementPanelProps> = ({ init
                   </div>
                 )}
 
+                {/* Per-Order WhatsApp Communication History */}
+                <div className="p-3.5 bg-slate-50 rounded-xl border border-slate-200 space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[10px] font-bold text-slate-600 uppercase tracking-wider flex items-center gap-1.5">
+                      <MessageSquare className="w-3.5 h-3.5 text-emerald-600" />
+                      <span>WhatsApp Activity &amp; Automation History</span>
+                    </span>
+                    <span className="text-[10px] font-semibold text-slate-400">
+                      {detailWhatsAppLogsLoading ? 'Loading...' : `${detailWhatsAppLogs.length} event${detailWhatsAppLogs.length === 1 ? '' : 's'}`}
+                    </span>
+                  </div>
+                  {detailWhatsAppLogsLoading ? (
+                    <div className="text-xs text-slate-400 py-2">Fetching WhatsApp logs...</div>
+                  ) : detailWhatsAppLogs.length === 0 ? (
+                    <div className="text-xs text-slate-400 py-1">
+                      No WhatsApp messages logged for this order yet.
+                    </div>
+                  ) : (
+                    <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                      {detailWhatsAppLogs.map((wlog) => (
+                        <div
+                          key={wlog.id}
+                          className="p-2.5 rounded-lg bg-white border border-slate-200/80 text-[11px] space-y-1.5"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="font-semibold text-slate-900">
+                                {wlog.messagePurpose ||
+                                  (wlog.direction === 'inbound'
+                                    ? 'Customer WhatsApp Reply'
+                                    : wlog.templateName || wlog.messageType)}
+                              </span>
+                              {wlog.templateCategory && (
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase ${
+                                    wlog.templateCategory === 'Marketing'
+                                      ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                                      : wlog.templateCategory === 'Utility'
+                                      ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                      : 'bg-blue-50 text-blue-700 border border-blue-200'
+                                  }`}
+                                >
+                                  {wlog.templateCategory}
+                                </span>
+                              )}
+                              {wlog.templateName && wlog.direction === 'outbound' && (
+                                <span className="text-[10px] text-slate-400 font-mono">
+                                  {wlog.templateName}
+                                </span>
+                              )}
+                            </div>
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase shrink-0 ${
+                                wlog.status === 'delivered' || wlog.status === 'read'
+                                  ? 'bg-emerald-50 text-emerald-700'
+                                  : wlog.status === 'failed'
+                                  ? 'bg-rose-50 text-rose-700'
+                                  : wlog.status === 'received'
+                                  ? 'bg-blue-50 text-blue-700'
+                                  : 'bg-amber-50 text-amber-800'
+                              }`}
+                            >
+                              {wlog.status}
+                            </span>
+                          </div>
+
+                          {wlog.customerReply && (
+                            <div className="flex flex-wrap items-center gap-1.5 text-slate-800">
+                              <span className="text-slate-500">Selected:</span>
+                              <span className="font-semibold">&ldquo;{wlog.customerReply}&rdquo;</span>
+                              {wlog.resolvedActionId && (
+                                <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 font-mono text-[9px]">
+                                  {wlog.resolvedActionId}
+                                </span>
+                              )}
+                              {wlog.resolutionMethod && (
+                                <span className="text-[9px] text-slate-400">
+                                  via {wlog.resolutionMethod.replace(/_/g, ' ')}
+                                </span>
+                              )}
+                            </div>
+                          )}
+
+                          {wlog.resultingAction && (
+                            <div className="text-slate-600 leading-snug">
+                              <span className="font-semibold text-slate-700">Action:</span> {wlog.resultingAction}
+                            </div>
+                          )}
+
+                          {wlog.nextTemplateSent && (
+                            <div className="text-emerald-700 leading-snug">
+                              <span className="font-semibold">Next Sent:</span> {wlog.nextTemplateSent}
+                            </div>
+                          )}
+
+                          {wlog.errorMessage && (
+                            <div className="text-rose-600 leading-snug">
+                              <span className="font-semibold">
+                                Failure{wlog.errorCode ? ` (${wlog.errorCode})` : ''}:
+                              </span>{' '}
+                              {wlog.errorMessage}
+                              {wlog.retryStatus && wlog.retryStatus !== 'none' && (
+                                <span className="ml-1.5 text-[10px] font-medium text-amber-700">
+                                  [Retry: {wlog.retryStatus} ({wlog.retryCount}/{wlog.maxRetries})]
+                                </span>
+                              )}
+                            </div>
+                          )}
+
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10px] text-slate-400 font-mono pt-0.5">
+                            <span>
+                              {wlog.direction === 'inbound' ? 'Received' : 'Sent'}: {formatDateTime(wlog.sentAt)}
+                            </span>
+                            {wlog.deliveredAt && <span>Delivered: {formatDateTime(wlog.deliveredAt)}</span>}
+                            {wlog.readAt && <span>Read: {formatDateTime(wlog.readAt)}</span>}
+                            {wlog.processingStatus && (
+                              <span className="text-slate-500">
+                                State: {wlog.processingStatus.replace(/_/g, ' ')}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
                 {/* Complete Chronological Order Audit Timeline */}
                 <OrderActivityLog order={detailOrd} />
 
@@ -3950,23 +4157,38 @@ export const OrderManagementPanel: React.FC<OrderManagementPanelProps> = ({ init
 
             <div>
               <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                Cancellation Category
+                Finalized Cancellation Reason
+              </label>
+              <select
+                value={
+                  FINALIZED_CANCELLATION_REASONS.includes(singleCancelReason as any)
+                    ? singleCancelReason
+                    : 'Other reason'
+                }
+                onChange={(e) => {
+                  const reasonVal = e.target.value;
+                  setSingleCancelReason(reasonVal);
+                  setSingleCancelCategory('customer_requested');
+                }}
+                className="w-full px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs text-slate-900 font-medium focus:outline-none focus:border-slate-900 cursor-pointer"
+              >
+                {FINALIZED_CANCELLATION_REASONS.map((reasonLabel) => (
+                  <option key={reasonLabel} value={reasonLabel}>
+                    {reasonLabel}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                Cancellation Source Category
               </label>
               <select
                 value={singleCancelCategory}
-                onChange={(e) => {
-                  const cat = e.target.value as NonNullable<Order['cancellationCategory']>;
-                  setSingleCancelCategory(cat);
-                  const defaults: Record<string, string> = {
-                    customer_requested: 'Customer requested cancellation',
-                    customer_replied_no: 'Customer replied NO to confirmation',
-                    timeout_48h: 'Auto-cancelled – No customer confirmation within 48 hours.',
-                    payment_failure: 'Payment verification failed',
-                    admin_cancelled: 'Cancelled by admin',
-                    other: 'Cancelled — Other reason',
-                  };
-                  setSingleCancelReason(defaults[cat] || 'Cancelled by admin');
-                }}
+                onChange={(e) =>
+                  setSingleCancelCategory(e.target.value as NonNullable<Order['cancellationCategory']>)
+                }
                 className="w-full px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs text-slate-900 font-medium focus:outline-none focus:border-slate-900 cursor-pointer"
               >
                 <option value="customer_requested">Customer requested cancellation</option>
@@ -3976,18 +4198,6 @@ export const OrderManagementPanel: React.FC<OrderManagementPanelProps> = ({ init
                 <option value="admin_cancelled">Admin cancellation</option>
                 <option value="other">Other</option>
               </select>
-            </div>
-
-            <div>
-              <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                Cancellation Reason Note
-              </label>
-              <input
-                type="text"
-                value={singleCancelReason}
-                onChange={(e) => setSingleCancelReason(e.target.value)}
-                className="w-full px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs text-slate-900 focus:outline-none focus:border-slate-900"
-              />
             </div>
 
             <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">

@@ -1,0 +1,40 @@
+{
+  "sessions": [
+    {
+      "id": "as_30c21c21c1e11f28f8bbc2282b8bea73",
+      "familyId": "fam_c9680cb486b6b73f3df0f726",
+      "tokenHash": "c9f4a6c1592380327a8588d21ba127a5021462b1116791be71b30971f9b0a607",
+      "userId": "admin-super-1",
+      "name": "Aamir",
+      "email": "myredmode@gmail.com",
+      "mobile": "+91 73027 97464",
+      "role": "Super Admin",
+      "sessionVersion": 2,
+      "keepSignedIn": true,
+      "createdAt": 1796557399694,
+      "lastActivityAt": 1796558052481,
+      "inactivityTimeoutMs": 86400000,
+      "absoluteExpiresAt": 1797162199694,
+      "previousTokenHash": "3e9e9a895cc2bcce4d88a9e0b33a1e639b5b29ec7d9d38fbee978e01b92ac34a",
+      "previousTokenGraceUntil": 1796557497859,
+      "rotatedAt": 1796557482859
+    },
+    {
+      "id": "as_474f8dfa4b2ff24b3ae144d305cb7fd7",
+      "familyId": "fam_a2cf9d31a1b7622ea9afbd1f",
+      "tokenHash": "47f3fafef51accad79987162d78a0061315ba9f56b986756b2703f1b3c45a035",
+      "userId": "admin-super-1",
+      "name": "Aamir",
+      "email": "myredmode@gmail.com",
+      "mobile": "+91 73027 97464",
+      "role": "Super Admin",
+      "sessionVersion": 2,
+      "keepSignedIn": true,
+      "createdAt": 1796560313231,
+      "lastActivityAt": 1796560728454,
+      "inactivityTimeoutMs": 86400000,
+      "absoluteExpiresAt": 1797165113231
+    }
+  ],
+  "updatedAt": "2026-12-06T12:38:48.454Z"
+}

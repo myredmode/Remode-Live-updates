@@ -51,17 +51,14 @@ interface AddProductPageProps {
   initialProduct?: Product | null;
   initialSelectedColorIndex?: number;
   categories: Category[];
-  onSave: (productData: any) => void;
+  existingProducts?: Product[];
+  onSave: (productData: any) => Promise<boolean | void> | boolean | void;
   onCancel: () => void;
 }
 
 const DEFAULT_SIZES = ['XS', 'S', 'M', 'L', 'XL', 'XXL', '3XL'];
 
 const SAMPLE_CLOTHING_PRESETS = [
-  {
-    name: 'Puffer Sage Jacket / Kurti',
-    url: 'https://images.unsplash.com/photo-1596783049448-f8602b9e7c5d?auto=format&fit=crop&w=1200&q=85',
-  },
   {
     name: 'Teal Emerald A-Line Kurti',
     url: 'https://images.unsplash.com/photo-1617627143750-d86bc21e42bb?auto=format&fit=crop&w=1200&q=85',
@@ -84,6 +81,40 @@ const SAMPLE_CLOTHING_PRESETS = [
   },
 ];
 
+const CATEGORY_FALLBACK_SUBCATEGORIES: Record<string, string[]> = {
+  kurti: [
+    'Printed Kurti',
+    'Embroidered Kurti',
+    'Chikankari Kurti',
+    'Short Kurti',
+    'Long Kurti',
+    'Anarkali Kurti',
+    'A-Line Kurti',
+    'Straight Kurti',
+  ],
+  dress: [
+    'Midi Dress',
+    'Maxi Dress',
+    'A-Line Dress',
+    'Fit & Flare Dress',
+    'Floral Printed Dress',
+    'Tiered Cotton Dress',
+    'Ethnic Fusion Dress',
+    'Co-ord Dress Set',
+    'Party & Festive Dress',
+  ],
+  trouser: [
+    'Straight Fit Trouser',
+    'Cigarette Pants',
+    'Palazzo Trouser',
+    'Wide Leg Trouser',
+    'Formal Trouser',
+  ],
+  shirt: ['Casual Shirt', 'Formal Shirt', 'Oversized Shirt', 'Linen Shirt', 'Printed Shirt'],
+  't-shirt': ['Crew Neck T-Shirt', 'Oversized T-Shirt', 'Polo T-Shirt', 'Printed T-Shirt'],
+  'gym lower': ['Jogger Track Pant', 'Slim Fit Gym Lower', 'Dry-Fit Track Pant', 'Activewear Lower'],
+};
+
 export const POPULAR_FANCY_COLORS = QUICK_FANCY_PRESETS;
 export { getAutoColorCode };
 export type { ColorDef };
@@ -105,6 +136,7 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
   initialProduct,
   initialSelectedColorIndex = 0,
   categories,
+  existingProducts = [],
   onSave,
   onCancel,
 }) => {
@@ -114,8 +146,35 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
   const [isDirty, setIsDirty] = useState(false);
   const [showUnsavedModal, setShowUnsavedModal] = useState(false);
 
-  // Saving lock to prevent duplicate submissions
+  // Saving lock to prevent duplicate submissions + real error feedback
   const [isSaving, setIsSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [collapsedColors, setCollapsedColors] = useState<Record<string, boolean>>({});
+  const manuallyEditedVariantSkusRef = useRef<Set<string>>(new Set());
+
+  // Set of SKUs already used by OTHER products in the catalog so auto-SKUs never collide
+  const existingCatalogSkus = useMemo(() => {
+    const used = new Set<string>();
+    (existingProducts || []).forEach((p) => {
+      if (!p || (initialProduct && p.id === initialProduct.id)) return;
+      if (p.sku) used.add(String(p.sku).trim().toUpperCase());
+      if (p.skuBySize && typeof p.skuBySize === 'object') {
+        Object.values(p.skuBySize).forEach((s) => {
+          if (s) used.add(String(s).trim().toUpperCase());
+        });
+      }
+      if (Array.isArray(p.colorOptions)) {
+        p.colorOptions.forEach((c: any) => {
+          if (c?.skuBySize && typeof c.skuBySize === 'object') {
+            Object.values(c.skuBySize).forEach((s: any) => {
+              if (s) used.add(String(s).trim().toUpperCase());
+            });
+          }
+        });
+      }
+    });
+    return used;
+  }, [existingProducts, initialProduct]);
 
   // General Information State (Clean, empty state by default for new products)
   const [name, setName] = useState(initialProduct?.name || '');
@@ -317,7 +376,14 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
     const typeFirstWord = (typeSource || '').trim().split(/\s+/)[0] || '';
     const typeSegment = cleanAlpha(typeFirstWord, 5, 'STD');
     const colorSegment = cleanAlpha(colCode, 3, 'CLR');
-    return `RM-${catSegment}-${typeSegment}-${colorSegment}-${seq}`;
+    let candidate = `RM-${catSegment}-${typeSegment}-${colorSegment}-${seq}`;
+    let bump = 1;
+    while (existingCatalogSkus.has(candidate.toUpperCase()) && bump < 50) {
+      const nextNum = ((parseInt(seq, 10) || 1000) + bump) % 9000 + 1000;
+      candidate = `RM-${catSegment}-${typeSegment}-${colorSegment}-${nextNum}`;
+      bump++;
+    }
+    return candidate;
   };
 
   const generateSku = (pSku: string, cCode: string, size: string) => {
@@ -454,6 +520,7 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
           );
 
           if (existing) {
+            const keepExistingSku = isEditing || manuallyEditedVariantSkusRef.current.has(key);
             newRows.push({
               ...existing,
               key,
@@ -462,7 +529,7 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
               colorHex: col.hex,
               colorCode: col.code,
               size: 'Free size',
-              sku: !isEditing ? generateSku(parent, col.code, 'FS') : existing.sku,
+              sku: keepExistingSku ? existing.sku : generateSku(parent, col.code, 'FS'),
             });
           } else {
             newRows.push({
@@ -488,6 +555,7 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
             );
 
             if (existing) {
+              const keepExistingSku = isEditing || manuallyEditedVariantSkusRef.current.has(key);
               newRows.push({
                 ...existing,
                 key,
@@ -495,7 +563,7 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                 colorName: col.name,
                 colorHex: col.hex,
                 colorCode: col.code,
-                sku: !isEditing ? generateSku(parent, col.code, sz) : existing.sku,
+                sku: keepExistingSku ? existing.sku : generateSku(parent, col.code, sz),
               });
             } else {
               newRows.push({
@@ -631,13 +699,13 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
       const normalized = v.sku.trim().toUpperCase();
       if (!normalized) return;
       skuCounts[normalized] = (skuCounts[normalized] || 0) + 1;
-      if (skuCounts[normalized] > 1 && !duplicates.includes(normalized)) {
+      if ((skuCounts[normalized] > 1 || existingCatalogSkus.has(normalized)) && !duplicates.includes(normalized)) {
         duplicates.push(normalized);
       }
     });
 
     setDuplicateSkus(duplicates);
-  }, [variants]);
+  }, [variants, existingCatalogSkus]);
 
   // Discount calculation
   const numericBasePrice = parseFloat(basePrice) || 0;
@@ -1158,7 +1226,7 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
   };
 
   // Form Save Execution
-  const executeSave = (isDraft: boolean) => {
+  const executeSave = async (isDraft: boolean) => {
     if (isSaving) return;
     const validationErrors: Record<string, string> = {};
 
@@ -1385,11 +1453,15 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
       reviewCount: initialProduct?.reviewCount || 12,
     } as any;
 
+    setSaveError(null);
     setIsSaving(true);
     try {
-      onSave(productPayload);
+      await Promise.resolve(onSave(productPayload));
+      setIsDirty(false);
+    } catch (err: any) {
+      setSaveError(err?.message || 'Failed to save product to server. Please check your connection and try again.');
     } finally {
-      setTimeout(() => setIsSaving(false), 600);
+      setIsSaving(false);
     }
   };
 
@@ -1416,6 +1488,24 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
         <div className="fixed bottom-6 right-6 z-50 bg-zinc-900 text-white px-4 py-2.5 rounded-lg shadow-lg flex items-center gap-2 text-xs font-medium border border-zinc-800 animate-in fade-in slide-in-from-bottom-3 duration-200">
           <CheckCircle className="w-3.5 h-3.5 text-zinc-300 shrink-0" />
           <span>{toastMessage}</span>
+        </div>
+      )}
+      {saveError && (
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 pt-4">
+          <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 text-xs flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+              <span className="font-medium">{saveError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSaveError(null)}
+              className="text-rose-500 hover:text-rose-800 cursor-pointer"
+              aria-label="Dismiss save error"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
       )}
 
@@ -2313,114 +2403,173 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                     </div>
                   </div>
 
-                  <div className="overflow-x-auto border border-zinc-200 rounded-lg bg-white">
-                    <table className="w-full text-left text-xs text-zinc-700 border-collapse">
-                      <thead>
-                        <tr className="bg-zinc-50 border-b border-zinc-200 text-[11px] uppercase tracking-wider text-zinc-500 font-medium">
-                          <th className="py-2 px-3">Colour</th>
-                          <th className="py-2 px-3">Size</th>
-                          <th className="py-2 px-3">
-                            SKU <span className="text-rose-500">*</span>
-                          </th>
-                          <th className="py-2 px-3">
-                            Stock <span className="text-rose-500">*</span>
-                          </th>
-                          <th className="py-2 px-3">Price Override</th>
-                          <th className="py-2 px-3 text-right">Status</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-zinc-100">
-                        {variants.map((v) => {
-                          const isDup = duplicateSkus.includes(v.sku.trim().toUpperCase());
-                          return (
-                            <tr
-                              key={v.key}
-                              className={`transition hover:bg-zinc-50/70 ${!v.active ? 'opacity-45 bg-zinc-50/40' : ''}`}
-                            >
-                              {/* Color */}
-                              <td className="py-2 px-3 font-medium text-zinc-900 whitespace-nowrap">
-                                <div className="flex items-center gap-2">
-                                  <span
-                                    className="w-2.5 h-2.5 rounded-full border border-black/15 shrink-0"
-                                    style={
-                                      isMultiColorName(v.colorName)
-                                        ? { background: MULTI_COLOR_GRADIENT }
-                                        : { backgroundColor: v.colorHex }
-                                    }
-                                  />
-                                  <span>{v.colorName}</span>
-                                </div>
-                              </td>
+                  {/* Colour-Grouped Expandable Variant Stock & SKU Editor */}
+                  <div className="space-y-2.5">
+                    {(() => {
+                      type ColorVariantGroup = {
+                        groupKey: string;
+                        colorName: string;
+                        colorHex: string;
+                        rows: VariantRow[];
+                      };
+                      const groupMap = new Map<string, ColorVariantGroup>();
+                      variants.forEach((row) => {
+                        const groupKey = row.colorId || row.colorName || 'standard';
+                        if (!groupMap.has(groupKey)) {
+                          groupMap.set(groupKey, {
+                            groupKey,
+                            colorName: row.colorName,
+                            colorHex: row.colorHex,
+                            rows: [],
+                          });
+                        }
+                        groupMap.get(groupKey)!.rows.push(row);
+                      });
+                      const groups: ColorVariantGroup[] = Array.from(groupMap.values());
+                      return groups.map((group) => {
+                      const isCollapsed = Boolean(collapsedColors[group.groupKey]);
+                      const groupStock = group.rows.reduce(
+                        (s, r) => (r.active ? s + Math.max(0, Number(r.stock) || 0) : s),
+                        0
+                      );
+                      const activeCount = group.rows.filter((r) => r.active).length;
 
-                              {/* Size */}
-                              <td className="py-2 px-3 whitespace-nowrap">
-                                <span className="inline-block px-2 py-0.5 rounded bg-zinc-100 text-zinc-800 border border-zinc-200/80 text-[11px] font-medium">
-                                  {v.size}
-                                </span>
-                              </td>
+                      return (
+                        <div key={group.groupKey} className="border border-zinc-200 rounded-lg bg-white overflow-hidden">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setCollapsedColors((prev) => ({
+                                ...prev,
+                                [group.groupKey]: !prev[group.groupKey],
+                              }))
+                            }
+                            className="w-full px-3 py-2 bg-zinc-50 hover:bg-zinc-100/80 border-b border-zinc-200/80 flex items-center justify-between gap-2 text-left transition cursor-pointer"
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span
+                                className="w-3 h-3 rounded-full border border-black/15 shrink-0"
+                                style={
+                                  isMultiColorName(group.colorName)
+                                    ? { background: MULTI_COLOR_GRADIENT }
+                                    : { backgroundColor: group.colorHex }
+                                }
+                              />
+                              <span className="text-xs font-semibold text-zinc-900 truncate">{group.colorName}</span>
+                              <span className="text-[11px] text-zinc-500 tabular-nums">
+                                ({activeCount}/{group.rows.length} sizes · {groupStock} in stock)
+                              </span>
+                            </div>
+                            <span className="text-zinc-500 flex items-center gap-1 text-[11px] font-medium shrink-0">
+                              {isCollapsed ? 'Expand' : 'Collapse'}
+                              {isCollapsed ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronUp className="w-3.5 h-3.5" />}
+                            </span>
+                          </button>
 
-                              {/* SKU */}
-                              <td className="py-2 px-3">
-                                <input
-                                  type="text"
-                                  value={v.sku}
-                                  onChange={(e) => updateVariant(v.key, 'sku', e.target.value.toUpperCase())}
-                                  disabled={!v.active}
-                                  className={`w-40 sm:w-48 h-8 px-2.5 rounded-md text-xs font-mono border ${
-                                    isDup
-                                      ? 'border-rose-400 bg-rose-50 text-rose-700'
-                                      : 'border-zinc-200 bg-white text-zinc-900 focus:border-zinc-900'
-                                  } outline-none transition`}
-                                />
-                              </td>
+                          {!isCollapsed && (
+                            <div className="overflow-x-auto">
+                              <table className="w-full text-left text-xs text-zinc-700 border-collapse">
+                                <thead>
+                                  <tr className="bg-zinc-50/50 border-b border-zinc-100 text-[11px] uppercase tracking-wider text-zinc-500 font-medium">
+                                    <th className="py-2 px-3">Size</th>
+                                    <th className="py-2 px-3">
+                                      SKU <span className="text-rose-500">*</span>
+                                    </th>
+                                    <th className="py-2 px-3">
+                                      Stock <span className="text-rose-500">*</span>
+                                    </th>
+                                    <th className="py-2 px-3">Price Override</th>
+                                    <th className="py-2 px-3 text-right">Status</th>
+                                  </tr>
+                                </thead>
+                                <tbody className="divide-y divide-zinc-100">
+                                  {group.rows.map((v) => {
+                                    const isDup = duplicateSkus.includes(v.sku.trim().toUpperCase());
+                                    return (
+                                      <tr
+                                        key={v.key}
+                                        className={`transition hover:bg-zinc-50/70 ${!v.active ? 'opacity-45 bg-zinc-50/40' : ''}`}
+                                      >
+                                        {/* Size */}
+                                        <td className="py-2 px-3 whitespace-nowrap">
+                                          <span className="inline-block px-2 py-0.5 rounded bg-zinc-100 text-zinc-800 border border-zinc-200/80 text-[11px] font-medium">
+                                            {v.size}
+                                          </span>
+                                        </td>
 
-                              {/* Stock */}
-                              <td className="py-2 px-3">
-                                <input
-                                  type="text"
-                                  inputMode="numeric"
-                                  value={String(v.stock ?? 0)}
-                                  onChange={(e) => {
-                                    const raw = e.target.value.replace(/[^0-9]/g, '');
-                                    const num = raw === '' ? 0 : parseInt(raw, 10);
-                                    updateVariant(v.key, 'stock', isNaN(num) ? 0 : Math.max(0, num));
-                                  }}
-                                  disabled={!v.active}
-                                  className="w-16 h-8 px-2 rounded-md text-xs font-medium text-zinc-900 bg-white border border-zinc-200 focus:border-zinc-900 outline-none text-center tabular-nums transition"
-                                />
-                              </td>
+                                        {/* SKU */}
+                                        <td className="py-2 px-3">
+                                          <input
+                                            type="text"
+                                            value={v.sku}
+                                            onChange={(e) => {
+                                              manuallyEditedVariantSkusRef.current.add(v.key);
+                                              updateVariant(v.key, 'sku', e.target.value.toUpperCase());
+                                            }}
+                                            disabled={!v.active}
+                                            className={`w-40 sm:w-48 h-8 px-2.5 rounded-md text-xs font-mono border ${
+                                              isDup
+                                                ? 'border-rose-400 bg-rose-50 text-rose-700'
+                                                : 'border-zinc-200 bg-white text-zinc-900 focus:border-zinc-900'
+                                            } outline-none transition`}
+                                            title={isDup ? 'Duplicate SKU detected across variants or existing products' : undefined}
+                                          />
+                                        </td>
 
-                              {/* Price Override */}
-                              <td className="py-2 px-3">
-                                <input
-                                  type="number"
-                                  placeholder={numericBasePrice ? `₹${numericBasePrice}` : 'Default'}
-                                  value={v.priceOverride}
-                                  onChange={(e) => updateVariant(v.key, 'priceOverride', e.target.value)}
-                                  disabled={!v.active}
-                                  className="w-24 h-8 px-2 rounded-md text-xs text-zinc-900 bg-white border border-zinc-200 focus:border-zinc-900 outline-none placeholder:text-zinc-400 tabular-nums transition"
-                                />
-                              </td>
+                                        {/* Stock (strictly >= 0) */}
+                                        <td className="py-2 px-3">
+                                          <input
+                                            type="text"
+                                            inputMode="numeric"
+                                            value={String(Math.max(0, Number(v.stock) || 0))}
+                                            onChange={(e) => {
+                                              const raw = e.target.value.replace(/[^0-9]/g, '');
+                                              const num = raw === '' ? 0 : parseInt(raw, 10);
+                                              updateVariant(v.key, 'stock', isNaN(num) ? 0 : Math.max(0, num));
+                                            }}
+                                            disabled={!v.active}
+                                            className="w-16 h-8 px-2 rounded-md text-xs font-medium text-zinc-900 bg-white border border-zinc-200 focus:border-zinc-900 outline-none text-center tabular-nums transition"
+                                          />
+                                        </td>
 
-                              {/* Status */}
-                              <td className="py-2 px-3 text-right whitespace-nowrap">
-                                <button
-                                  type="button"
-                                  onClick={() => updateVariant(v.key, 'active', !v.active)}
-                                  className={`h-7 px-2.5 rounded-md text-[11px] font-medium border transition cursor-pointer ${
-                                    v.active
-                                      ? 'bg-zinc-900 text-white border-zinc-900 hover:bg-zinc-800'
-                                      : 'bg-white text-zinc-500 border-zinc-200 hover:bg-zinc-50'
-                                  }`}
-                                >
-                                  {v.active ? 'Active' : 'Inactive'}
-                                </button>
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
+                                        {/* Price Override */}
+                                        <td className="py-2 px-3">
+                                          <input
+                                            type="number"
+                                            min="0"
+                                            placeholder={numericBasePrice ? `₹${numericBasePrice}` : 'Default'}
+                                            value={v.priceOverride}
+                                            onChange={(e) => updateVariant(v.key, 'priceOverride', e.target.value)}
+                                            disabled={!v.active}
+                                            className="w-24 h-8 px-2 rounded-md text-xs text-zinc-900 bg-white border border-zinc-200 focus:border-zinc-900 outline-none placeholder:text-zinc-400 tabular-nums transition"
+                                          />
+                                        </td>
+
+                                        {/* Status */}
+                                        <td className="py-2 px-3 text-right whitespace-nowrap">
+                                          <button
+                                            type="button"
+                                            onClick={() => updateVariant(v.key, 'active', !v.active)}
+                                            className={`h-7 px-2.5 rounded-md text-[11px] font-medium border transition cursor-pointer ${
+                                              v.active
+                                                ? 'bg-zinc-900 text-white border-zinc-900 hover:bg-zinc-800'
+                                                : 'bg-white text-zinc-500 border-zinc-200 hover:bg-zinc-50'
+                                            }`}
+                                          >
+                                            {v.active ? 'Active' : 'Inactive'}
+                                          </button>
+                                        </td>
+                                      </tr>
+                                    );
+                                  })}
+                                </tbody>
+                              </table>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    });
+                    })()}
                   </div>
                 </div>
               ) : (
@@ -2690,27 +2839,20 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                         })}
                       </>
                     ) : (
-                      [
-                        'Midi Dress',
-                        'Maxi Dress',
-                        'A-Line Dress',
-                        'Fit & Flare Dress',
-                        'Floral Printed Dress',
-                        'Tiered Cotton Dress',
-                        'Ethnic Fusion Dress',
-                        'Co-ord Dress Set',
-                        'Party & Festive Dress',
-                        'Printed Kurti',
-                        'Embroidered Kurti',
-                        'Chikankari Kurti',
-                        'Short Kurti',
-                        'Long Kurti',
-                        'Anarkali Kurti',
-                      ].map((defaultSub) => (
-                        <option key={defaultSub} value={defaultSub}>
-                          {defaultSub}
-                        </option>
-                      ))
+                      (() => {
+                        const catKey = (category || '').trim().toLowerCase();
+                        const matchedList =
+                          CATEGORY_FALLBACK_SUBCATEGORIES[catKey] ||
+                          Object.entries(CATEGORY_FALLBACK_SUBCATEGORIES).find(([k]) =>
+                            catKey.includes(k)
+                          )?.[1] ||
+                          (category.trim() ? [category.trim()] : []);
+                        return matchedList.map((defaultSub) => (
+                          <option key={defaultSub} value={defaultSub}>
+                            {defaultSub}
+                          </option>
+                        ));
+                      })()
                     )}
                     {subcategory &&
                       !(activeCategoryObj?.subcategories || []).some(

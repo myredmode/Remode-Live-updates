@@ -139,6 +139,8 @@ export async function hydrateAllFromFirestore(): Promise<{
   whatsappProcessed: Record<string, any> | null;
   confirmationAuditLogs: any[] | null;
   webhookLogs: any[] | null;
+  adminAuth: Record<string, any> | null;
+  adminSessions: any[] | null;
 }> {
   const db = getAdminFirestore();
   if (!db) {
@@ -151,6 +153,8 @@ export async function hydrateAllFromFirestore(): Promise<{
       whatsappProcessed: null,
       confirmationAuditLogs: null,
       webhookLogs: null,
+      adminAuth: null,
+      adminSessions: null,
     };
   }
 
@@ -163,6 +167,8 @@ export async function hydrateAllFromFirestore(): Promise<{
       waProcessedDoc,
       auditLogsDoc,
       webhookLogsDoc,
+      adminAuthDoc,
+      adminSessionsDoc,
     ] = await Promise.all([
       db.collection('orders').get(),
       db.collection('products').get(),
@@ -171,6 +177,8 @@ export async function hydrateAllFromFirestore(): Promise<{
       db.collection('settings_private').doc('whatsapp_processed').get(),
       db.collection('settings_private').doc('confirmation_audit_logs').get(),
       db.collection('settings_private').doc('webhook_logs').get(),
+      db.collection('settings_private').doc('admin_auth').get(),
+      db.collection('settings_private').doc('admin_sessions').get(),
     ]);
 
     firestoreConnected = true;
@@ -192,6 +200,11 @@ export async function hydrateAllFromFirestore(): Promise<{
       auditLogsDoc.exists && Array.isArray(auditLogsDoc.data()?.items) ? auditLogsDoc.data()!.items : null;
     const webhookLogs =
       webhookLogsDoc.exists && Array.isArray(webhookLogsDoc.data()?.items) ? webhookLogsDoc.data()!.items : null;
+    const adminAuth = adminAuthDoc.exists ? (adminAuthDoc.data() as Record<string, any>) : null;
+    const adminSessions =
+      adminSessionsDoc.exists && Array.isArray(adminSessionsDoc.data()?.sessions)
+        ? adminSessionsDoc.data()!.sessions
+        : null;
 
     console.log(
       `[Firestore Admin] Connected to ${loadedConfig.projectId}/${loadedConfig.firestoreDatabaseId || '(default)'} — hydrated ${orders.length} order(s), ${products.length} product(s).`
@@ -206,6 +219,8 @@ export async function hydrateAllFromFirestore(): Promise<{
       whatsappProcessed,
       confirmationAuditLogs,
       webhookLogs,
+      adminAuth,
+      adminSessions,
     };
   } catch (err: any) {
     firestoreConnected = false;
@@ -219,6 +234,8 @@ export async function hydrateAllFromFirestore(): Promise<{
       whatsappProcessed: null,
       confirmationAuditLogs: null,
       webhookLogs: null,
+      adminAuth: null,
+      adminSessions: null,
     };
   }
 }
@@ -387,3 +404,66 @@ export async function persistWebhookLogsToFirestore(logs: any[]): Promise<boolea
     return false;
   }
 }
+
+export async function fetchAdminAuthFromFirestore(): Promise<Record<string, any> | null> {
+  const db = getAdminFirestore();
+  if (!db) return null;
+  try {
+    const snap = await db.collection('settings_private').doc('admin_auth').get();
+    firestoreConnected = true;
+    return snap.exists ? (snap.data() as Record<string, any>) : null;
+  } catch (err: any) {
+    noteFirestoreError('fetchAdminAuthFromFirestore', err);
+    return null;
+  }
+}
+
+export async function persistAdminAuthToFirestore(authStore: Record<string, any>): Promise<boolean> {
+  const db = getAdminFirestore();
+  if (!db || !authStore || typeof authStore !== 'object') return false;
+  try {
+    const clean = stripUndefinedDeep({
+      ...authStore,
+      updatedAt: new Date().toISOString(),
+    });
+    await db.collection('settings_private').doc('admin_auth').set(clean);
+    firestoreConnected = true;
+    return true;
+  } catch (err: any) {
+    noteFirestoreError('persistAdminAuthToFirestore', err);
+    return false;
+  }
+}
+
+export async function fetchAdminSessionsFromFirestore(): Promise<any[] | null> {
+  const db = getAdminFirestore();
+  if (!db) return null;
+  try {
+    const snap = await db.collection('settings_private').doc('admin_sessions').get();
+    firestoreConnected = true;
+    if (!snap.exists) return null;
+    const data = snap.data();
+    return Array.isArray(data?.sessions) ? data.sessions : [];
+  } catch (err: any) {
+    noteFirestoreError('fetchAdminSessionsFromFirestore', err);
+    return null;
+  }
+}
+
+export async function persistAdminSessionsToFirestore(sessions: any[]): Promise<boolean> {
+  const db = getAdminFirestore();
+  if (!db || !Array.isArray(sessions)) return false;
+  try {
+    const cleanSessions = stripUndefinedDeep(sessions.slice(-200));
+    await db.collection('settings_private').doc('admin_sessions').set({
+      sessions: cleanSessions,
+      updatedAt: new Date().toISOString(),
+    });
+    firestoreConnected = true;
+    return true;
+  } catch (err: any) {
+    noteFirestoreError('persistAdminSessionsToFirestore', err);
+    return false;
+  }
+}
+

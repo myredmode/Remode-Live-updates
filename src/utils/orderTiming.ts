@@ -15,21 +15,14 @@ export interface OrderBatchStatus {
 }
 
 /**
- * Evaluates whether an order falls within the 10:00 AM - 9:00 PM cutoff window,
- * whether it's scheduled for 10:00 AM next morning,
- * whether 23 hours have elapsed without customer reply for the free reminder alert,
- * or if 24 hours have elapsed causing it to auto-cancel as Expired (Grey status).
+ * Evaluates display batch metadata for an order under RedMode's immediate 24/7 COD workflow:
+ * - Initial COD confirmation (`redmode_cod_confirmation`) is sent immediately on order placement (24/7).
+ * - 23-hour reminder (`redmode_order_reminder_23h`) is measured strictly from `order.createdAt`.
+ * - 26-hour manual follow-up flag and 8:00 AM IST Confirmed batch are managed by the backend scheduler.
  */
 export function getOrderBatchStatus(order: Order): OrderBatchStatus {
   const dateObj = new Date(order.createdAt || Date.now());
-  const hours = dateObj.getHours();
-  const minutes = dateObj.getMinutes();
-  const totalMinutes = hours * 60 + minutes;
 
-  // 10:00 AM = 600 min, 21:00 (9:00 PM) = 1260 min
-  const isWithinDayWindow = totalMinutes >= 600 && totalMinutes <= 1260;
-  const isPost9Pm = !isWithinDayWindow;
-  
   const timeFormatted = dateObj.toLocaleTimeString('en-IN', {
     hour: '2-digit',
     minute: '2-digit',
@@ -38,6 +31,7 @@ export function getOrderBatchStatus(order: Order): OrderBatchStatus {
 
   const isConfirmed =
     order.customerConfirmed ||
+    order.codCustomerApproved === true ||
     order.codVerificationStatus === 'CONFIRMED' ||
     order.orderStatus === 'Confirmed' ||
     order.orderStatus === 'Shipped' ||
@@ -50,78 +44,70 @@ export function getOrderBatchStatus(order: Order): OrderBatchStatus {
     (order.orderStatus as any) === 'CANCELLED' ||
     order.codVerificationStatus === 'REJECTED';
 
-  // Calculate hours elapsed since confirmation message was sent or scheduled
-  const refTime = order.confirmationSentAt
-    ? new Date(order.confirmationSentAt).getTime()
-    : order.scheduledConfirmationTime
-    ? new Date(order.scheduledConfirmationTime).getTime()
-    : dateObj.getTime();
+  const hasCancelInteraction = Boolean(order.whatsappCancelReasonRequestedAt);
+
+  // Measure hours elapsed strictly from the successful order creation timestamp
+  const refTime = dateObj.getTime();
   const now = Date.now();
   const hoursElapsed = Math.max(0, (now - refTime) / (1000 * 60 * 60));
 
   const isExplicitExpired = order.orderStatus === 'Expired' || order.isExpired === true;
-  const is24hExpired = !isConfirmed && !isCancelled && (isExplicitExpired || hoursElapsed >= 24);
-  const is23hWindowEligible = !isConfirmed && !isCancelled && !is24hExpired && hoursElapsed >= 23 && !order.reminder23hSent;
+  const is24hExpired = !isConfirmed && !isCancelled && isExplicitExpired;
+  const is23hWindowEligible =
+    !isConfirmed &&
+    !isCancelled &&
+    !hasCancelInteraction &&
+    !is24hExpired &&
+    hoursElapsed >= 23 &&
+    !order.reminder23hSent;
 
-  // If 24 hours elapsed without reply, order is Auto-Cancelled / Expired in Grey color
   if (is24hExpired) {
     return {
       batchType: 'EXPIRED',
-      badgeLabel: 'Auto-Cancelled (Expired)',
+      badgeLabel: 'Expired',
       badgeClass: 'bg-slate-100 text-slate-700 border-slate-300',
-      description: `24 hours elapsed without confirmation reply. Order auto-cancelled (no message sent). If customer replies YES now, you can reactivate.`,
+      description: 'Marked as Expired by backend lifecycle rules.',
       isEligibleForNextDay: false,
       orderTimeFormatted: timeFormatted,
-      isPost9Pm,
-      scheduledMessageText: '24h window closed without response. Marked as Expired.',
+      isPost9Pm: false,
+      scheduledMessageText: 'Order marked as Expired.',
       hoursElapsed: Math.round(hoursElapsed * 10) / 10,
       is23hWindowEligible: false,
       is24hExpired: true,
     };
   }
 
-  if (isWithinDayWindow) {
-    if (isConfirmed) {
-      return {
-        batchType: 'NEXT_DAY_DISPATCH',
-        badgeLabel: 'Next-Day Dispatch (10 AM - 9 PM)',
-        badgeClass: 'bg-emerald-100 text-emerald-900 border-emerald-300',
-        description: `Order booked at ${timeFormatted} & Confirmed. Scheduled for tomorrow Delhivery pickup.`,
-        isEligibleForNextDay: true,
-        orderTimeFormatted: timeFormatted,
-        isPost9Pm: false,
-        scheduledMessageText: 'Instant confirmation sent during 10 AM - 9 PM window.',
-        hoursElapsed: Math.round(hoursElapsed * 10) / 10,
-        is23hWindowEligible,
-        is24hExpired: false,
-      };
-    } else {
-      return {
-        batchType: 'AWAITING_CONFIRMATION',
-        badgeLabel: 'Awaiting Customer Reply (WhatsApp YES)',
-        badgeClass: 'bg-amber-100 text-amber-900 border-amber-300',
-        description: `Booked at ${timeFormatted}. Msg sent. If unconfirmed, 23h reminder will alert before 24h expiration.`,
-        isEligibleForNextDay: false,
-        orderTimeFormatted: timeFormatted,
-        isPost9Pm: false,
-        scheduledMessageText: 'Confirmation sent. Waiting for customer to reply YES on WhatsApp.',
-        hoursElapsed: Math.round(hoursElapsed * 10) / 10,
-        is23hWindowEligible,
-        is24hExpired: false,
-      };
-    }
+  if (isConfirmed) {
+    return {
+      batchType: 'NEXT_DAY_DISPATCH',
+      badgeLabel: 'Confirmed (8:00 AM IST Batch)',
+      badgeClass: 'bg-emerald-100 text-emerald-900 border-emerald-300',
+      description: `Order placed at ${timeFormatted} & approved. Moves to Confirmed in the next 8:00 AM IST batch.`,
+      isEligibleForNextDay: true,
+      orderTimeFormatted: timeFormatted,
+      isPost9Pm: false,
+      scheduledMessageText: 'Customer confirmed. Eligible for the 8:00 AM IST confirmation batch.',
+      hoursElapsed: Math.round(hoursElapsed * 10) / 10,
+      is23hWindowEligible: false,
+      is24hExpired: false,
+    };
   }
 
-  // Outside 10 AM - 9 PM (Night Order or Early Morning before 10 AM)
   return {
-    batchType: 'NIGHT_POST_CUTOFF',
-    badgeLabel: 'Night Order (Msg at 10:00 AM)',
-    badgeClass: 'bg-purple-100 text-purple-900 border-purple-300',
-    description: `Booked at ${timeFormatted} (Post 9 PM). Confirmation WhatsApp scheduled for 10:00 AM tomorrow.`,
+    batchType: 'AWAITING_CONFIRMATION',
+    badgeLabel: order.needsManualFollowUp
+      ? 'Manual Follow-Up Needed (26h+)'
+      : 'Awaiting Customer Reply (YES / CANCEL)',
+    badgeClass: order.needsManualFollowUp
+      ? 'bg-rose-100 text-rose-900 border-rose-300'
+      : 'bg-amber-100 text-amber-900 border-amber-300',
+    description: order.needsManualFollowUp
+      ? `Placed at ${timeFormatted}. No customer reply after 26 hours — flagged for manual admin follow-up.`
+      : `Placed at ${timeFormatted}. Confirmation WhatsApp sent immediately; 23h reminder fires automatically if unanswered.`,
     isEligibleForNextDay: false,
     orderTimeFormatted: timeFormatted,
-    isPost9Pm: true,
-    scheduledMessageText: 'Scheduled: Auto WhatsApp will trigger at 10:00 AM sharp to avoid disturbing customer at night.',
+    isPost9Pm: false,
+    scheduledMessageText: 'Immediate 24/7 confirmation sent on order placement.',
     hoursElapsed: Math.round(hoursElapsed * 10) / 10,
     is23hWindowEligible,
     is24hExpired: false,
@@ -140,7 +126,7 @@ export function getMetaWhatsAppTemplates(order: Order) {
   const trackingUrl = `https://www.delhivery.com/track/package/${awb}`;
 
   return {
-    // 1. Order Confirmation Request (Sent instantly 10AM-9PM, OR at 10:00 AM next day for night orders)
+    // 1. Order Confirmation Request (Sent immediately 24/7 on COD order creation)
     confirmation: `Namaste *${customerName}* ji! ✨
 
 Aapka RedMode order *#${orderNo}* receive ho gaya hai!
@@ -154,15 +140,15 @@ Kripya apna order confirm karne ke liye is message ka reply karein:
 👉 Reply: *YES* (Order confirm karein)
 👉 Reply: *CANCEL* (Order cancel karein)`,
 
-    // 2. 23-Hour Gentle Reminder (Utility Template before 24h window expires)
+    // 2. 23-Hour Gentle Reminder (Sent 23 hours after order placement if no YES/CANCEL response)
     reminder23h: `Namaste *${customerName}* ji! ⏳
 
-Aapka RedMode order *#${orderNo}* (₹${total}) hamare warehouse me packing ke liye hold par hai.
+Aapka RedMode order *#${orderNo}* (₹${total}) hamare warehouse me confirmation ke liye pending hai.
 
-Agar aap ye order mangwana chahte hain, to kripya abhi reply karein:
-👉 *YES* likh kar reply karein taaki hum parcel Delhivery ko handover kar sakein.
+Agar aap ye order mangwana chahte hain, to kripya abhi confirm ya cancel select karein:
+👉 *YES – Confirm Order*
+👉 *CANCEL – Cancel Order*
 
-(Note: 24 ghante me reply na aane par ye order automatically cancel ho jata hai).
 Dhanyawad! Team RedMode`,
 
     // 2.1 Confirmation Acknowledgment (Sent right when customer replies YES - ₹0.00 inside free 24h conversation window)

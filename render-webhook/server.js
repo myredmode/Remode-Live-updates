@@ -235,26 +235,65 @@ function extractActionAndOrderId(msg) {
     rawText = String(msg.text.body || '').trim();
   }
 
+  const contextMessageId =
+    msg && msg.context && typeof msg.context.id === 'string' && msg.context.id.trim()
+      ? msg.context.id.trim()
+      : null;
+
   let action = 'OTHER';
+  let internalActionId = 'unknown';
   let orderId = null;
 
-  const confirmMatch = rawPayload.match(/^CONFIRM_ORDER::(.+)$/i);
-  const cancelMatch = rawPayload.match(/^CANCEL_ORDER::(.+)$/i);
-  if (confirmMatch) {
+  const structuredMatch = rawPayload.match(/^([A-Za-z0-9_]+)::(.+)$/);
+  const payloadKey = (structuredMatch ? structuredMatch[1] : rawPayload).trim().toLowerCase();
+  if (structuredMatch && structuredMatch[2]) {
+    orderId = structuredMatch[2].trim();
+  }
+
+  const normText = rawText.trim().toLowerCase().replace(/[—–]+/g, '-').replace(/\s+/g, ' ');
+
+  if (payloadKey === 'confirm_order' || payloadKey === 'yes_confirm' || payloadKey === 'yes') {
     action = 'YES';
-    orderId = confirmMatch[1].trim();
-  } else if (cancelMatch) {
+    internalActionId = 'confirm_order';
+  } else if (payloadKey === 'cancel_order' || payloadKey === 'cancel') {
     action = 'CANCEL';
-    orderId = cancelMatch[1].trim();
-  } else {
+    internalActionId = 'cancel_order';
+  } else if (payloadKey === 'reason_product_issue' || /product\s*\/?\s*design|product issue|design issue/.test(normText)) {
+    action = 'CANCEL_REASON';
+    internalActionId = 'reason_product_issue';
+  } else if (payloadKey === 'reason_delivery_time' || /delivery time/.test(normText)) {
+    action = 'CANCEL_REASON';
+    internalActionId = 'reason_delivery_time';
+  } else if (payloadKey === 'reason_ordered_by_mistake' || /ordered by mistake/.test(normText)) {
+    action = 'CANCEL_REASON';
+    internalActionId = 'reason_ordered_by_mistake';
+  } else if (payloadKey === 'reason_no_longer_needed' || /no longer need/.test(normText)) {
+    action = 'CANCEL_REASON';
+    internalActionId = 'reason_no_longer_needed';
+  } else if (payloadKey === 'reason_purchased_elsewhere' || /purchased elsewhere/.test(normText)) {
+    action = 'CANCEL_REASON';
+    internalActionId = 'reason_purchased_elsewhere';
+  } else if (payloadKey === 'reason_price' || /price is too high|price too high/.test(normText)) {
+    action = 'CANCEL_REASON';
+    internalActionId = 'reason_price';
+  } else if (payloadKey === 'reason_other' || normText === 'other reason') {
+    action = 'CANCEL_REASON';
+    internalActionId = 'reason_other';
+  } else if (normText === 'yes - confirm order' || normText === 'yes' || normText === 'confirm order') {
+    action = 'YES';
+    internalActionId = 'confirm_order';
+  } else if (normText === 'cancel - cancel order' || normText === 'cancel' || normText === 'cancel order') {
+    action = 'CANCEL';
+    internalActionId = 'cancel_order';
+  }
+
+  if (!orderId) {
     const upper = `${rawPayload} ${rawText}`.toUpperCase();
-    if (/\b(YES|CONFIRM|APPROVE)\b/.test(upper)) action = 'YES';
-    else if (/\b(CANCEL|REJECT|STOP|NO)\b/.test(upper)) action = 'CANCEL';
-    const orderMatch = upper.match(/\b(RM[-_]?[A-Z0-9-]+|ORD[-_]?[A-Z0-9-]+)\b/);
+    const orderMatch = upper.match(/\b(RM[-_][A-Z0-9-]+|ORD[-_][A-Z0-9-]+)\b/);
     if (orderMatch) orderId = orderMatch[1];
   }
 
-  return { action, orderId, rawPayload, rawText };
+  return { action, internalActionId, orderId, contextMessageId, rawPayload, rawText };
 }
 
 function inspectMetaWebhookPayload(payload, rawBodyBuffer) {
@@ -275,9 +314,11 @@ function inspectMetaWebhookPayload(payload, rawBodyBuffer) {
         const parsed = extractActionAndOrderId(msg);
         messageSummaries.push({
           wamid: wamid || null,
+          contextMessageId: parsed.contextMessageId,
           from: msg && msg.from ? String(msg.from) : null,
           type: msg && msg.type ? String(msg.type) : 'unknown',
           action: parsed.action,
+          internalActionId: parsed.internalActionId,
           orderId: parsed.orderId,
         });
       }

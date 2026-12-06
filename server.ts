@@ -17,8 +17,24 @@ import {
   persistWhatsAppProcessedToFirestore,
   persistConfirmationAuditLogsToFirestore,
   persistWebhookLogsToFirestore,
+  fetchAdminAuthFromFirestore,
+  persistAdminAuthToFirestore,
+  fetchAdminSessionsFromFirestore,
+  persistAdminSessionsToFirestore,
   getFirestoreStoreStatus,
 } from './server/firestoreStore.ts';
+import {
+  normalizeCancellationReason,
+  isProductDesignIssueReason,
+} from './src/utils/cancellationReasons.ts';
+import {
+  getTemplateMetadataForMessageType,
+  extractInboundWhatsAppMessage,
+  resolveButtonAction,
+  resolveOrderForInboundMessage,
+  isWhatsAppInteractionExpired,
+  type WhatsAppInteractionType,
+} from './server/whatsappAutomation.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -57,11 +73,32 @@ interface ServerStaffAccount {
   updatedAt?: string;
 }
 
+interface ServerAdminSetupTokenRecord {
+  tokenHash: string;
+  targetAccountId: string;
+  expiresAt: number;
+  createdAt: string;
+  consumed: boolean;
+  consumedAt?: string;
+}
+
 interface ServerAdminAuthStore {
+  superAdminAccountId: string;
+  superAdminEmail: string;
+  superAdminMobile: string;
   superAdminPasswordHash: string;
+  passwordInitialized: boolean;
+  passwordSetAt?: string;
+  accountStatus: 'active' | 'locked';
   sessionVersion: number;
   staffUsers: ServerStaffAccount[];
+  setupAuthorization?: ServerAdminSetupTokenRecord;
+  setupConsumedTokens: Record<string, string>;
 }
+
+const SUPER_ADMIN_ACCOUNT_ID = 'admin-super-1';
+const SUPER_ADMIN_DEFAULT_EMAIL = 'myredmode@gmail.com';
+const SUPER_ADMIN_DEFAULT_MOBILE = '+91 73027 97464';
 
 function timingSafeStringEqual(a: string, b: string): boolean {
   const hashA = crypto.createHash('sha256').update(String(a)).digest();
@@ -92,37 +129,97 @@ function verifyPasswordScrypt(plain: string, storedHash: string): boolean {
   }
 }
 
-function loadAdminAuthStore(): ServerAdminAuthStore {
-  const fallback: ServerAdminAuthStore = {
-    superAdminPasswordHash: '',
-    sessionVersion: Number(process.env.ADMIN_SESSION_VERSION || 1),
-    staffUsers: [],
+function normalizeAdminAuthStore(parsed: any): ServerAdminAuthStore {
+  const hash = typeof parsed?.superAdminPasswordHash === 'string' ? parsed.superAdminPasswordHash.trim() : '';
+  const hasValidHash = hash.startsWith('scrypt:') && hash.split(':').length === 3;
+  const setupAuth =
+    parsed?.setupAuthorization &&
+    typeof parsed.setupAuthorization === 'object' &&
+    typeof parsed.setupAuthorization.tokenHash === 'string'
+      ? {
+          tokenHash: String(parsed.setupAuthorization.tokenHash),
+          targetAccountId: String(parsed.setupAuthorization.targetAccountId || SUPER_ADMIN_ACCOUNT_ID),
+          expiresAt: Number(parsed.setupAuthorization.expiresAt || 0),
+          createdAt: String(parsed.setupAuthorization.createdAt || new Date().toISOString()),
+          consumed: Boolean(parsed.setupAuthorization.consumed),
+          consumedAt:
+            typeof parsed.setupAuthorization.consumedAt === 'string'
+              ? parsed.setupAuthorization.consumedAt
+              : undefined,
+        }
+      : undefined;
+
+  const consumedMap: Record<string, string> = {};
+  if (parsed?.setupConsumedTokens && typeof parsed.setupConsumedTokens === 'object') {
+    for (const [k, v] of Object.entries(parsed.setupConsumedTokens)) {
+      if (typeof k === 'string' && k && typeof v === 'string') {
+        consumedMap[k] = v;
+      }
+    }
+  }
+
+  return {
+    superAdminAccountId:
+      typeof parsed?.superAdminAccountId === 'string' && parsed.superAdminAccountId.trim()
+        ? parsed.superAdminAccountId.trim()
+        : SUPER_ADMIN_ACCOUNT_ID,
+    superAdminEmail:
+      typeof parsed?.superAdminEmail === 'string' && parsed.superAdminEmail.trim()
+        ? parsed.superAdminEmail.trim()
+        : SUPER_ADMIN_DEFAULT_EMAIL,
+    superAdminMobile:
+      typeof parsed?.superAdminMobile === 'string' && parsed.superAdminMobile.trim()
+        ? parsed.superAdminMobile.trim()
+        : SUPER_ADMIN_DEFAULT_MOBILE,
+    superAdminPasswordHash: hasValidHash ? hash : '',
+    passwordInitialized: Boolean(parsed?.passwordInitialized || hasValidHash),
+    passwordSetAt: typeof parsed?.passwordSetAt === 'string' ? parsed.passwordSetAt : undefined,
+    accountStatus: parsed?.accountStatus === 'locked' ? 'locked' : 'active',
+    sessionVersion: Math.max(
+      Number(process.env.ADMIN_SESSION_VERSION || 1),
+      Number(parsed?.sessionVersion || 1)
+    ),
+    staffUsers: Array.isArray(parsed?.staffUsers) ? parsed.staffUsers : [],
+    setupAuthorization: setupAuth,
+    setupConsumedTokens: consumedMap,
   };
+}
+
+function loadAdminAuthStore(): ServerAdminAuthStore {
   try {
-    if (!fs.existsSync(ADMIN_AUTH_STORE_PATH)) return fallback;
+    if (!fs.existsSync(ADMIN_AUTH_STORE_PATH)) return normalizeAdminAuthStore(null);
     const raw = fs.readFileSync(ADMIN_AUTH_STORE_PATH, 'utf-8');
     const parsed = JSON.parse(raw);
-    return {
-      superAdminPasswordHash: typeof parsed?.superAdminPasswordHash === 'string' ? parsed.superAdminPasswordHash : '',
-      sessionVersion: Math.max(
-        Number(process.env.ADMIN_SESSION_VERSION || 1),
-        Number(parsed?.sessionVersion || 1)
-      ),
-      staffUsers: Array.isArray(parsed?.staffUsers) ? parsed.staffUsers : [],
-    };
+    return normalizeAdminAuthStore(parsed);
   } catch {
-    return fallback;
+    return normalizeAdminAuthStore(null);
   }
 }
 
-function saveAdminAuthStore(store: ServerAdminAuthStore): void {
+function writeAdminAuthStoreLocal(store: ServerAdminAuthStore): void {
   try {
     if (!fs.existsSync(AUTH_DATA_DIR)) {
       fs.mkdirSync(AUTH_DATA_DIR, { recursive: true });
     }
-    fs.writeFileSync(ADMIN_AUTH_STORE_PATH, JSON.stringify(store, null, 2), { mode: 0o600 });
+    const tmpPath = `${ADMIN_AUTH_STORE_PATH}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(store, null, 2), { mode: 0o600 });
+    fs.renameSync(tmpPath, ADMIN_AUTH_STORE_PATH);
   } catch (err) {
-    console.error('Failed to persist server admin auth store:', err);
+    console.error('Failed to persist server admin auth store locally:', err);
+  }
+}
+
+function saveAdminAuthStore(store: ServerAdminAuthStore): void {
+  writeAdminAuthStoreLocal(store);
+  if (isServerFirestoreEnabled()) {
+    void persistAdminAuthToFirestore(store);
+  }
+}
+
+async function saveAdminAuthStoreDurable(store: ServerAdminAuthStore): Promise<void> {
+  writeAdminAuthStoreLocal(store);
+  if (isServerFirestoreEnabled()) {
+    await persistAdminAuthToFirestore(store);
   }
 }
 
@@ -201,20 +298,24 @@ function loadAdminSessionsStore(): Map<string, ServerAdminSession> {
   return map;
 }
 
-function saveAdminSessionsStore(map: Map<string, ServerAdminSession>): void {
+function collectActiveSessionsForPersistence(map: Map<string, ServerAdminSession>): ServerAdminSession[] {
+  const now = Date.now();
+  const cutoff = now - 24 * 60 * 60 * 1000;
+  const sessions: ServerAdminSession[] = [];
+  for (const [id, s] of map.entries()) {
+    if ((s.revokedAt && s.revokedAt < cutoff) || (s.absoluteExpiresAt && s.absoluteExpiresAt < cutoff)) {
+      map.delete(id);
+      continue;
+    }
+    sessions.push(s);
+  }
+  return sessions;
+}
+
+function writeAdminSessionsStoreLocal(sessions: ServerAdminSession[]): void {
   try {
     if (!fs.existsSync(AUTH_DATA_DIR)) {
       fs.mkdirSync(AUTH_DATA_DIR, { recursive: true });
-    }
-    const now = Date.now();
-    const cutoff = now - 24 * 60 * 60 * 1000;
-    const sessions: ServerAdminSession[] = [];
-    for (const [id, s] of map.entries()) {
-      if ((s.revokedAt && s.revokedAt < cutoff) || (s.absoluteExpiresAt && s.absoluteExpiresAt < cutoff)) {
-        map.delete(id);
-        continue;
-      }
-      sessions.push(s);
     }
     const tmpPath = `${ADMIN_SESSIONS_STORE_PATH}.${process.pid}.${Date.now()}.tmp`;
     fs.writeFileSync(tmpPath, JSON.stringify({ sessions, updatedAt: new Date().toISOString() }, null, 2), {
@@ -222,13 +323,170 @@ function saveAdminSessionsStore(map: Map<string, ServerAdminSession>): void {
     });
     fs.renameSync(tmpPath, ADMIN_SESSIONS_STORE_PATH);
   } catch (err) {
-    console.error('Failed to persist server admin sessions store:', err);
+    console.error('Failed to persist server admin sessions store locally:', err);
+  }
+}
+
+function saveAdminSessionsStore(map: Map<string, ServerAdminSession>): void {
+  const sessions = collectActiveSessionsForPersistence(map);
+  writeAdminSessionsStoreLocal(sessions);
+  if (isServerFirestoreEnabled()) {
+    void persistAdminSessionsToFirestore(sessions);
+  }
+}
+
+async function saveAdminSessionsStoreDurable(map: Map<string, ServerAdminSession>): Promise<void> {
+  const sessions = collectActiveSessionsForPersistence(map);
+  writeAdminSessionsStoreLocal(sessions);
+  if (isServerFirestoreEnabled()) {
+    await persistAdminSessionsToFirestore(sessions);
   }
 }
 
 const serverAdminAuthStore: ServerAdminAuthStore = loadAdminAuthStore();
 let activeAdminSessionVersion = serverAdminAuthStore.sessionVersion;
 const adminSessionsMap: Map<string, ServerAdminSession> = loadAdminSessionsStore();
+
+function mergeRemoteAdminAuthIntoLocal(remoteRaw: Record<string, any> | null): boolean {
+  if (!remoteRaw || typeof remoteRaw !== 'object') return false;
+  const remote = normalizeAdminAuthStore(remoteRaw);
+  let changed = false;
+
+  // Prefer remote password hash if remote has one and either local is empty or remote sessionVersion/passwordSetAt is newer
+  const remoteSetTs = remote.passwordSetAt ? Date.parse(remote.passwordSetAt) || 0 : 0;
+  const localSetTs = serverAdminAuthStore.passwordSetAt ? Date.parse(serverAdminAuthStore.passwordSetAt) || 0 : 0;
+  if (
+    remote.superAdminPasswordHash &&
+    (!serverAdminAuthStore.superAdminPasswordHash ||
+      remote.sessionVersion > serverAdminAuthStore.sessionVersion ||
+      remoteSetTs > localSetTs)
+  ) {
+    serverAdminAuthStore.superAdminPasswordHash = remote.superAdminPasswordHash;
+    serverAdminAuthStore.passwordInitialized = true;
+    serverAdminAuthStore.passwordSetAt = remote.passwordSetAt || serverAdminAuthStore.passwordSetAt;
+    changed = true;
+  } else if (remote.passwordInitialized && !serverAdminAuthStore.passwordInitialized) {
+    serverAdminAuthStore.passwordInitialized = true;
+    changed = true;
+  }
+
+  if (remote.sessionVersion > serverAdminAuthStore.sessionVersion) {
+    serverAdminAuthStore.sessionVersion = remote.sessionVersion;
+    changed = true;
+  }
+  activeAdminSessionVersion = Math.max(activeAdminSessionVersion, serverAdminAuthStore.sessionVersion);
+  serverAdminAuthStore.sessionVersion = activeAdminSessionVersion;
+
+  if (remote.accountStatus === 'locked' && serverAdminAuthStore.accountStatus !== 'locked') {
+    serverAdminAuthStore.accountStatus = 'locked';
+    changed = true;
+  }
+
+  // Merge consumed setup tokens (union so a consumed token can NEVER be replayed across instances)
+  for (const [tokenHash, consumedAt] of Object.entries(remote.setupConsumedTokens)) {
+    if (!serverAdminAuthStore.setupConsumedTokens[tokenHash]) {
+      serverAdminAuthStore.setupConsumedTokens[tokenHash] = consumedAt;
+      changed = true;
+    }
+  }
+
+  if (remote.setupAuthorization) {
+    const localAuth = serverAdminAuthStore.setupAuthorization;
+    if (!localAuth || remote.setupAuthorization.consumed || !localAuth.consumed) {
+      serverAdminAuthStore.setupAuthorization = {
+        ...remote.setupAuthorization,
+        consumed: Boolean(remote.setupAuthorization.consumed || localAuth?.consumed),
+      };
+      changed = true;
+    }
+  }
+
+  if (remote.staffUsers.length > 0 && JSON.stringify(remote.staffUsers) !== JSON.stringify(serverAdminAuthStore.staffUsers)) {
+    serverAdminAuthStore.staffUsers = remote.staffUsers;
+    changed = true;
+  }
+
+  if (changed) {
+    writeAdminAuthStoreLocal(serverAdminAuthStore);
+  }
+  return changed;
+}
+
+function mergeRemoteAdminSessionsIntoLocal(remoteSessions: any[] | null): boolean {
+  if (!Array.isArray(remoteSessions)) return false;
+  const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+  let changed = false;
+  for (const s of remoteSessions) {
+    if (!s || typeof s.id !== 'string' || typeof s.tokenHash !== 'string') continue;
+    if (s.revokedAt && s.revokedAt < cutoff) continue;
+    if (s.absoluteExpiresAt && s.absoluteExpiresAt < cutoff) continue;
+    const existing = adminSessionsMap.get(s.id);
+    if (!existing) {
+      adminSessionsMap.set(s.id, s as ServerAdminSession);
+      changed = true;
+      continue;
+    }
+    const remoteRevoked = Boolean(s.revokedAt) && !existing.revokedAt;
+    const remoteNewerRotation = Number(s.rotatedAt || 0) > Number(existing.rotatedAt || 0);
+    const remoteNewerActivity = Number(s.lastActivityAt || 0) > Number(existing.lastActivityAt || 0);
+    if (remoteRevoked || remoteNewerRotation || remoteNewerActivity) {
+      adminSessionsMap.set(s.id, {
+        ...existing,
+        ...s,
+        revokedAt: existing.revokedAt || s.revokedAt,
+        revokedReason: existing.revokedReason || s.revokedReason,
+      });
+      changed = true;
+    }
+  }
+  if (changed) {
+    writeAdminSessionsStoreLocal(collectActiveSessionsForPersistence(adminSessionsMap));
+  }
+  return changed;
+}
+
+let adminAuthHydratedOnce = !isServerFirestoreEnabled();
+let lastAdminAuthRemoteSyncAt = 0;
+let adminAuthHydrationInFlight: Promise<void> | null = null;
+
+async function ensureAdminAuthHydrated(options?: { forceRemote?: boolean }): Promise<void> {
+  if (!isServerFirestoreEnabled()) {
+    adminAuthHydratedOnce = true;
+    return;
+  }
+  const now = Date.now();
+  const stale = now - lastAdminAuthRemoteSyncAt > 15_000;
+  if (adminAuthHydratedOnce && !options?.forceRemote && !stale) {
+    return;
+  }
+  if (adminAuthHydrationInFlight) {
+    return adminAuthHydrationInFlight;
+  }
+  adminAuthHydrationInFlight = (async () => {
+    try {
+      const [remoteAuth, remoteSessions] = await Promise.all([
+        fetchAdminAuthFromFirestore(),
+        fetchAdminSessionsFromFirestore(),
+      ]);
+      if (remoteAuth) {
+        mergeRemoteAdminAuthIntoLocal(remoteAuth);
+      } else if (serverAdminAuthStore.superAdminPasswordHash) {
+        // First migration from existing local admin-auth.json to Firestore: preserve existing password hash durably
+        await persistAdminAuthToFirestore(serverAdminAuthStore);
+      }
+      if (remoteSessions) {
+        mergeRemoteAdminSessionsIntoLocal(remoteSessions);
+      }
+      lastAdminAuthRemoteSyncAt = Date.now();
+      adminAuthHydratedOnce = true;
+    } catch {
+      adminAuthHydratedOnce = true;
+    } finally {
+      adminAuthHydrationInFlight = null;
+    }
+  })();
+  return adminAuthHydrationInFlight;
+}
 
 // Periodically prune long-expired/revoked session records without touching active sessions
 const adminSessionCleanupTimer = setInterval(() => {
@@ -1259,9 +1517,16 @@ async function startServer() {
     next();
   });
 
-  // RedMode RBAC Authorization Middlewares (Server-Verified Session Token)
-  const requireSuperAdmin = (req: Request, res: Response, next: express.NextFunction) => {
-    const verified = extractVerifiedAdminFromRequest(req);
+  // RedMode RBAC Authorization Middlewares (Server-Verified Session Token + Durable Firestore Hydration)
+  const requireSuperAdmin = async (req: Request, res: Response, next: express.NextFunction) => {
+    if (!adminAuthHydratedOnce) {
+      await ensureAdminAuthHydrated();
+    }
+    let verified = extractVerifiedAdminFromRequest(req);
+    if (!verified && isServerFirestoreEnabled() && (req.headers.authorization || req.headers.cookie)) {
+      await ensureAdminAuthHydrated({ forceRemote: true });
+      verified = extractVerifiedAdminFromRequest(req);
+    }
     if (!verified || verified.role !== 'Super Admin') {
       return res.status(verified ? 403 : 401).json({
         success: false,
@@ -1275,14 +1540,23 @@ async function startServer() {
     next();
   };
 
-  const requireStaffOrAdmin = (req: Request, res: Response, next: express.NextFunction) => {
+  const requireStaffOrAdmin = async (req: Request, res: Response, next: express.NextFunction) => {
+    if (!adminAuthHydratedOnce) {
+      await ensureAdminAuthHydrated();
+    }
     const allowedRoles = ['Super Admin', 'Listing Admin', 'Label Admin', 'Listing + Label Admin'];
-    const verified = extractVerifiedAdminFromRequest(req);
+    let verified = extractVerifiedAdminFromRequest(req);
+    if (!verified && isServerFirestoreEnabled() && (req.headers.authorization || req.headers.cookie)) {
+      await ensureAdminAuthHydrated({ forceRemote: true });
+      verified = extractVerifiedAdminFromRequest(req);
+    }
     if (!verified || !allowedRoles.includes(verified.role)) {
-      return res.status(401).json({
+      return res.status(verified ? 403 : 401).json({
         success: false,
-        error: 'UNAUTHORIZED_ADMIN_SESSION',
-        message: 'Access Denied: Valid administrator or staff session token required.',
+        error: verified ? 'FORBIDDEN_ADMIN_ROLE' : 'UNAUTHORIZED_ADMIN_SESSION',
+        message: verified
+          ? 'Access Denied: Your role does not have permission for this resource.'
+          : 'Access Denied: Valid administrator or staff session token required.',
       });
     }
     (req as any).adminUser = verified;
@@ -1340,40 +1614,174 @@ async function startServer() {
     res.status(200).send('OK');
   });
 
-  // Brute-force login rate limiter (max 10 failed attempts per 15 minutes per IP and per username)
+  // Brute-force login & setup rate limiters
   const adminLoginAttempts: Record<string, { count: number; resetAt: number }> = {};
+  const adminSetupAttempts: Record<string, { count: number; resetAt: number }> = {};
 
-  const recordFailedAdminAttempt = (key: string, now: number) => {
-    const rec = adminLoginAttempts[key];
+  const recordRateAttempt = (
+    bucket: Record<string, { count: number; resetAt: number }>,
+    key: string,
+    now: number,
+    windowMs = 15 * 60 * 1000
+  ) => {
+    const rec = bucket[key];
     if (!rec || now >= rec.resetAt) {
-      adminLoginAttempts[key] = { count: 1, resetAt: now + 15 * 60 * 1000 };
+      bucket[key] = { count: 1, resetAt: now + windowMs };
     } else {
       rec.count += 1;
     }
   };
 
-  // First-Run Setup Check (Allows setting initial Super Admin password when ADMIN_MASTER_PASSWORD env is unset)
-  app.get('/api/admin/auth-status', (_req: Request, res: Response) => {
+  const recordFailedAdminAttempt = (key: string, now: number) =>
+    recordRateAttempt(adminLoginAttempts, key, now);
+
+  const getClientIp = (req: Request): string =>
+    String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'local')
+      .split(',')[0]
+      .trim();
+
+  // Safe non-sensitive status endpoint (NEVER exposes setup tokens or triggers open public password setup)
+  app.get('/api/admin/auth-status', async (_req: Request, res: Response) => {
+    await ensureAdminAuthHydrated();
     const envPasswordConfigured = Boolean((process.env.ADMIN_MASTER_PASSWORD || '').trim());
-    const claimedHashExists = Boolean(serverAdminAuthStore.superAdminPasswordHash);
+    const hasConfiguredPassword = Boolean(
+      serverAdminAuthStore.passwordInitialized && serverAdminAuthStore.superAdminPasswordHash
+    );
     return res.json({
       success: true,
-      envPasswordConfigured,
-      needsInitialSetup: !envPasswordConfigured && !claimedHashExists,
+      configured: envPasswordConfigured || hasConfiguredPassword,
+      recoverySupported: !envPasswordConfigured,
     });
   });
 
-  // One-Time First-Run Super Admin Password Setup (Atomically locks once claimed or when env secret is set)
-  app.post('/api/admin/setup-password', (req: Request, res: Response) => {
-    const envPasswordConfigured = Boolean((process.env.ADMIN_MASTER_PASSWORD || '').trim());
-    if (envPasswordConfigured || serverAdminAuthStore.superAdminPasswordHash) {
+  // Token-Authorized, Single-Use, Expiring, Account-Bound First-Time Super Admin Password Setup
+  app.post('/api/admin/setup-password', async (req: Request, res: Response) => {
+    if (!verifyCsrfOriginOrHeader(req)) {
       return res.status(403).json({
         success: false,
-        message: 'Super Admin password has already been configured. Please sign in normally.',
+        message: 'Cross-site setup request rejected.',
       });
     }
 
-    const { password = '', confirmPassword = '', trustDevice = true } = req.body || {};
+    const clientIp = getClientIp(req);
+    const now = Date.now();
+    const setupIpRec = adminSetupAttempts[`ip:${clientIp}`];
+    if (setupIpRec && now < setupIpRec.resetAt && setupIpRec.count >= 5) {
+      const waitMin = Math.max(1, Math.ceil((setupIpRec.resetAt - now) / 60000));
+      return res.status(429).json({
+        success: false,
+        message: `Too many setup attempts. Please wait ${waitMin} minute(s) and try again.`,
+      });
+    }
+
+    await ensureAdminAuthHydrated({
+      forceRemote: isServerFirestoreEnabled() && !serverAdminAuthStore.passwordInitialized,
+    });
+
+    const envPasswordConfigured = Boolean((process.env.ADMIN_MASTER_PASSWORD || '').trim());
+    if (
+      envPasswordConfigured ||
+      serverAdminAuthStore.passwordInitialized ||
+      Boolean(serverAdminAuthStore.superAdminPasswordHash)
+    ) {
+      recordRateAttempt(adminSetupAttempts, `ip:${clientIp}`, now);
+      return res.status(403).json({
+        success: false,
+        message: 'Super Admin password is already configured. Please sign in normally or use authorized recovery.',
+      });
+    }
+
+    const {
+      setupToken: bodySetupToken = '',
+      accountId = '',
+      username = '',
+      password = '',
+      confirmPassword = '',
+      trustDevice = true,
+      keepSignedIn: keepSignedInFlag,
+    } = req.body || {};
+
+    const headerSetupToken = String(req.headers['x-admin-setup-token'] || '').trim();
+    const rawSetupToken = String(bodySetupToken || headerSetupToken || '').trim();
+
+    if (!rawSetupToken || rawSetupToken.length < 16) {
+      recordRateAttempt(adminSetupAttempts, `ip:${clientIp}`, now);
+      return res.status(401).json({
+        success: false,
+        message: 'A valid one-time administrator setup token is required.',
+      });
+    }
+
+    // Enforce account binding: reject any attempt to target a different or arbitrary admin account
+    const requestedAccountId = String(accountId || '').trim();
+    const requestedUsername = String(username || '').trim().toLowerCase();
+    const allowedUsernames = new Set([
+      '',
+      'admin',
+      'aamir',
+      (process.env.ADMIN_MASTER_USERNAME || 'admin').trim().toLowerCase(),
+      serverAdminAuthStore.superAdminEmail.toLowerCase(),
+    ]);
+    if (
+      (requestedAccountId && requestedAccountId !== serverAdminAuthStore.superAdminAccountId) ||
+      !allowedUsernames.has(requestedUsername)
+    ) {
+      recordRateAttempt(adminSetupAttempts, `ip:${clientIp}`, now);
+      return res.status(403).json({
+        success: false,
+        message: 'Setup token is not authorized for the specified account.',
+      });
+    }
+
+    const incomingTokenHash = hashSessionSecret(rawSetupToken);
+    if (serverAdminAuthStore.setupConsumedTokens[incomingTokenHash]) {
+      recordRateAttempt(adminSetupAttempts, `ip:${clientIp}`, now);
+      return res.status(403).json({
+        success: false,
+        message: 'This setup token has already been used.',
+      });
+    }
+
+    let tokenAuthorized = false;
+
+    // Path A: Server-issued expiring setupAuthorization record bound to admin-super-1
+    const storedSetup = serverAdminAuthStore.setupAuthorization;
+    if (
+      storedSetup &&
+      !storedSetup.consumed &&
+      storedSetup.targetAccountId === serverAdminAuthStore.superAdminAccountId &&
+      now <= Number(storedSetup.expiresAt || 0) &&
+      timingSafeStringEqual(incomingTokenHash, storedSetup.tokenHash)
+    ) {
+      tokenAuthorized = true;
+    }
+
+    // Path B: Server-provisioned ADMIN_INITIAL_SETUP_TOKEN environment secret (single-use, optional expiry)
+    const envSetupToken = (process.env.ADMIN_INITIAL_SETUP_TOKEN || '').trim();
+    if (!tokenAuthorized && envSetupToken.length >= 16) {
+      const envExpiryRaw = (process.env.ADMIN_INITIAL_SETUP_TOKEN_EXPIRES_AT || '').trim();
+      let envNotExpired = true;
+      if (envExpiryRaw) {
+        const parsedExpiry = /^\d+$/.test(envExpiryRaw)
+          ? Number(envExpiryRaw)
+          : Date.parse(envExpiryRaw);
+        if (!Number.isNaN(parsedExpiry) && now > parsedExpiry) {
+          envNotExpired = false;
+        }
+      }
+      if (envNotExpired && timingSafeStringEqual(rawSetupToken, envSetupToken)) {
+        tokenAuthorized = true;
+      }
+    }
+
+    if (!tokenAuthorized) {
+      recordRateAttempt(adminSetupAttempts, `ip:${clientIp}`, now);
+      return res.status(403).json({
+        success: false,
+        message: 'Invalid, expired, or unauthorized administrator setup token.',
+      });
+    }
+
     const trimmedPass = String(password).trim();
     const trimmedConfirm = String(confirmPassword).trim();
 
@@ -1390,20 +1798,36 @@ async function startServer() {
       });
     }
 
+    const nowIso = new Date().toISOString();
     serverAdminAuthStore.superAdminPasswordHash = hashPasswordScrypt(trimmedPass);
+    serverAdminAuthStore.passwordInitialized = true;
+    serverAdminAuthStore.passwordSetAt = nowIso;
+    serverAdminAuthStore.accountStatus = 'active';
+    serverAdminAuthStore.setupConsumedTokens[incomingTokenHash] = nowIso;
+    if (serverAdminAuthStore.setupAuthorization) {
+      serverAdminAuthStore.setupAuthorization = {
+        ...serverAdminAuthStore.setupAuthorization,
+        consumed: true,
+        consumedAt: nowIso,
+      };
+    }
     activeAdminSessionVersion += 1;
     serverAdminAuthStore.sessionVersion = activeAdminSessionVersion;
-    saveAdminAuthStore(serverAdminAuthStore);
 
-    const keepSignedIn = Boolean(trustDevice);
+    revokeAllAdminSessionsExcept(undefined, 'password_initialized');
+    await saveAdminAuthStoreDurable(serverAdminAuthStore);
+    delete adminSetupAttempts[`ip:${clientIp}`];
+
+    const keepSignedIn = Boolean(keepSignedInFlag ?? trustDevice);
     const created = createAdminRefreshSession({
-      userId: 'admin-super-1',
+      userId: serverAdminAuthStore.superAdminAccountId,
       name: 'Aamir',
-      email: 'myredmode@gmail.com',
-      mobile: '+91 73027 97464',
+      email: serverAdminAuthStore.superAdminEmail,
+      mobile: serverAdminAuthStore.superAdminMobile,
       role: 'Super Admin',
       keepSignedIn,
     });
+    await saveAdminSessionsStoreDurable(adminSessionsMap);
 
     setAdminRefreshCookies(
       req,
@@ -1418,23 +1842,20 @@ async function startServer() {
       session: created.sessionMeta,
       sessionVersion: activeAdminSessionVersion,
       user: {
-        id: 'admin-super-1',
+        id: serverAdminAuthStore.superAdminAccountId,
         name: 'Aamir',
-        email: 'myredmode@gmail.com',
-        mobile: '+91 73027 97464',
+        email: serverAdminAuthStore.superAdminEmail,
+        mobile: serverAdminAuthStore.superAdminMobile,
         role: 'Super Admin',
         status: 'active',
       },
-      message: 'Super Admin password set securely on server.',
+      message: 'Super Admin password configured securely. One-time setup token has been invalidated.',
     });
   });
 
-  // Admin Login, Session Verification, Logout All Devices & Password Update Endpoints
-  app.post('/api/admin/login', (req: Request, res: Response) => {
-    const clientIp =
-      String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'local')
-        .split(',')[0]
-        .trim();
+  // Admin Login (Strictly verifies credentials — NEVER redirects to unauthenticated password setup)
+  app.post('/api/admin/login', async (req: Request, res: Response) => {
+    const clientIp = getClientIp(req);
     const now = Date.now();
     const ipRateRecord = adminLoginAttempts[`ip:${clientIp}`];
     if (ipRateRecord && now < ipRateRecord.resetAt && ipRateRecord.count >= 10) {
@@ -1444,6 +1865,8 @@ async function startServer() {
         message: `Too many failed login attempts. Please wait ${waitMin} minute(s) and try again.`,
       });
     }
+
+    await ensureAdminAuthHydrated();
 
     // Strictly ignore any client-supplied staffUsers array; authenticate ONLY against server-side credentials
     const { username = '', password = '', trustDevice = false, keepSignedIn: keepSignedInFlag } = req.body || {};
@@ -1474,21 +1897,20 @@ async function startServer() {
       normalizedUser === masterUsername ||
       normalizedUser === 'admin' ||
       normalizedUser === 'aamir' ||
-      normalizedUser === 'myredmode@gmail.com' ||
+      normalizedUser === serverAdminAuthStore.superAdminEmail.toLowerCase() ||
       normalizedUser === 'admin@redmode.in' ||
       (cleanDigits.length >= 10 && cleanDigits.slice(-10) === '7302797464');
 
-    if (isSuperUserMatch && !masterPassword && !serverAdminAuthStore.superAdminPasswordHash) {
-      return res.status(428).json({
+    if (isSuperUserMatch && serverAdminAuthStore.accountStatus === 'locked') {
+      return res.status(403).json({
         success: false,
-        needsInitialSetup: true,
-        message: 'Initial Super Admin password has not been configured yet. Please complete first-time password setup.',
+        message: 'Super Admin account is currently locked. Please contact platform security.',
       });
     }
 
     let isSuperPassValid = false;
     if (masterPassword) {
-      // Configured environment secret always takes precedence over claimed fallback hash
+      // Configured environment secret always takes precedence over stored hash
       isSuperPassValid = timingSafeStringEqual(trimmedPass, masterPassword);
     } else if (serverAdminAuthStore.superAdminPasswordHash) {
       isSuperPassValid = verifyPasswordScrypt(trimmedPass, serverAdminAuthStore.superAdminPasswordHash);
@@ -1498,13 +1920,14 @@ async function startServer() {
       delete adminLoginAttempts[`ip:${clientIp}`];
       delete adminLoginAttempts[userRateKey];
       const created = createAdminRefreshSession({
-        userId: 'admin-super-1',
+        userId: serverAdminAuthStore.superAdminAccountId,
         name: 'Aamir',
-        email: 'myredmode@gmail.com',
-        mobile: '+91 73027 97464',
+        email: serverAdminAuthStore.superAdminEmail,
+        mobile: serverAdminAuthStore.superAdminMobile,
         role: 'Super Admin',
         keepSignedIn,
       });
+      await saveAdminSessionsStoreDurable(adminSessionsMap);
       setAdminRefreshCookies(
         req,
         res,
@@ -1518,10 +1941,10 @@ async function startServer() {
         session: created.sessionMeta,
         sessionVersion: activeAdminSessionVersion,
         user: {
-          id: 'admin-super-1',
+          id: serverAdminAuthStore.superAdminAccountId,
           name: 'Aamir',
-          email: 'myredmode@gmail.com',
-          mobile: '+91 73027 97464',
+          email: serverAdminAuthStore.superAdminEmail,
+          mobile: serverAdminAuthStore.superAdminMobile,
           role: 'Super Admin',
           status: 'active',
         },
@@ -1559,6 +1982,7 @@ async function startServer() {
         permissions: staffMatch.permissions,
         keepSignedIn,
       });
+      await saveAdminSessionsStoreDurable(adminSessionsMap);
       setAdminRefreshCookies(
         req,
         res,
@@ -1595,7 +2019,7 @@ async function startServer() {
   });
 
   // Dedicated Refresh Endpoint: validates & rotates HttpOnly refresh cookie, issues short-lived access token
-  app.post('/api/admin/refresh', (req: Request, res: Response) => {
+  app.post('/api/admin/refresh', async (req: Request, res: Response) => {
     if (!verifyCsrfOriginOrHeader(req)) {
       return res.status(403).json({
         success: false,
@@ -1605,14 +2029,23 @@ async function startServer() {
       });
     }
 
+    await ensureAdminAuthHydrated();
+
     const cookies = parseCookiesHeader(req.headers.cookie || '');
     const touchActivity = req.body?.active !== false;
 
     if (cookies.redmode_admin_refresh) {
-      const result = verifyAdminRefreshCookie(cookies.redmode_admin_refresh, {
+      let result = verifyAdminRefreshCookie(cookies.redmode_admin_refresh, {
         rotate: true,
         touchActivity,
       });
+      if (!result.valid && isServerFirestoreEnabled()) {
+        await ensureAdminAuthHydrated({ forceRemote: true });
+        result = verifyAdminRefreshCookie(cookies.redmode_admin_refresh, {
+          rotate: true,
+          touchActivity,
+        });
+      }
 
       if (!result.valid || !result.session) {
         clearAdminAuthCookies(req, res);
@@ -1632,6 +2065,7 @@ async function startServer() {
 
       const session = result.session;
       if (result.rotated && result.rotatedCookieValue) {
+        await saveAdminSessionsStoreDurable(adminSessionsMap);
         setAdminRefreshCookies(
           req,
           res,
@@ -1685,13 +2119,20 @@ async function startServer() {
   });
 
   // Read-only Session Verification Endpoint (does NOT extend inactivity timer on passive checks)
-  app.get('/api/admin/verify-session', (req: Request, res: Response) => {
+  app.get('/api/admin/verify-session', async (req: Request, res: Response) => {
+    await ensureAdminAuthHydrated();
+
     const cookies = parseCookiesHeader(req.headers.cookie || '');
     const authHeader = (req.headers['authorization'] || req.headers['Authorization'] || '') as string;
 
     // 1. Check Bearer access token first (without resetting inactivity)
     if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
-      const verified = verifyAdminSessionToken(authHeader.slice(7).trim(), { touchActivity: false });
+      const rawToken = authHeader.slice(7).trim();
+      let verified = verifyAdminSessionToken(rawToken, { touchActivity: false });
+      if (!verified && isServerFirestoreEnabled()) {
+        await ensureAdminAuthHydrated({ forceRemote: true });
+        verified = verifyAdminSessionToken(rawToken, { touchActivity: false });
+      }
       if (verified) {
         const { payload, session } = verified;
         const staff =
@@ -1701,7 +2142,7 @@ async function startServer() {
         return res.json({
           success: true,
           authenticated: true,
-          token: authHeader.slice(7).trim(),
+          token: rawToken,
           session: session ? getAdminSessionMeta(session, Number(payload.exp)) : undefined,
           sessionVersion: activeAdminSessionVersion,
           user: {
@@ -1717,12 +2158,19 @@ async function startServer() {
       }
     }
 
-    // 2. Fallback to HttpOnly refresh cookie (survives page refresh, new tab, browser restart & server restart)
+    // 2. Fallback to HttpOnly refresh cookie (survives page refresh, new tab, browser restart & Cloud Run restart)
     if (cookies.redmode_admin_refresh) {
-      const result = verifyAdminRefreshCookie(cookies.redmode_admin_refresh, {
+      let result = verifyAdminRefreshCookie(cookies.redmode_admin_refresh, {
         rotate: false,
         touchActivity: false,
       });
+      if (!result.valid && isServerFirestoreEnabled()) {
+        await ensureAdminAuthHydrated({ forceRemote: true });
+        result = verifyAdminRefreshCookie(cookies.redmode_admin_refresh, {
+          rotate: false,
+          touchActivity: false,
+        });
+      }
       if (!result.valid || !result.session) {
         clearAdminAuthCookies(req, res);
         return res.status(401).json({
@@ -1777,24 +2225,25 @@ async function startServer() {
     });
   });
 
-  app.post('/api/admin/logout-all-devices', requireSuperAdmin, (req: Request, res: Response) => {
+  app.post('/api/admin/logout-all-devices', requireSuperAdmin, async (req: Request, res: Response) => {
     const verified = (req as any).adminUser;
     activeAdminSessionVersion += 1;
     serverAdminAuthStore.sessionVersion = activeAdminSessionVersion;
-    saveAdminAuthStore(serverAdminAuthStore);
+    await saveAdminAuthStoreDurable(serverAdminAuthStore);
 
     // Revoke all other sessions in store, then issue a fresh session for the current device
     const currentKeepSignedIn = Boolean(verified?.ksi ?? true);
     revokeAllAdminSessionsExcept(undefined, 'revoked_other_device');
 
     const created = createAdminRefreshSession({
-      userId: verified?.uid || 'admin-super-1',
+      userId: verified?.uid || serverAdminAuthStore.superAdminAccountId,
       name: verified?.name || 'Aamir',
-      email: verified?.email || 'myredmode@gmail.com',
-      mobile: verified?.mobile || '+91 73027 97464',
+      email: verified?.email || serverAdminAuthStore.superAdminEmail,
+      mobile: verified?.mobile || serverAdminAuthStore.superAdminMobile,
       role: verified?.role || 'Super Admin',
       keepSignedIn: currentKeepSignedIn,
     });
+    await saveAdminSessionsStoreDurable(adminSessionsMap);
     setAdminRefreshCookies(
       req,
       res,
@@ -1811,7 +2260,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/admin/change-password', requireSuperAdmin, (req: Request, res: Response) => {
+  app.post('/api/admin/change-password', requireSuperAdmin, async (req: Request, res: Response) => {
     const verified = (req as any).adminUser;
     const { currentPassword, newPassword } = req.body || {};
     const trimmedNew = String(newPassword || '').trim();
@@ -1845,21 +2294,24 @@ async function startServer() {
     }
 
     serverAdminAuthStore.superAdminPasswordHash = hashPasswordScrypt(trimmedNew);
+    serverAdminAuthStore.passwordInitialized = true;
+    serverAdminAuthStore.passwordSetAt = new Date().toISOString();
     activeAdminSessionVersion += 1;
     serverAdminAuthStore.sessionVersion = activeAdminSessionVersion;
-    saveAdminAuthStore(serverAdminAuthStore);
+    await saveAdminAuthStoreDurable(serverAdminAuthStore);
 
     const currentKeepSignedIn = Boolean(verified?.ksi ?? true);
     revokeAllAdminSessionsExcept(undefined, 'revoked_other_device');
 
     const created = createAdminRefreshSession({
-      userId: verified?.uid || 'admin-super-1',
+      userId: verified?.uid || serverAdminAuthStore.superAdminAccountId,
       name: verified?.name || 'Aamir',
-      email: verified?.email || 'myredmode@gmail.com',
-      mobile: verified?.mobile || '+91 73027 97464',
+      email: verified?.email || serverAdminAuthStore.superAdminEmail,
+      mobile: verified?.mobile || serverAdminAuthStore.superAdminMobile,
       role: verified?.role || 'Super Admin',
       keepSignedIn: currentKeepSignedIn,
     });
+    await saveAdminSessionsStoreDurable(adminSessionsMap);
     setAdminRefreshCookies(
       req,
       res,
@@ -1882,7 +2334,7 @@ async function startServer() {
     return res.json({ success: true, staffUsers: safeStaff });
   });
 
-  app.post('/api/admin/staff-users', requireSuperAdmin, (req: Request, res: Response) => {
+  app.post('/api/admin/staff-users', requireSuperAdmin, async (req: Request, res: Response) => {
     const { id, name, email, mobile = '', role, password, permissions } = req.body || {};
     const cleanName = String(name || '').trim();
     const cleanEmail = String(email || '').trim().toLowerCase();
@@ -1917,13 +2369,13 @@ async function startServer() {
       createdAt: new Date().toISOString(),
     };
     serverAdminAuthStore.staffUsers.push(staffAccount);
-    saveAdminAuthStore(serverAdminAuthStore);
+    await saveAdminAuthStoreDurable(serverAdminAuthStore);
 
     const { passwordHash: _ph, ...safeUser } = staffAccount;
     return res.json({ success: true, user: safeUser, message: `Staff account created for ${cleanName}.` });
   });
 
-  app.put('/api/admin/staff-users/:id', requireSuperAdmin, (req: Request, res: Response) => {
+  app.put('/api/admin/staff-users/:id', requireSuperAdmin, async (req: Request, res: Response) => {
     const staffId = String(req.params.id || '').trim();
     const idx = serverAdminAuthStore.staffUsers.findIndex((u) => u.id === staffId);
     if (idx < 0) {
@@ -1955,28 +2407,31 @@ async function startServer() {
       updatedAt: new Date().toISOString(),
     };
     serverAdminAuthStore.staffUsers[idx] = updated;
-    saveAdminAuthStore(serverAdminAuthStore);
+    await saveAdminAuthStoreDurable(serverAdminAuthStore);
     if (updated.status === 'disabled') {
       revokeAdminSessionsForUser(staffId, 'account_disabled');
+      await saveAdminSessionsStoreDurable(adminSessionsMap);
     }
 
     const { passwordHash: _ph, ...safeUser } = updated;
     return res.json({ success: true, user: safeUser, message: 'Staff account updated securely.' });
   });
 
-  app.delete('/api/admin/staff-users/:id', requireSuperAdmin, (req: Request, res: Response) => {
+  app.delete('/api/admin/staff-users/:id', requireSuperAdmin, async (req: Request, res: Response) => {
     const staffId = String(req.params.id || '').trim();
     const next = serverAdminAuthStore.staffUsers.filter((u) => u.id !== staffId);
     serverAdminAuthStore.staffUsers = next;
-    saveAdminAuthStore(serverAdminAuthStore);
+    await saveAdminAuthStoreDurable(serverAdminAuthStore);
     revokeAdminSessionsForUser(staffId, 'account_disabled');
+    await saveAdminSessionsStoreDurable(adminSessionsMap);
     return res.json({ success: true, message: 'Staff account deleted.' });
   });
 
-  app.post('/api/admin/logout', (req: Request, res: Response) => {
+  app.post('/api/admin/logout', async (req: Request, res: Response) => {
     if (!verifyCsrfOriginOrHeader(req)) {
       return res.status(403).json({ success: false, message: 'Cross-site logout request rejected.' });
     }
+    await ensureAdminAuthHydrated();
     // Revoke ONLY the current admin session & access token server-side so other devices stay unaffected
     const verified = extractVerifiedAdminFromRequest(req, { touchActivity: false });
     if (verified?.jti) {
@@ -1994,7 +2449,7 @@ async function startServer() {
       if (sess && !sess.revokedAt) {
         sess.revokedAt = Date.now();
         sess.revokedReason = 'logged_out';
-        saveAdminSessionsStore(adminSessionsMap);
+        await saveAdminSessionsStoreDurable(adminSessionsMap);
       }
     }
     clearAdminAuthCookies(req, res);
@@ -2660,18 +3115,68 @@ async function startServer() {
     return res.json({ success: true, products: readServerProducts() });
   });
 
+  const clampNonNegativeStockInt = (val: any): number => {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return 0;
+    return Math.max(0, Math.floor(n));
+  };
+
+  const sanitizeProductStockOnServer = (product: any): any => {
+    if (!product || typeof product !== 'object') return product;
+    const clampMap = (raw: any) => {
+      const out: Record<string, number> = {};
+      for (const [k, v] of Object.entries(raw)) {
+        out[k] = clampNonNegativeStockInt(v);
+      }
+      return out;
+    };
+    const next = { ...product };
+    if (next.stock !== undefined) {
+      next.stock = clampNonNegativeStockInt(next.stock);
+    }
+    if (next.stockBySize && typeof next.stockBySize === 'object' && !Array.isArray(next.stockBySize)) {
+      next.stockBySize = clampMap(next.stockBySize);
+    }
+    if (next.sizeStock && typeof next.sizeStock === 'object' && !Array.isArray(next.sizeStock)) {
+      next.sizeStock = clampMap(next.sizeStock);
+    }
+    if (Array.isArray(next.colorOptions)) {
+      next.colorOptions = next.colorOptions.map((c: any) => {
+        if (!c || typeof c !== 'object') return c;
+        const cleanColor: any = { ...c };
+        if (cleanColor.stock !== undefined) cleanColor.stock = clampNonNegativeStockInt(cleanColor.stock);
+        if (cleanColor.stockBySize && typeof cleanColor.stockBySize === 'object' && !Array.isArray(cleanColor.stockBySize)) {
+          cleanColor.stockBySize = clampMap(cleanColor.stockBySize);
+        }
+        if (cleanColor.sizeStock && typeof cleanColor.sizeStock === 'object' && !Array.isArray(cleanColor.sizeStock)) {
+          cleanColor.sizeStock = clampMap(cleanColor.sizeStock);
+        }
+        return cleanColor;
+      });
+    }
+    if (Array.isArray(next.variants)) {
+      next.variants = next.variants.map((v: any) => {
+        if (!v || typeof v !== 'object') return v;
+        return { ...v, stock: clampNonNegativeStockInt(v.stock) };
+      });
+    }
+    return next;
+  };
+
   app.post('/api/products', requireStaffOrAdmin, (req: Request, res: Response) => {
     try {
       const rawProduct = req.body?.product || req.body;
       if (!rawProduct || (!rawProduct.name && !rawProduct.title)) {
         return res.status(400).json({ success: false, message: 'Product name is required.' });
       }
-      const normalized = normalizeProductImagesOnServer({
-        ...rawProduct,
-        id: rawProduct.id || `prod-${Date.now()}`,
-        name: rawProduct.name || rawProduct.title,
-        updatedAt: rawProduct.updatedAt || new Date().toISOString(),
-      });
+      const normalized = sanitizeProductStockOnServer(
+        normalizeProductImagesOnServer({
+          ...rawProduct,
+          id: rawProduct.id || `prod-${Date.now()}`,
+          name: rawProduct.name || rawProduct.title,
+          updatedAt: rawProduct.updatedAt || new Date().toISOString(),
+        })
+      );
       const existing = readServerProducts();
       const idx = existing.findIndex((p) => p.id === normalized.id);
       if (idx >= 0) {
@@ -2712,11 +3217,13 @@ async function startServer() {
     try {
       const id = req.params.id;
       const updates = req.body?.product || req.body || {};
-      const normalized = normalizeProductImagesOnServer({
-        ...updates,
-        id,
-        updatedAt: updates.updatedAt || new Date().toISOString(),
-      });
+      const normalized = sanitizeProductStockOnServer(
+        normalizeProductImagesOnServer({
+          ...updates,
+          id,
+          updatedAt: updates.updatedAt || new Date().toISOString(),
+        })
+      );
       const existing = readServerProducts();
       const idx = existing.findIndex((p) => p.id === id);
       if (idx >= 0) {
@@ -2910,6 +3417,8 @@ async function startServer() {
           inventoryRestoredAt: prevOrder.inventoryRestoredAt || (verifiedAdmin ? incoming.inventoryRestoredAt : undefined),
           reminder23hSent: Boolean(prevOrder.reminder23hSent || (verifiedAdmin && incoming.reminder23hSent)),
           reminder23hSentAt: prevOrder.reminder23hSentAt || (verifiedAdmin ? incoming.reminder23hSentAt : undefined),
+          reminder23hStatus: prevOrder.reminder23hStatus || (verifiedAdmin ? incoming.reminder23hStatus : undefined),
+          reminder23hAttemptedAt: prevOrder.reminder23hAttemptedAt || (verifiedAdmin ? incoming.reminder23hAttemptedAt : undefined),
           updatedAt: nowIso,
           syncVersion: Math.max(prevSync, incSync) + 1,
         };
@@ -3046,9 +3555,14 @@ async function startServer() {
             : `COD order saved (Rs ${Math.round(Number(savedOrder.total || 0))}). Placed in Upcoming — 48h deadline ${savedOrder.confirmationDeadlineAt}.`,
         });
 
-        // Trigger automatic WhatsApp confirmation best-effort (never blocks or deletes order on Meta failure)
+        // Trigger automatic WhatsApp confirmation immediately 24/7 (never blocks or deletes order on Meta failure)
+        const testOrderNowDate =
+          process.env.ALLOW_LOCAL_TEST_ENDPOINTS === 'true' && incoming.createdAt
+            ? new Date(savedOrder.createdAt || nowIso)
+            : new Date();
         const waResult = await triggerOrderConfirmationWhatsApp(savedOrder, {
-          forceNowOverride: Boolean(req.body?.forceSendNow),
+          forceNowOverride: true,
+          nowDate: Number.isFinite(testOrderNowDate.getTime()) ? testOrderNowDate : new Date(),
           mockTransport: undefined,
         }).catch((err: any) => ({
           status: 'failed',
@@ -3582,6 +4096,42 @@ async function startServer() {
         verifiedAt,
       });
 
+      // Reconcile any existing pending Prepaid order matching this Razorpay payment & dispatch Prepaid Payment Received template
+      const existingPending = readServerOrders().find(
+        (o) =>
+          String(o.paymentMode || '').toUpperCase() === 'PREPAID' &&
+          !o.paymentVerified &&
+          ((o.razorpayPaymentId && o.razorpayPaymentId === String(razorpay_payment_id)) ||
+            (o.razorpayOrderId && o.razorpayOrderId === String(razorpay_order_id)))
+      );
+      if (existingPending) {
+        const scheduled8Am = computeNext8AmIstCutoffIso(verifiedAt);
+        const reconciled = updateServerOrderById(existingPending.id, (prev) => ({
+          ...prev,
+          paymentStatus: 'Paid',
+          paymentVerified: true,
+          paymentVerifiedAt: verifiedAt,
+          paymentGateway: 'razorpay',
+          paymentReferenceId: String(razorpay_payment_id),
+          razorpayPaymentId: String(razorpay_payment_id),
+          codVerificationStatus: 'CONFIRMED',
+          autoConfirmScheduledAt: scheduled8Am,
+          activityLog: appendOrderActivity(
+            prev,
+            'Payment Verified (Razorpay)',
+            `Server verified Razorpay payment (${razorpay_payment_id}). Scheduled for daily 8:00 AM IST batch confirmation (${scheduled8Am}).`,
+            'system',
+            'PAYMENT_VERIFIED'
+          ),
+        }));
+        if (reconciled) {
+          void triggerOrderConfirmationWhatsApp(reconciled).catch(() => {});
+          if (isServerFirestoreEnabled()) {
+            void persistOrderToFirestore(reconciled).catch(() => {});
+          }
+        }
+      }
+
       return res.json({
         success: true,
         verified: true,
@@ -3667,6 +4217,7 @@ async function startServer() {
           (o.razorpayOrderId && rzPayEntity.order_id && o.razorpayOrderId === rzPayEntity.order_id)
       );
       if (matchingOrd && !matchingOrd.paymentVerified) {
+        const scheduled8Am = computeNext8AmIstCutoffIso(verifiedAt);
         const updated = updateServerOrderById(matchingOrd.id, (prev) => ({
           ...prev,
           paymentStatus: 'Paid',
@@ -3674,17 +4225,22 @@ async function startServer() {
           paymentVerifiedAt: verifiedAt,
           paymentGateway: 'razorpay',
           paymentReferenceId: String(rzPayEntity.id),
+          razorpayPaymentId: String(rzPayEntity.id),
           codVerificationStatus: 'CONFIRMED',
+          autoConfirmScheduledAt: scheduled8Am,
           activityLog: appendOrderActivity(
             prev,
             'Payment Verified (Razorpay Webhook)',
-            `Server verified Razorpay webhook "${eventName}" (Ref: ${rzPayEntity.id}). Eligible for 8:00 AM IST auto-confirmation.`,
+            `Server verified Razorpay webhook "${eventName}" (Ref: ${rzPayEntity.id}). Eligible for 8:00 AM IST auto-confirmation (${scheduled8Am}).`,
             'system',
             'PAYMENT_VERIFIED'
           ),
         }));
-        if (updated && isServerFirestoreEnabled()) {
-          void persistOrderToFirestore(updated).catch(() => {});
+        if (updated) {
+          void triggerOrderConfirmationWhatsApp(updated).catch(() => {});
+          if (isServerFirestoreEnabled()) {
+            void persistOrderToFirestore(updated).catch(() => {});
+          }
         }
       }
     }
@@ -4271,6 +4827,40 @@ async function startServer() {
         verifiedAt,
       });
 
+      const existingPayPalOrd = readServerOrders().find(
+        (o) =>
+          String(o.paymentMode || '').toUpperCase() === 'PREPAID' &&
+          !o.paymentVerified &&
+          ((o.paypalOrderId && o.paypalOrderId === String(captureData.id)) ||
+            (o.paymentReferenceId && (o.paymentReferenceId === captureRefId || o.paymentReferenceId === String(captureData.id))))
+      );
+      if (existingPayPalOrd) {
+        const scheduled8Am = computeNext8AmIstCutoffIso(verifiedAt);
+        const reconciled = updateServerOrderById(existingPayPalOrd.id, (prev) => ({
+          ...prev,
+          paymentStatus: 'Paid',
+          paymentVerified: true,
+          paymentVerifiedAt: verifiedAt,
+          paymentGateway: 'paypal',
+          paymentReferenceId: captureRefId,
+          codVerificationStatus: 'CONFIRMED',
+          autoConfirmScheduledAt: scheduled8Am,
+          activityLog: appendOrderActivity(
+            prev,
+            'Payment Verified (PayPal Capture)',
+            `Server verified PayPal payment (${captureRefId}). Scheduled for 8:00 AM IST auto-confirmation (${scheduled8Am}).`,
+            'system',
+            'PAYMENT_VERIFIED'
+          ),
+        }));
+        if (reconciled) {
+          void triggerOrderConfirmationWhatsApp(reconciled).catch(() => {});
+          if (isServerFirestoreEnabled()) {
+            void persistOrderToFirestore(reconciled).catch(() => {});
+          }
+        }
+      }
+
       return res.json({
         success: true,
         verified: true,
@@ -4826,6 +5416,7 @@ async function startServer() {
       | 'order_cancelled'
       | 'order_shipped'
       | 'order_delivered'
+      | 'explore_catalogue'
       | 'support_reply'
       | 'reminder_23h'
       | 'confirm_ack'
@@ -4835,6 +5426,27 @@ async function startServer() {
       | 'inbound_reply';
     direction: 'outbound' | 'inbound';
     templateName?: string;
+    templateLanguage?: string;
+    templateCategory?: 'Utility' | 'Marketing' | 'Session' | 'Inbound';
+    messagePurpose?: string;
+    interactionType?: WhatsAppInteractionType;
+    availableButtonMappings?: Array<{ actionId: string; label: string }>;
+    processingStatus?:
+      | 'pending_reply'
+      | 'processed'
+      | 'ignored_duplicate'
+      | 'ignored_state'
+      | 'ignored_expired'
+      | 'ignored_ambiguous'
+      | 'ignored_ownership'
+      | 'ignored_unknown'
+      | 'sent'
+      | 'failed';
+    contextMessageId?: string;
+    resolvedActionId?: string;
+    resolutionMethod?: string;
+    resultingAction?: string;
+    nextTemplateSent?: string;
     status: 'scheduled' | 'sent' | 'delivered' | 'read' | 'failed' | 'received';
     sentAt: string;
     deliveredAt?: string;
@@ -4864,6 +5476,7 @@ async function startServer() {
     orderCancelledSent: Record<string, string>;
     orderShippedSent: Record<string, string>;
     orderDeliveredSent: Record<string, string>;
+    exploreCatalogueSent: Record<string, string>;
   }
 
   interface ConfirmationAuditLogRecord {
@@ -4872,7 +5485,7 @@ async function startServer() {
     eventType: string;
     previousStatus: string;
     newStatus: string;
-    confirmationMethod?: 'WhatsApp' | 'Manual' | 'System' | 'Auto-8AM-Prepaid';
+    confirmationMethod?: 'WhatsApp' | 'Manual' | 'System' | 'Auto-8AM-Prepaid' | 'Auto-8AM-COD';
     adminId?: string;
     adminName?: string;
     whatsappMessageId?: string;
@@ -4882,13 +5495,14 @@ async function startServer() {
   }
 
   /**
-   * Computes the exact daily 8:00 AM IST (UTC+05:30) auto-confirmation cutoff for a Prepaid (PPD) order:
-   * - Placed strictly before 08:00 AM IST -> auto-confirms SAME DAY at 08:00 AM IST.
-   * - Placed at or after 08:00 AM IST -> stays in Upcoming and auto-confirms NEXT DAY at 08:00 AM IST.
+   * Computes the exact daily 8:00 AM IST (UTC+05:30) auto-confirmation cutoff for BOTH
+   * verified Prepaid orders AND customer-approved COD orders:
+   * - Confirmed/Paid strictly before 08:00 AM IST -> scheduled for SAME DAY at 08:00 AM IST.
+   * - Confirmed/Paid at or after 08:00 AM IST -> stays in Upcoming and scheduled for NEXT DAY at 08:00 AM IST.
    */
   const IST_OFFSET_MS = 330 * 60 * 1000;
-  function computeNextPrepaid8AmCutoffIso(createdAtIso?: string): string {
-    const baseMs = createdAtIso ? new Date(createdAtIso).getTime() : Date.now();
+  function computeNext8AmIstCutoffIso(baseIso?: string): string {
+    const baseMs = baseIso ? new Date(baseIso).getTime() : Date.now();
     const safeMs = Number.isFinite(baseMs) ? baseMs : Date.now();
     const istDate = new Date(safeMs + IST_OFFSET_MS);
     const y = istDate.getUTCFullYear();
@@ -4899,6 +5513,7 @@ async function startServer() {
     const targetUtcMs = Date.UTC(y, m, targetDay, 8, 0, 0, 0) - IST_OFFSET_MS;
     return new Date(targetUtcMs).toISOString();
   }
+  const computeNextPrepaid8AmCutoffIso = computeNext8AmIstCutoffIso;
 
   const COD_AUTO_CANCEL_HOURS = 48;
   const COD_AUTO_CANCEL_MS = COD_AUTO_CANCEL_HOURS * 60 * 60 * 1000;
@@ -5032,6 +5647,7 @@ async function startServer() {
       orderCancelledSent: {},
       orderShippedSent: {},
       orderDeliveredSent: {},
+      exploreCatalogueSent: {},
     };
     try {
       if (fs.existsSync(whatsappProcessedDbPath)) {
@@ -5049,6 +5665,7 @@ async function startServer() {
             orderCancelledSent: obj(parsed.orderCancelledSent),
             orderShippedSent: obj(parsed.orderShippedSent),
             orderDeliveredSent: obj(parsed.orderDeliveredSent),
+            exploreCatalogueSent: obj(parsed.exploreCatalogueSent),
           };
         }
       }
@@ -5075,6 +5692,7 @@ async function startServer() {
         orderCancelledSent: trimMap(state.orderCancelledSent),
         orderShippedSent: trimMap(state.orderShippedSent),
         orderDeliveredSent: trimMap(state.orderDeliveredSent),
+        exploreCatalogueSent: trimMap(state.exploreCatalogueSent),
       };
       writeJsonAtomic(whatsappProcessedDbPath, trimmed);
       if (isServerFirestoreEnabled()) {
@@ -5104,17 +5722,17 @@ async function startServer() {
       reminder23hEnabled: !isDeleted && waCfg.reminder23hEnabled !== false,
       orderDispatchTrackingEnabled: !isDeleted && waCfg.orderDispatchTrackingEnabled !== false,
       deliveredReviewEnabled: !isDeleted && waCfg.deliveredReviewEnabled !== false,
+      exploreCatalogueEnabled: !isDeleted && waCfg.exploreCatalogueEnabled !== false,
       cancelReasonEnabled:
         !isDeleted &&
         (waCfg.cancelReasonEnabled !== undefined ? Boolean(waCfg.cancelReasonEnabled) : !isLegacyTemplateMode),
       isLegacyTemplateMode,
       confirmCodOrders: waCfg.confirmCodOrders !== false,
       confirmPrepaidOrders: waCfg.confirmPrepaidOrders !== false,
-      respectSendingWindow: waCfg.respectSendingWindow !== false,
-      sendingWindowStartHour:
-        typeof waCfg.sendingWindowStartHour === 'number' ? waCfg.sendingWindowStartHour : 10,
-      sendingWindowEndHour:
-        typeof waCfg.sendingWindowEndHour === 'number' ? waCfg.sendingWindowEndHour : 21,
+      // Immediate 24/7 COD confirmation policy: 10 AM - 9 PM sending window restriction permanently removed
+      respectSendingWindow: false,
+      sendingWindowStartHour: 0,
+      sendingWindowEndHour: 24,
       reminderDelayHours:
         typeof waCfg.reminderDelayHours === 'number' && waCfg.reminderDelayHours > 0
           ? waCfg.reminderDelayHours
@@ -5154,11 +5772,34 @@ async function startServer() {
         process.env.WHATSAPP_ORDER_DELIVERED_TEMPLATE ||
         'redmode_order_delivered'
       ).trim(),
+      exploreCatalogueTemplateName: (
+        waCfg.exploreCatalogueTemplateName ||
+        process.env.WHATSAPP_EXPLORE_CATALOGUE_TEMPLATE ||
+        'redmode_explore_catalogue'
+      ).trim(),
       reminderTemplateName: (
         waCfg.reminderTemplateName ||
         process.env.WHATSAPP_REMINDER_TEMPLATE ||
         'redmode_order_reminder_23h'
       ).trim(),
+      reminderTemplateVariables: (() => {
+        const defaultVars = [
+          'customerName',
+          'orderId',
+          'itemsSummary',
+          'paymentMode',
+          'amount',
+          'deliveryAddress',
+        ];
+        if (Array.isArray(waCfg.reminderTemplateVariables) && waCfg.reminderTemplateVariables.length > 0) {
+          return waCfg.reminderTemplateVariables.map((v: any) => String(v || '').trim()).filter(Boolean);
+        }
+        const envVars = String(process.env.WHATSAPP_REMINDER_TEMPLATE_VARS || '')
+          .split(',')
+          .map((v) => v.trim())
+          .filter(Boolean);
+        return envVars.length > 0 ? envVars : defaultVars;
+      })(),
       templateLanguageCode: (
         waCfg.templateLanguageCode ||
         process.env.WHATSAPP_TEMPLATE_LANGUAGE ||
@@ -5279,22 +5920,33 @@ async function startServer() {
     };
   }
 
-  function buildOrderUtilityTemplateComponents(order: any) {
+  function buildOrderUtilityTemplateComponents(order: any, variableOrder?: string[]) {
     const vars = buildOrderSummaryVariables(order);
     const cleanOrderId = String(order?.id || '').trim();
+    const varMap: Record<string, string> = {
+      customerName: vars.customerName,
+      orderId: vars.orderId,
+      itemsSummary: vars.itemsSummary,
+      paymentMode: vars.paymentMode,
+      amount: vars.amount,
+      deliveryAddress: vars.deliveryAddress,
+    };
+    const activeOrder =
+      Array.isArray(variableOrder) && variableOrder.length > 0
+        ? variableOrder.filter((key) => key in varMap)
+        : ['customerName', 'orderId', 'itemsSummary', 'paymentMode', 'amount', 'deliveryAddress'];
+    const bodyParameters = (
+      activeOrder.length > 0
+        ? activeOrder
+        : ['customerName', 'orderId', 'itemsSummary', 'paymentMode', 'amount', 'deliveryAddress']
+    ).map((key) => ({ type: 'text', text: varMap[key] }));
+
     return {
       vars,
       components: [
         {
           type: 'body',
-          parameters: [
-            { type: 'text', text: vars.customerName },
-            { type: 'text', text: vars.orderId },
-            { type: 'text', text: vars.itemsSummary },
-            { type: 'text', text: vars.paymentMode },
-            { type: 'text', text: vars.amount },
-            { type: 'text', text: vars.deliveryAddress },
-          ],
+          parameters: bodyParameters,
         },
         {
           type: 'button',
@@ -5363,9 +6015,14 @@ async function startServer() {
       messageType === 'reminder_23h' ? policy.reminderTemplateName : policy.confirmationTemplateName;
     const rawPhone = order?.customer?.mobile || order?.customer?.phone || '';
     const formattedTo = normalizeIndianPhoneForWa(rawPhone);
-    const { vars, components } = buildOrderUtilityTemplateComponents(order);
+    const { vars, components } = buildOrderUtilityTemplateComponents(
+      order,
+      messageType === 'reminder_23h' ? policy.reminderTemplateVariables : undefined
+    );
     const payloadSummary = `${vars.orderId} | ${vars.customerName} | ${vars.itemsSummary} | ${vars.paymentMode} ${vars.amount} | ${vars.deliveryAddress}`;
     const logId = existingLogId || `walog_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const tplMeta = getTemplateMetadataForMessageType(messageType);
+    const templateLanguage = policy.templateLanguageCode || 'en';
 
     if (!policy.enabled) {
       const log = upsertWhatsAppLog({
@@ -5376,6 +6033,12 @@ async function startServer() {
         messageType,
         direction: 'outbound',
         templateName,
+        templateLanguage,
+        templateCategory: tplMeta.templateCategory,
+        messagePurpose: tplMeta.messagePurpose,
+        interactionType: tplMeta.interactionType,
+        availableButtonMappings: tplMeta.availableButtonMappings,
+        processingStatus: 'failed',
         status: 'failed',
         sentAt: nowIso,
         failedAt: nowIso,
@@ -5399,6 +6062,12 @@ async function startServer() {
         messageType,
         direction: 'outbound',
         templateName,
+        templateLanguage,
+        templateCategory: tplMeta.templateCategory,
+        messagePurpose: tplMeta.messagePurpose,
+        interactionType: tplMeta.interactionType,
+        availableButtonMappings: tplMeta.availableButtonMappings,
+        processingStatus: 'failed',
         status: 'failed',
         sentAt: nowIso,
         failedAt: nowIso,
@@ -5424,6 +6093,12 @@ async function startServer() {
         messageType,
         direction: 'outbound',
         templateName,
+        templateLanguage,
+        templateCategory: tplMeta.templateCategory,
+        messagePurpose: tplMeta.messagePurpose,
+        interactionType: tplMeta.interactionType,
+        availableButtonMappings: tplMeta.availableButtonMappings,
+        processingStatus: 'failed',
         status: 'failed',
         sentAt: nowIso,
         failedAt: nowIso,
@@ -5446,7 +6121,7 @@ async function startServer() {
       type: 'template',
       template: {
         name: templateName,
-        language: { code: policy.templateLanguageCode || 'en' },
+        language: { code: templateLanguage },
         components,
       },
     };
@@ -5480,6 +6155,12 @@ async function startServer() {
           messageType,
           direction: 'outbound',
           templateName,
+          templateLanguage,
+          templateCategory: tplMeta.templateCategory,
+          messagePurpose: tplMeta.messagePurpose,
+          interactionType: tplMeta.interactionType,
+          availableButtonMappings: tplMeta.availableButtonMappings,
+          processingStatus: 'failed',
           status: 'failed',
           sentAt: nowIso,
           failedAt: nowIso,
@@ -5504,6 +6185,12 @@ async function startServer() {
         messageType,
         direction: 'outbound',
         templateName,
+        templateLanguage,
+        templateCategory: tplMeta.templateCategory,
+        messagePurpose: tplMeta.messagePurpose,
+        interactionType: tplMeta.interactionType,
+        availableButtonMappings: tplMeta.availableButtonMappings,
+        processingStatus: 'pending_reply',
         status: 'sent',
         sentAt: nowIso,
         errorCode: undefined,
@@ -5529,6 +6216,12 @@ async function startServer() {
         messageType,
         direction: 'outbound',
         templateName,
+        templateLanguage,
+        templateCategory: tplMeta.templateCategory,
+        messagePurpose: tplMeta.messagePurpose,
+        interactionType: tplMeta.interactionType,
+        availableButtonMappings: tplMeta.availableButtonMappings,
+        processingStatus: 'failed',
         status: 'failed',
         sentAt: nowIso,
         failedAt: nowIso,
@@ -5566,7 +6259,8 @@ async function startServer() {
     | 'cancel_reason'
     | 'order_cancelled'
     | 'order_shipped'
-    | 'order_delivered';
+    | 'order_delivered'
+    | 'explore_catalogue';
 
   async function dispatchLifecycleWhatsAppTemplate(params: {
     order: any;
@@ -5575,6 +6269,8 @@ async function startServer() {
     courierName?: string;
     estimatedDelivery?: string;
     allowDuplicate?: boolean;
+    existingLogId?: string;
+    retryCount?: number;
   }): Promise<{
     success: boolean;
     skipped?: boolean;
@@ -5598,7 +6294,11 @@ async function startServer() {
       order_cancelled: 'orderCancelledSent',
       order_shipped: 'orderShippedSent',
       order_delivered: 'orderDeliveredSent',
+      explore_catalogue: 'exploreCatalogueSent',
     };
+    const tplMeta = getTemplateMetadataForMessageType(messageType);
+    const templateCategory: 'Utility' | 'Marketing' =
+      messageType === 'explore_catalogue' ? 'Marketing' : 'Utility';
     const lockKey = `${messageType}:${normId}`;
     if (waLifecycleInFlight.has(lockKey)) {
       return { success: false, skipped: true, reason: 'in_flight' };
@@ -5616,13 +6316,23 @@ async function startServer() {
     const vars = buildOrderSummaryVariables(order);
     const rawPhone = order?.customer?.mobile || order?.customer?.phone || '';
     const formattedTo = normalizeIndianPhoneForWa(rawPhone);
-    const logId = `walog_${messageType}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const retryCount = params.retryCount || 0;
+    const maxRetries = 2;
+    const templateLanguage = policy.templateLanguageCode || 'en';
+    const logId =
+      params.existingLogId || `walog_${messageType}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
 
     let templateName = '';
     let components: any[] = [];
     let payloadSummary = '';
 
     if (messageType === 'prepaid_payment') {
+      // STRICT GATE: Prepaid Payment Received template ONLY sent after verified payment
+      const isVerifiedPaid =
+        order?.paymentVerified === true && String(order?.paymentStatus || '').toLowerCase() === 'paid';
+      if (!isVerifiedPaid) {
+        return { success: false, skipped: true, reason: 'prepaid_payment_unverified' };
+      }
       templateName = policy.prepaidPaymentTemplateName;
       const paymentRef = String(
         order?.razorpayPaymentId ||
@@ -5741,6 +6451,21 @@ async function startServer() {
         },
       ];
       payloadSummary = `${vars.orderId} | ${vars.customerName} | Delivered on ${deliveryDateStr} | ${vars.itemsSummary}`;
+    } else if (messageType === 'explore_catalogue') {
+      templateName = policy.exploreCatalogueTemplateName;
+      components = [
+        {
+          type: 'body',
+          parameters: [{ type: 'text', text: vars.customerName }],
+        },
+        {
+          type: 'button',
+          sub_type: 'CATALOG',
+          index: '0',
+          parameters: [{ type: 'action', action: {} }],
+        },
+      ];
+      payloadSummary = `${vars.orderId} | ${vars.customerName} | Explore RedMode WhatsApp Business Catalogue (Marketing)`;
     }
 
     if (!policy.enabled || !creds.token || !creds.phoneNumberId || !formattedTo || formattedTo.length < 10) {
@@ -5762,13 +6487,19 @@ async function startServer() {
         messageType,
         direction: 'outbound',
         templateName,
+        templateLanguage,
+        templateCategory,
+        messagePurpose: tplMeta.messagePurpose,
+        interactionType: tplMeta.interactionType,
+        availableButtonMappings: tplMeta.availableButtonMappings,
+        processingStatus: 'failed',
         status: 'failed',
         sentAt: nowIso,
         failedAt: nowIso,
         errorCode: errCode,
         errorMessage: errMsg,
-        retryCount: 0,
-        maxRetries: 2,
+        retryCount,
+        maxRetries,
         retryStatus: 'none',
         payloadSummary,
         updatedAt: nowIso,
@@ -5792,7 +6523,7 @@ async function startServer() {
           type: 'template',
           template: {
             name: templateName,
-            language: { code: policy.templateLanguageCode || 'en' },
+            language: { code: templateLanguage },
             components,
           },
         }),
@@ -5806,6 +6537,9 @@ async function startServer() {
           metaData?.error?.error_user_msg ||
           metaData?.error?.message ||
           `Meta WhatsApp API returned HTTP ${metaRes.status}`;
+        const nextRetryCount = retryCount + 1;
+        const supportsRetry = messageType === 'order_cancelled' || messageType === 'order_confirmed';
+        const canRetry = supportsRetry && nextRetryCount < maxRetries && metaRes.status !== 400;
         const log = upsertWhatsAppLog({
           id: logId,
           orderId: order.id,
@@ -5814,14 +6548,21 @@ async function startServer() {
           messageType,
           direction: 'outbound',
           templateName,
+          templateLanguage,
+          templateCategory,
+          messagePurpose: tplMeta.messagePurpose,
+          interactionType: tplMeta.interactionType,
+          availableButtonMappings: tplMeta.availableButtonMappings,
+          processingStatus: 'failed',
           status: 'failed',
           sentAt: nowIso,
           failedAt: nowIso,
           errorCode: errCode,
           errorMessage: errMsg,
-          retryCount: 1,
-          maxRetries: 2,
-          retryStatus: 'none',
+          retryCount: nextRetryCount,
+          maxRetries,
+          retryStatus: canRetry ? 'scheduled' : supportsRetry ? 'exhausted' : 'none',
+          nextRetryAt: canRetry ? computeRetryBackoffIso(retryCount) : undefined,
           payloadSummary,
           updatedAt: nowIso,
         });
@@ -5842,11 +6583,20 @@ async function startServer() {
         messageType,
         direction: 'outbound',
         templateName,
+        templateLanguage,
+        templateCategory,
+        messagePurpose: tplMeta.messagePurpose,
+        interactionType: tplMeta.interactionType,
+        availableButtonMappings: tplMeta.availableButtonMappings,
+        processingStatus: tplMeta.interactionType === 'cancel_reason' ? 'pending_reply' : 'sent',
         status: 'sent',
         sentAt: nowIso,
-        retryCount: 0,
-        maxRetries: 2,
-        retryStatus: 'none',
+        errorCode: undefined,
+        errorMessage: undefined,
+        retryCount,
+        maxRetries,
+        retryStatus: retryCount > 0 ? 'succeeded' : 'none',
+        nextRetryAt: undefined,
         payloadSummary,
         updatedAt: nowIso,
       });
@@ -5854,6 +6604,9 @@ async function startServer() {
       return { success: true, wamid, templateName, log };
     } catch (err: any) {
       const errMsg = err?.message || 'Network failure contacting Meta WhatsApp Cloud API.';
+      const nextRetryCount = retryCount + 1;
+      const supportsRetry = messageType === 'order_cancelled' || messageType === 'order_confirmed';
+      const canRetry = supportsRetry && nextRetryCount < maxRetries;
       const log = upsertWhatsAppLog({
         id: logId,
         orderId: order.id,
@@ -5862,14 +6615,21 @@ async function startServer() {
         messageType,
         direction: 'outbound',
         templateName,
+        templateLanguage,
+        templateCategory,
+        messagePurpose: tplMeta.messagePurpose,
+        interactionType: tplMeta.interactionType,
+        availableButtonMappings: tplMeta.availableButtonMappings,
+        processingStatus: 'failed',
         status: 'failed',
         sentAt: nowIso,
         failedAt: nowIso,
         errorCode: 'NETWORK_ERROR',
         errorMessage: errMsg,
-        retryCount: 1,
-        maxRetries: 2,
-        retryStatus: 'none',
+        retryCount: nextRetryCount,
+        maxRetries,
+        retryStatus: canRetry ? 'scheduled' : supportsRetry ? 'exhausted' : 'none',
+        nextRetryAt: canRetry ? computeRetryBackoffIso(retryCount) : undefined,
         payloadSummary,
         updatedAt: nowIso,
       });
@@ -6092,6 +6852,12 @@ async function startServer() {
       // They receive immediate transactional payment receipt (`redmode_prepaid_payment`) if Meta API is live,
       // stay safely in Upcoming until daily 8:00 AM IST auto-confirm (never flagged as manual follow-up on Meta failure).
       if (mode === 'Prepaid') {
+        // STRICT VERIFICATION GATE: NEVER send Prepaid Payment Received before payment is server-verified Paid
+        const isVerifiedPrepaid =
+          order?.paymentVerified === true && String(order?.paymentStatus || '').toLowerCase() === 'paid';
+        if (!isVerifiedPrepaid) {
+          return { status: 'skipped', reason: 'prepaid_payment_unverified' };
+        }
         const prepaidRes = await dispatchLifecycleWhatsAppTemplate({
           order,
           messageType: 'prepaid_payment',
@@ -6157,63 +6923,7 @@ async function startServer() {
         return { status: 'failed', error: failureReason, errorCode: prepaidRes.errorCode };
       }
 
-      const windowCheck =
-        policy.respectSendingWindow && !options?.forceNowOverride
-          ? evaluateIstSendingWindow(nowDate, policy.sendingWindowStartHour, policy.sendingWindowEndHour)
-          : { withinWindow: true, istHour: 12, istMinute: 0 };
-
-      if (!windowCheck.withinWindow && windowCheck.scheduledForIso) {
-        const vars = buildOrderSummaryVariables(order);
-        const formattedTo = normalizeIndianPhoneForWa(order?.customer?.mobile || order?.customer?.phone || '');
-        upsertWhatsAppLog({
-          id: `walog_sched_${normId}`,
-          orderId: order.id,
-          customerName: vars.customerName,
-          customerPhone: formattedTo,
-          messageType: 'order_confirmation',
-          direction: 'outbound',
-          templateName: policy.confirmationTemplateName,
-          status: 'scheduled',
-          sentAt: nowIso,
-          scheduledFor: windowCheck.scheduledForIso,
-          retryCount: 0,
-          maxRetries: 3,
-          retryStatus: 'none',
-          payloadSummary: `Scheduled for ${windowCheck.scheduledForIso} (10 AM - 9 PM IST window) | ${vars.orderId}`,
-          updatedAt: nowIso,
-        });
-
-        updateServerOrderById(order.id, (prev) => ({
-          ...prev,
-          whatsappStatus: 'Scheduled',
-          whatsappDeliveryStatus: 'scheduled',
-          scheduledConfirmationTime: windowCheck.scheduledForIso,
-          confirmationSentAt: undefined,
-          confirmationTask: {
-            status: 'scheduled',
-            createdAt: prev.confirmationTask?.createdAt || nowIso,
-            updatedAt: nowIso,
-          },
-          activityLog: appendOrderActivity(
-            prev,
-            'WhatsApp Confirmation Scheduled (10 AM IST)',
-            `Order placed outside 10 AM – 9 PM IST window. Automated confirmation queued for ${windowCheck.scheduledForIso}.`,
-            'whatsapp'
-          ),
-        }));
-
-        recordConfirmationAuditLog({
-          orderId: order.id,
-          eventType: 'WHATSAPP_CONFIRMATION_SCHEDULED',
-          previousStatus: 'Upcoming',
-          newStatus: 'Upcoming',
-          confirmationMethod: 'WhatsApp',
-          notes: `Scheduled for ${windowCheck.scheduledForIso} (outside 10 AM - 9 PM IST window).`,
-        });
-
-        return { status: 'scheduled', scheduledFor: windowCheck.scheduledForIso };
-      }
-
+      // COD Order — Immediate 24/7 WhatsApp Confirmation (NO 10 AM - 9 PM delay or next-day queueing)
       const sendResult = await dispatchWhatsAppUtilityTemplate({
         order,
         messageType: 'order_confirmation',
@@ -6316,7 +7026,7 @@ async function startServer() {
    */
   async function confirmOrderAtomically(params: {
     orderId: string;
-    method: 'WhatsApp' | 'Manual' | 'Auto-8AM-Prepaid';
+    method: 'WhatsApp' | 'Manual' | 'Auto-8AM-Prepaid' | 'Auto-8AM-COD';
     confirmationSource?: string;
     adminId?: string;
     adminName?: string;
@@ -6421,9 +7131,17 @@ async function startServer() {
       const nowIso = new Date().toISOString();
       const isManual = params.method === 'Manual';
       const isAutoPrepaid8Am = params.method === 'Auto-8AM-Prepaid';
+      const isAutoCod8Am = params.method === 'Auto-8AM-COD';
+      const isAuto8Am = isAutoPrepaid8Am || isAutoCod8Am;
       const resolvedSource =
         params.confirmationSource ||
-        (isManual ? 'Phone Call' : isAutoPrepaid8Am ? 'Auto 8 AM Prepaid' : 'WhatsApp YES');
+        (isManual
+          ? 'Phone Call'
+          : isAutoPrepaid8Am
+          ? 'Auto 8 AM Prepaid'
+          : isAutoCod8Am
+          ? 'Auto 8 AM COD (WhatsApp YES)'
+          : 'WhatsApp YES');
 
       // Atomic status transition: Upcoming -> Confirmed (STRICTLY NOT RTD!)
       const confirmedOrder = updateServerOrderById(targetOrder.id, (prev) => ({
@@ -6440,15 +7158,17 @@ async function startServer() {
           ? `${resolvedSource} (${params.adminName || params.adminId || 'Admin'})`
           : isAutoPrepaid8Am
           ? 'Auto 8:00 AM IST (Prepaid)'
+          : isAutoCod8Am
+          ? 'Auto 8:00 AM IST (COD WhatsApp YES)'
           : 'WhatsApp Reply',
-        codVerifiedAt: nowIso,
+        codVerifiedAt: prev.codVerifiedAt || nowIso,
         whatsappStatus: isManual || isAutoPrepaid8Am ? prev.whatsappStatus || 'Sent' : 'Confirmed',
         whatsappReply: isManual
           ? prev.whatsappReply || 'MANUAL_ADMIN_CONFIRMED'
           : isAutoPrepaid8Am
           ? prev.whatsappReply || 'PREPAID_AUTO_8AM'
-          : params.customerReply || 'YES',
-        whatsappReplyAt: isManual || isAutoPrepaid8Am ? prev.whatsappReplyAt : nowIso,
+          : params.customerReply || prev.whatsappReply || 'YES',
+        whatsappReplyAt: isManual || isAuto8Am ? prev.whatsappReplyAt : nowIso,
         needsManualFollowUp: false,
         manualFollowUpReason: undefined,
         isExpired: false,
@@ -6475,15 +7195,25 @@ async function startServer() {
             ? `Manually Confirmed (${resolvedSource})`
             : isAutoPrepaid8Am
             ? 'Auto-Confirmed at 8:00 AM IST (Prepaid Batch)'
+            : isAutoCod8Am
+            ? 'Auto-Confirmed at 8:00 AM IST (COD Batch)'
             : 'Customer Confirmed via WhatsApp (YES)',
           isManual
             ? `Order ${prev.id} manually confirmed via ${resolvedSource} by ${params.adminName || params.adminId || 'Admin'}.${params.note ? ` Note: ${params.note}` : ''} Moved Upcoming → Confirmed.`
             : isAutoPrepaid8Am
             ? `Verified Prepaid order ${prev.id} automatically moved Upcoming → Confirmed at daily 8:00 AM IST batch cutoff.`
+            : isAutoCod8Am
+            ? `Customer-approved COD order ${prev.id} automatically moved Upcoming → Confirmed at daily 8:00 AM IST batch cutoff.`
             : `Order ${prev.id} confirmed via WhatsApp (${params.wamid || 'YES'}). Moved Upcoming → Confirmed.`,
-          isManual ? 'admin' : isAutoPrepaid8Am ? 'system' : 'whatsapp',
-          isManual ? 'MANUAL_CONFIRMATION' : isAutoPrepaid8Am ? 'AUTO_CONFIRMATION_8AM' : 'WHATSAPP_CONFIRMED',
-          isManual ? params.adminName || params.adminId || 'Admin' : isAutoPrepaid8Am ? 'System Scheduler (IST)' : 'Customer'
+          isManual ? 'admin' : isAuto8Am ? 'system' : 'whatsapp',
+          isManual
+            ? 'MANUAL_CONFIRMATION'
+            : isAutoPrepaid8Am
+            ? 'AUTO_CONFIRMATION_8AM_PREPAID'
+            : isAutoCod8Am
+            ? 'AUTO_CONFIRMATION_8AM_COD'
+            : 'WHATSAPP_CONFIRMED',
+          isManual ? params.adminName || params.adminId || 'Admin' : isAuto8Am ? 'System Scheduler (IST)' : 'Customer'
         ),
       }));
 
@@ -6497,6 +7227,8 @@ async function startServer() {
           ? 'ORDER_CONFIRMED_MANUAL'
           : isAutoPrepaid8Am
           ? 'ORDER_CONFIRMED_PREPAID_8AM'
+          : isAutoCod8Am
+          ? 'ORDER_CONFIRMED_COD_8AM'
           : 'ORDER_CONFIRMED_WHATSAPP',
         previousStatus: prevStatusLabel === 'NEW' ? 'Upcoming' : prevStatusLabel,
         newStatus: 'Confirmed',
@@ -6510,19 +7242,20 @@ async function startServer() {
             ? `Manual confirmation via ${resolvedSource} by ${params.adminName || 'Admin'}.`
             : isAutoPrepaid8Am
             ? 'Automatic daily 8:00 AM IST batch confirmation for verified Prepaid order.'
+            : isAutoCod8Am
+            ? 'Automatic daily 8:00 AM IST batch confirmation for customer-approved COD order.'
             : 'Customer replied YES.'),
       });
 
       // Best-effort confirmation notification:
-      // - Modern 7-template mode: send approved `redmode_order_confirmed` (2 vars) once per order (never blocks confirmation if Meta is down).
-      // - Legacy mode: send 24h session text ack on WhatsApp YES only.
+      // Send approved `redmode_order_confirmed` Utility template once per order (never blocks confirmation if Meta is down).
       const waPolicyConfirm = getEffectiveWhatsAppPolicy();
       if (!waPolicyConfirm.isLegacyTemplateMode) {
         const tplRes = await dispatchLifecycleWhatsAppTemplate({
           order: confirmedOrder,
           messageType: 'order_confirmed',
         }).catch(() => ({ success: false } as any));
-        if (!tplRes?.success && !isManual && !isAutoPrepaid8Am) {
+        if (!tplRes?.success && !isManual && !isAuto8Am) {
           const customerName = confirmedOrder.customer?.name || 'Customer';
           const totalStr = Math.round(Number(confirmedOrder.total || 0)).toLocaleString('en-IN');
           await dispatchWhatsAppSessionText({
@@ -6531,7 +7264,7 @@ async function startServer() {
             textBody: `Thank you ${customerName}! Your RedMode order ${confirmedOrder.id} (Rs ${totalStr}, ${confirmedOrder.paymentMode}) is CONFIRMED. We are preparing your parcel for Delhivery dispatch and will share tracking details once handed over.`,
           }).catch(() => {});
         }
-      } else if (!isManual && !isAutoPrepaid8Am) {
+      } else if (!isManual && !isAuto8Am) {
         const customerName = confirmedOrder.customer?.name || 'Customer';
         const totalStr = Math.round(Number(confirmedOrder.total || 0)).toLocaleString('en-IN');
         await dispatchWhatsAppSessionText({
@@ -6630,6 +7363,10 @@ async function startServer() {
     order?: any;
     stockRestored: boolean;
     restoredUnits: number;
+    cancelConfirmationSent?: boolean;
+    cancelConfirmationTemplateName?: string;
+    exploreCatalogueSent?: boolean;
+    exploreCatalogueTemplateName?: string;
   }> {
     const normId = normalizeWaOrderId(params.orderId);
     if (!normId) {
@@ -6700,27 +7437,31 @@ async function startServer() {
       const resolvedCategory =
         params.cancellationCategory ||
         (isWa ? 'customer_replied_no' : is48hTimeout ? 'timeout_48h' : 'admin_cancelled');
-      const cancelReason =
-        params.reason ||
-        (isWa
-          ? 'Customer replied NO via WhatsApp'
-          : is48hTimeout
-          ? 'Auto-cancelled – No customer confirmation within 48 hours.'
-          : `Cancelled manually by ${params.adminName || 'Admin'}`);
+      const cancelReasonExact = normalizeCancellationReason(params.reason || params.customerReply);
+      const cancelReason = isWa
+        ? cancelReasonExact
+        : params.reason
+        ? params.reason
+        : is48hTimeout
+        ? 'Auto-cancelled – No customer confirmation within 48 hours.'
+        : cancelReasonExact;
 
       const cancelledOrder = updateServerOrderById(targetOrder.id, (prev) => ({
         ...prev,
         orderStatus: 'Cancelled',
         customerConfirmed: false,
+        codCustomerApproved: false,
         codVerificationStatus: 'REJECTED',
+        whatsappCancelReasonRequestedAt: undefined,
         whatsappStatus: isWa ? 'Cancelled' : is48hTimeout ? 'Expired' : prev.whatsappStatus || 'Cancelled',
-        whatsappReply: isWa ? params.customerReply || 'CANCEL' : prev.whatsappReply,
+        whatsappReply: isWa ? params.customerReply || cancelReasonExact : prev.whatsappReply,
         whatsappReplyAt: isWa ? nowIso : prev.whatsappReplyAt,
         cancellationCategory: resolvedCategory,
         cancellationSource: params.source,
         cancelledByAdminId: params.source === 'admin' ? params.adminId || 'admin' : prev.cancelledByAdminId,
         cancelledByAdminName: params.source === 'admin' ? params.adminName || 'Admin' : prev.cancelledByAdminName,
         cancellationReason: cancelReason,
+        cancellationReasonExact: cancelReasonExact,
         cancelledAt: nowIso,
         isExpired: is48hTimeout ? true : prev.isExpired,
         expiredAt: is48hTimeout ? nowIso : prev.expiredAt,
@@ -6744,7 +7485,7 @@ async function startServer() {
         activityLog: appendOrderActivity(
           prev,
           isWa
-            ? 'Order Cancelled by Customer (WhatsApp NO)'
+            ? `Order Cancelled by Customer (${cancelReasonExact})`
             : is48hTimeout
             ? 'Auto-Cancelled (48h Confirmation Timeout)'
             : `Order Cancelled by ${params.adminName || 'Admin'}`,
@@ -6772,8 +7513,13 @@ async function startServer() {
         adminId: params.source === 'admin' ? params.adminId || 'admin' : undefined,
         adminName: params.source === 'admin' ? params.adminName || 'Admin' : undefined,
         whatsappMessageId: params.wamid,
-        notes: `${cancelReason} | Stock restored: ${restoreResult.restored ? `${restoreResult.restoredUnits} unit(s)` : 'already restored/none'}.`,
+        notes: `${cancelReason} | Exact Reason: ${cancelReasonExact} | Stock restored: ${restoreResult.restored ? `${restoreResult.restoredUnits} unit(s)` : 'already restored/none'}.`,
       });
+
+      let cancelConfirmationSent = false;
+      let cancelConfirmationTemplateName: string | undefined;
+      let exploreCatalogueSent = false;
+      let exploreCatalogueTemplateName: string | undefined;
 
       if (cancelledOrder) {
         const waPolicyCancel = getEffectiveWhatsAppPolicy();
@@ -6782,13 +7528,35 @@ async function startServer() {
             order: cancelledOrder,
             messageType: 'order_cancelled',
           }).catch(() => ({ success: false } as any));
-          if (!cancelTplRes?.success && isWa) {
-            const customerName = cancelledOrder.customer?.name || 'Customer';
-            await dispatchWhatsAppSessionText({
-              order: cancelledOrder,
-              messageType: 'cancel_ack',
-              textBody: `Hello ${customerName}, your RedMode order ${cancelledOrder.id} has been CANCELLED as requested. If you paid online, any eligible refund will be processed per RedMode policy. Thank you.`,
-            }).catch(() => {});
+
+          cancelConfirmationSent = Boolean(cancelTplRes?.success);
+          cancelConfirmationTemplateName =
+            cancelTplRes?.templateName || waPolicyCancel.orderCancelledTemplateName;
+
+          // 8th Template: Explore RedMode Catalogue (Marketing)
+          // STRICT RULE:
+          // 1. Trigger ONLY AFTER Order Cancellation Confirmed succeeded (cancelConfirmationSent === true).
+          // 2. Trigger ONLY when the finalized reason is EXACTLY "Product / Design issue".
+          // 3. Non-blocking: failure NEVER blocks, delays, or rolls back cancellation.
+          // 4. If Order Cancellation Confirmed failed, do NOT send Explore RedMode Catalogue prematurely;
+          //    it is scheduled for safe retry and will trigger Explore RedMode Catalogue upon retry success.
+          if (
+            cancelConfirmationSent &&
+            isWa &&
+            waPolicyCancel.exploreCatalogueEnabled &&
+            isProductDesignIssueReason(cancelReasonExact)
+          ) {
+            try {
+              const catRes = await dispatchLifecycleWhatsAppTemplate({
+                order: cancelledOrder,
+                messageType: 'explore_catalogue',
+              });
+              exploreCatalogueSent = Boolean(catRes?.success);
+              exploreCatalogueTemplateName =
+                catRes?.templateName || waPolicyCancel.exploreCatalogueTemplateName;
+            } catch (catErr) {
+              console.warn('Non-blocking Explore RedMode Catalogue send failed:', catErr);
+            }
           }
         } else if (isWa) {
           const customerName = cancelledOrder.customer?.name || 'Customer';
@@ -6810,6 +7578,10 @@ async function startServer() {
         order: finalOrder,
         stockRestored: restoreResult.restored,
         restoredUnits: restoreResult.restoredUnits,
+        cancelConfirmationSent,
+        cancelConfirmationTemplateName,
+        exploreCatalogueSent,
+        exploreCatalogueTemplateName,
       };
     } finally {
       waCancelAtomicLock.delete(normId);
@@ -7015,80 +7787,6 @@ async function startServer() {
     };
   }
 
-  function parseWhatsAppOrderReply(msg: any): {
-    action: 'YES' | 'CANCEL' | 'CANCEL_REASON' | 'EDIT_REQUEST' | 'OTHER';
-    orderId?: string;
-    rawText: string;
-    rawPayload: string;
-    editCategory?: 'address' | 'size_color';
-  } {
-    const rawPayload = String(
-      msg?.button?.payload || msg?.interactive?.button_reply?.id || ''
-    ).trim();
-    const rawText = String(
-      msg?.button?.text || msg?.interactive?.button_reply?.title || msg?.text?.body || ''
-    ).trim();
-
-    // 1. Exact button payload with Order ID: CONFIRM_ORDER::#12345 or CANCEL_ORDER::#12345
-    const payloadMatch = rawPayload.match(/^(CONFIRM_ORDER|CANCEL_ORDER|YES|CANCEL)::\s*(.+)$/i);
-    if (payloadMatch) {
-      const cmd = payloadMatch[1].toUpperCase();
-      const orderId = payloadMatch[2].trim();
-      const action: 'YES' | 'CANCEL' =
-        cmd === 'CONFIRM_ORDER' || cmd === 'YES' ? 'YES' : 'CANCEL';
-      return { action, orderId, rawText: rawText || action, rawPayload };
-    }
-
-    // 2. Fallback: extract order ID from text if customer typed e.g. "YES #12345" or "CANCEL RM-101"
-    const upper = rawText.toUpperCase();
-    const lower = rawText.toLowerCase();
-    const textOrderMatch = rawText.match(/(#[A-Za-z0-9_-]{3,}|RM-[A-Za-z0-9_-]{3,})/i);
-    const extractedOrderId = textOrderMatch ? textOrderMatch[1].trim() : undefined;
-
-    if (upper === 'YES' || upper === 'CONFIRM' || upper.startsWith('YES ') || upper.includes('CONFIRM ORDER')) {
-      return { action: 'YES', orderId: extractedOrderId, rawText, rawPayload };
-    }
-
-    // 3. Edit-request quick replies (save order instead of cancelling!)
-    if (
-      lower.includes('update delivery address') ||
-      lower.includes('change address') ||
-      lower.includes('wrong address') ||
-      lower.includes('edit address') ||
-      lower.includes('delivery address')
-    ) {
-      return { action: 'EDIT_REQUEST', orderId: extractedOrderId, rawText, rawPayload, editCategory: 'address' };
-    }
-    if (
-      lower.includes('change size') ||
-      lower.includes('size or color') ||
-      lower.includes('wrong size') ||
-      lower.includes('size / color') ||
-      lower.includes('size/color') ||
-      lower.includes('change color')
-    ) {
-      return { action: 'EDIT_REQUEST', orderId: extractedOrderId, rawText, rawPayload, editCategory: 'size_color' };
-    }
-
-    // 4. Direct cancellation reason quick replies from `redmode_cancel_reason`
-    if (
-      lower.includes('delivery time too long') ||
-      lower.includes('ordered by mistake') ||
-      lower.includes('changed my mind') ||
-      lower.includes('other reason') ||
-      lower.includes('found cheaper') ||
-      lower.includes('no longer needed')
-    ) {
-      return { action: 'CANCEL_REASON', orderId: extractedOrderId, rawText, rawPayload };
-    }
-
-    if (upper === 'CANCEL' || upper === 'NO' || upper.startsWith('CANCEL ') || upper.includes('CANCEL ORDER')) {
-      return { action: 'CANCEL', orderId: extractedOrderId, rawText, rawPayload };
-    }
-
-    return { action: 'OTHER', orderId: extractedOrderId, rawText, rawPayload };
-  }
-
   async function processIncomingWhatsAppWebhookPayload(
     body: any,
     authMode: 'render_relay' | 'meta_direct'
@@ -7151,11 +7849,14 @@ async function startServer() {
             const canRetry =
               stName === 'failed' &&
               nextRetryCount < matchedLog.maxRetries &&
-              (matchedLog.messageType === 'order_confirmation' || matchedLog.messageType === 'reminder_23h');
+              (matchedLog.messageType === 'order_confirmation' ||
+                matchedLog.messageType === 'reminder_23h' ||
+                matchedLog.messageType === 'order_cancelled');
 
             upsertWhatsAppLog({
               ...matchedLog,
               status: nextStatus,
+              processingStatus: stName === 'failed' ? 'failed' : matchedLog.processingStatus,
               deliveredAt: stName === 'delivered' ? nowIso : matchedLog.deliveredAt,
               readAt: stName === 'read' ? nowIso : matchedLog.readAt,
               failedAt: stName === 'failed' ? nowIso : matchedLog.failedAt,
@@ -7194,7 +7895,6 @@ async function startServer() {
             }
             results.actions.push({ type: 'status', wamid, status: nextStatus, orderId: matchedLog.orderId });
           } else {
-            // Log standalone status if we didn't have a prior outbound entry
             upsertWhatsAppLog({
               id: `walog_st_${wamid.slice(-12)}`,
               wamid,
@@ -7225,10 +7925,12 @@ async function startServer() {
           }
         }
 
-        // B. Handle Incoming Customer Replies (YES / CANCEL Quick Reply Buttons or Text)
+        // B. Handle Incoming Customer Replies (Button Quick Replies, Interactive Replies, List Replies, Text)
+        //    Delegated to centralized server/whatsappAutomation.ts extraction, button mapping & 5-tier order resolver
         const messages = Array.isArray(value.messages) ? value.messages : [];
         for (const msg of messages) {
-          const wamid = String(msg?.id || '').trim();
+          const extracted = extractInboundWhatsAppMessage(msg);
+          const wamid = extracted.wamid;
           if (!wamid) continue;
 
           // Durable & in-memory idempotency guard against duplicate webhook delivery
@@ -7241,154 +7943,410 @@ async function startServer() {
 
           try {
             const nowIso = new Date().toISOString();
-            const senderDigits = String(msg?.from || '').replace(/\D/g, '');
-            const cleanSender10 = senderDigits.slice(-10);
-            const parsedReply = parseWhatsAppOrderReply(msg);
-
-            // Identify exact order: priority 1 = exact Order ID from button payload; priority 2 = latest Upcoming order for sender phone
             let allOrders = readServerOrders();
-            let targetOrder: any = null;
-            if (parsedReply.orderId) {
-              const targetNorm = normalizeWaOrderId(parsedReply.orderId);
-              targetOrder = allOrders.find((o) => normalizeWaOrderId(o?.id) === targetNorm) || null;
-              if (!targetOrder && isServerFirestoreEnabled()) {
-                const remoteOrder = await fetchOrderFromFirestore(parsedReply.orderId);
-                if (remoteOrder?.id) {
-                  allOrders = [remoteOrder, ...allOrders];
-                  writeServerOrders(allOrders);
-                  targetOrder = remoteOrder;
-                }
-              }
-            }
-            if (!targetOrder && cleanSender10.length === 10) {
-              if (allOrders.length === 0 && isServerFirestoreEnabled()) {
-                const remoteAll = await fetchAllOrdersFromFirestore();
+            const allWaLogs = readWhatsAppLogs();
+
+            // Hydrate from Firestore if needed before resolving
+            if (isServerFirestoreEnabled()) {
+              if (allOrders.length === 0) {
+                const remoteAll = await fetchAllOrdersFromFirestore().catch(() => null);
                 if (Array.isArray(remoteAll) && remoteAll.length > 0) {
                   allOrders = remoteAll;
                   writeServerOrders(allOrders);
                 }
               }
-              const matchingUpcoming = allOrders.filter((o) => {
-                const phone10 = String(o?.customer?.mobile || o?.customer?.phone || '')
-                  .replace(/\D/g, '')
-                  .slice(-10);
-                const rawSt = String(o?.orderStatus || '').toLowerCase();
-                const isUpcoming =
-                  !o?.customerConfirmed &&
-                  (rawSt === 'new' || rawSt === 'pending' || rawSt === 'cod verification' || rawSt === '');
-                return phone10 === cleanSender10 && isUpcoming;
-              });
-              // Prioritize an order currently awaiting a cancel-reason selection from this customer
-              targetOrder =
-                matchingUpcoming.find((o) => Boolean(o?.whatsappCancelReasonRequestedAt)) ||
-                matchingUpcoming[0] ||
-                null;
+              if (extracted.embeddedOrderId) {
+                const targetNorm = normalizeWaOrderId(extracted.embeddedOrderId);
+                if (!allOrders.some((o) => normalizeWaOrderId(o?.id) === targetNorm)) {
+                  const remoteOrder = await fetchOrderFromFirestore(extracted.embeddedOrderId).catch(() => null);
+                  if (remoteOrder?.id) {
+                    allOrders = [remoteOrder, ...allOrders];
+                    writeServerOrders(allOrders);
+                  }
+                }
+              }
             }
 
-            // Record inbound message permanently in processed store BEFORE side effects (atomic idempotency)
+            // 5-Tier Order Resolution:
+            //   1. messages[].context.id -> stored outbound WAMID log -> Order
+            //   2. messages[].context.id -> Order.whatsappMessageId / whatsappCancelReasonMessageId
+            //   3. Button payload embedded Order ID
+            //   4. Customer phone ONLY when strictly ONE valid pending interaction exists (never guess!)
+            //   + Always verifies sender phone ownership against order customer phone
+            let resolution = resolveOrderForInboundMessage({
+              extracted,
+              orders: allOrders,
+              outboundLogs: allWaLogs,
+            });
+
+            // If context_wamid matched a log whose order isn't in local cache yet, hydrate from Firestore & re-resolve
+            if (
+              !resolution.order &&
+              resolution.matchedOutboundLog?.orderId &&
+              isServerFirestoreEnabled()
+            ) {
+              const remoteOrder = await fetchOrderFromFirestore(resolution.matchedOutboundLog.orderId).catch(
+                () => null
+              );
+              if (remoteOrder?.id) {
+                allOrders = [remoteOrder, ...allOrders];
+                writeServerOrders(allOrders);
+                resolution = resolveOrderForInboundMessage({
+                  extracted,
+                  orders: allOrders,
+                  outboundLogs: allWaLogs,
+                });
+              }
+            }
+
+            const targetOrder = resolution.order;
+            const resolvedAction = resolveButtonAction(extracted, resolution.contextInteractionType);
+
+            // Atomically mark inbound wamid processed BEFORE side effects (prevents race/duplicate processing)
             const latestProcessed = readProcessedWhatsAppEvents();
             latestProcessed.messages[wamid] = nowIso;
             writeProcessedWhatsAppEvents(latestProcessed);
             results.processedMessages++;
 
-            // Log inbound customer reply in WhatsApp Message Logs
-            upsertWhatsAppLog({
-              id: `walog_in_${wamid.slice(-16)}`,
-              wamid,
-              orderId: targetOrder?.id || parsedReply.orderId || 'UNMATCHED',
-              customerName: targetOrder?.customer?.name || value?.contacts?.[0]?.profile?.name || 'Customer',
-              customerPhone: senderDigits,
-              messageType: 'inbound_reply',
-              direction: 'inbound',
-              status: 'received',
-              sentAt: nowIso,
-              customerReply: parsedReply.rawText || parsedReply.rawPayload,
-              replyAction: parsedReply.action,
-              retryCount: 0,
-              maxRetries: 0,
-              retryStatus: 'none',
-              payloadSummary: `Auth: ${authMode} | Payload: ${parsedReply.rawPayload || parsedReply.rawText}`,
-              updatedAt: nowIso,
-            });
+            const inboundLogId = `walog_in_${wamid.slice(-16)}`;
+            const customerDisplayName =
+              targetOrder?.customer?.name || value?.contacts?.[0]?.profile?.name || 'Customer';
+            const customerReplyDisplay = extracted.rawText || extracted.rawPayload || '(empty)';
 
-            const awaitingCancelReason = Boolean(targetOrder?.whatsappCancelReasonRequestedAt);
-            const isActionable =
-              Boolean(targetOrder) &&
-              (parsedReply.action === 'YES' ||
-                parsedReply.action === 'CANCEL' ||
-                parsedReply.action === 'EDIT_REQUEST' ||
-                parsedReply.action === 'CANCEL_REASON' ||
-                (parsedReply.action === 'OTHER' && awaitingCancelReason && Boolean(parsedReply.rawText)));
-
-            if (!targetOrder || !isActionable) {
-              results.actions.push({
-                type: 'inbound_unactioned',
+            const saveInboundLog = (extra: {
+              orderId?: string;
+              processingStatus: NonNullable<WhatsAppMessageLogRecord['processingStatus']>;
+              resultingAction: string;
+              nextTemplateSent?: string;
+              errorCode?: string;
+              errorMessage?: string;
+            }) => {
+              upsertWhatsAppLog({
+                id: inboundLogId,
                 wamid,
-                action: parsedReply.action,
-                orderId: targetOrder?.id || parsedReply.orderId || null,
+                orderId: extra.orderId || targetOrder?.id || extracted.embeddedOrderId || 'UNMATCHED',
+                customerName: customerDisplayName,
+                customerPhone: extracted.senderDigits,
+                messageType: 'inbound_reply',
+                direction: 'inbound',
+                templateCategory: 'Inbound',
+                messagePurpose: 'Customer WhatsApp Reply',
+                interactionType: 'inbound_response',
+                contextMessageId: extracted.contextMessageId || undefined,
+                resolvedActionId: resolvedAction.actionId,
+                resolutionMethod: resolution.resolutionMethod,
+                processingStatus: extra.processingStatus,
+                resultingAction: extra.resultingAction,
+                nextTemplateSent: extra.nextTemplateSent,
+                status: 'received',
+                sentAt: nowIso,
+                customerReply: customerReplyDisplay,
+                replyAction: resolvedAction.legacyAction,
+                errorCode: extra.errorCode,
+                errorMessage: extra.errorMessage,
+                retryCount: 0,
+                maxRetries: 0,
+                retryStatus: 'none',
+                payloadSummary: `Auth: ${authMode} | Method: ${resolution.resolutionMethod} | Action: ${resolvedAction.actionId}${
+                  extracted.contextMessageId ? ` | Context: ${extracted.contextMessageId}` : ''
+                } | Raw: ${extracted.rawPayload || extracted.rawText}`,
+                updatedAt: nowIso,
+              });
+            };
+
+            const markMatchedOutboundProcessed = () => {
+              if (resolution.matchedOutboundLog) {
+                const freshLogs = readWhatsAppLogs();
+                const currentOutbound = freshLogs.find((l) => l.id === resolution.matchedOutboundLog?.id);
+                if (currentOutbound) {
+                  upsertWhatsAppLog({
+                    ...currentOutbound,
+                    processingStatus: 'processed',
+                    updatedAt: nowIso,
+                  });
+                }
+              }
+            };
+
+            // Security Gate 1: Reject sender phone mismatch (customer cannot act on another customer's order)
+            if (resolution.resolutionMethod === 'customer_phone_mismatch') {
+              saveInboundLog({
+                orderId: resolution.candidateOrderIds?.[0] || 'UNMATCHED',
+                processingStatus: 'ignored_ownership',
+                resultingAction: resolution.warningReason || 'Rejected: sender phone does not match order owner.',
+              });
+              recordConfirmationAuditLog({
+                orderId: resolution.candidateOrderIds?.[0] || 'UNKNOWN',
+                eventType: 'WHATSAPP_REPLY_OWNERSHIP_REJECTED',
+                previousStatus: 'Unchanged',
+                newStatus: 'Unchanged',
+                confirmationMethod: 'WhatsApp',
+                whatsappMessageId: wamid,
+                notes: resolution.warningReason || 'Customer phone ownership mismatch.',
+              });
+              results.actions.push({
+                type: 'ownership_mismatch',
+                wamid,
+                actionId: resolvedAction.actionId,
+                candidateOrderIds: resolution.candidateOrderIds,
               });
               continue;
             }
 
+            // Security Gate 2: Reject ambiguous multi-order reply without context.id or order payload (NEVER guess!)
+            if (resolution.resolutionMethod === 'ambiguous_multiple_orders') {
+              saveInboundLog({
+                orderId: 'AMBIGUOUS',
+                processingStatus: 'ignored_ambiguous',
+                resultingAction:
+                  resolution.warningReason ||
+                  'Multiple pending orders exist without context.id or order ID; no order modified.',
+              });
+              recordConfirmationAuditLog({
+                orderId: resolution.candidateOrderIds?.[0] || 'MULTIPLE',
+                eventType: 'WHATSAPP_REPLY_AMBIGUOUS_ORDER',
+                previousStatus: 'Unchanged',
+                newStatus: 'Unchanged',
+                confirmationMethod: 'WhatsApp',
+                whatsappMessageId: wamid,
+                notes: resolution.warningReason,
+              });
+              results.actions.push({
+                type: 'ambiguous_multiple_orders',
+                wamid,
+                actionId: resolvedAction.actionId,
+                candidateOrderIds: resolution.candidateOrderIds,
+              });
+              continue;
+            }
+
+            // Gate 3: No matching order found
+            if (!targetOrder) {
+              saveInboundLog({
+                processingStatus: 'ignored_unknown',
+                resultingAction: resolution.warningReason || 'No matching order found for incoming WhatsApp reply.',
+              });
+              results.actions.push({
+                type: 'inbound_unmatched',
+                wamid,
+                actionId: resolvedAction.actionId,
+                resolutionMethod: resolution.resolutionMethod,
+              });
+              continue;
+            }
+
+            // Gate 4: Unknown button / unrecognized free text -> NEVER take destructive action
+            if (resolvedAction.actionId === 'unknown') {
+              saveInboundLog({
+                orderId: targetOrder.id,
+                processingStatus: 'ignored_unknown',
+                resultingAction: 'Ignored unrecognized message/button text; no order state modified.',
+              });
+              results.actions.push({
+                type: 'inbound_unknown_action',
+                wamid,
+                orderId: targetOrder.id,
+                rawText: extracted.rawText,
+              });
+              continue;
+            }
+
+            // Gate 5: Validate Order State (cancelled / confirmed / dispatched / completed)
             const rawOrderStatus = String(targetOrder.orderStatus || '').toLowerCase();
             const isAlreadyCancelled = rawOrderStatus.includes('cancel') || rawOrderStatus.includes('expire');
-            const isAlreadyDispatched =
+            const isAlreadyConfirmedOrFurther =
+              targetOrder.customerConfirmed === true ||
+              rawOrderStatus === 'confirmed' ||
+              rawOrderStatus === 'rtd' ||
+              rawOrderStatus.includes('ready to') ||
               rawOrderStatus.includes('transit') ||
               rawOrderStatus.includes('shipped') ||
               rawOrderStatus.includes('deliver') ||
               rawOrderStatus === 'completed';
 
-            if (parsedReply.action === 'YES') {
-              if (targetOrder.whatsappCancelReasonRequestedAt) {
-                updateServerOrderById(targetOrder.id, (prev) => ({
-                  ...prev,
-                  whatsappCancelReasonRequestedAt: undefined,
-                }));
-              }
-              const confirmRes = await confirmOrderAtomically({
+            if (isAlreadyCancelled || isAlreadyConfirmedOrFurther) {
+              const stateReason = isAlreadyCancelled ? 'already_cancelled' : 'already_confirmed_or_processed';
+              saveInboundLog({
                 orderId: targetOrder.id,
-                method: 'WhatsApp',
+                processingStatus: 'ignored_state',
+                resultingAction: `Ignored ${resolvedAction.actionId}: order is already in status "${targetOrder.orderStatus}".`,
+              });
+              results.actions.push({
+                type: 'ignored_order_state',
                 wamid,
-                customerReply: parsedReply.rawText || 'YES',
+                orderId: targetOrder.id,
+                actionId: resolvedAction.actionId,
+                currentStatus: targetOrder.orderStatus,
+                reason: stateReason,
+              });
+              continue;
+            }
+
+            // Gate 6: Validate COD Interaction Expiry (>48h confirmation deadline)
+            if (isWhatsAppInteractionExpired(targetOrder)) {
+              saveInboundLog({
+                orderId: targetOrder.id,
+                processingStatus: 'ignored_expired',
+                resultingAction: `Ignored ${resolvedAction.actionId}: COD WhatsApp interaction window (>48h) has expired.`,
+              });
+              recordConfirmationAuditLog({
+                orderId: targetOrder.id,
+                eventType: 'WHATSAPP_REPLY_EXPIRED',
+                previousStatus: String(targetOrder.orderStatus || 'Upcoming'),
+                newStatus: String(targetOrder.orderStatus || 'Upcoming'),
+                confirmationMethod: 'WhatsApp',
+                whatsappMessageId: wamid,
+                notes: `Customer tapped ${resolvedAction.actionId} after 48h confirmation deadline (${targetOrder.confirmationDeadlineAt || 'expired'}). Ignored safely.`,
+              });
+              results.actions.push({
+                type: 'ignored_expired_interaction',
+                wamid,
+                orderId: targetOrder.id,
+                actionId: resolvedAction.actionId,
+              });
+              continue;
+            }
+
+            // =====================================================================
+            // FLOW A1: Customer selected "YES — Confirm Order" (confirm_order)
+            // =====================================================================
+            if (resolvedAction.actionId === 'confirm_order') {
+              if (targetOrder.codCustomerApproved === true) {
+                saveInboundLog({
+                  orderId: targetOrder.id,
+                  processingStatus: 'ignored_duplicate',
+                  resultingAction: `Already confirmed by customer; scheduled for 8:00 AM IST batch (${targetOrder.autoConfirmScheduledAt}).`,
+                });
+                results.actions.push({
+                  type: 'yes_already_scheduled_8am',
+                  wamid,
+                  orderId: targetOrder.id,
+                  orderStatus: targetOrder.orderStatus,
+                  autoConfirmScheduledAt: targetOrder.autoConfirmScheduledAt,
+                });
+                continue;
+              }
+
+              // 8:00 AM IST cutoff: < 8 AM -> 8:00 AM same day; >= 8 AM -> 8:00 AM next day.
+              // Order stays in Upcoming ('NEW') until the 8:00 AM IST batch transition!
+              const scheduled8AmIso = computeNext8AmIstCutoffIso(nowIso);
+              const updatedCodApproved = updateServerOrderById(targetOrder.id, (prev) => ({
+                ...prev,
+                orderStatus: 'NEW',
+                customerConfirmed: false,
+                codCustomerApproved: true,
+                codCustomerApprovedAt: nowIso,
+                codVerificationStatus: 'CONFIRMED',
+                codVerifiedBy: 'WhatsApp Reply (Scheduled 8:00 AM IST)',
+                codVerifiedAt: nowIso,
+                autoConfirmScheduledAt: scheduled8AmIso,
+                whatsappCancelReasonRequestedAt: undefined,
+                whatsappStatus: 'Confirmed',
+                whatsappReply: extracted.rawText || 'YES — Confirm Order',
+                whatsappReplyAt: nowIso,
+                needsManualFollowUp: false,
+                manualFollowUpReason: undefined,
+                confirmationTask: {
+                  status: 'cod_scheduled_8am',
+                  createdAt: prev.confirmationTask?.createdAt || nowIso,
+                  updatedAt: nowIso,
+                  lastAttemptAt: nowIso,
+                  method: 'Auto-8AM-COD',
+                },
+                whatsappProcessedMessageIds: Array.from(
+                  new Set([
+                    ...(Array.isArray(prev.whatsappProcessedMessageIds) ? prev.whatsappProcessedMessageIds : []),
+                    wamid,
+                  ])
+                ),
+                activityLog: appendOrderActivity(
+                  prev,
+                  'Customer Confirmed via WhatsApp (Scheduled for 8:00 AM IST)',
+                  `Customer selected YES (${wamid}, resolved via ${resolution.resolutionMethod}). Order remains in Upcoming and is scheduled to move to Confirmed at ${scheduled8AmIso} (8:00 AM IST batch).`,
+                  'whatsapp',
+                  'COD_APPROVED_SCHEDULED_8AM',
+                  'Customer'
+                ),
+              }));
+
+              if (updatedCodApproved && isServerFirestoreEnabled()) {
+                void persistOrderToFirestore(updatedCodApproved).catch(() => {});
+              }
+
+              markMatchedOutboundProcessed();
+              saveInboundLog({
+                orderId: targetOrder.id,
+                processingStatus: 'processed',
+                resultingAction: `COD confirmed by customer; stays Upcoming and scheduled for 8:00 AM IST confirmation (${scheduled8AmIso}).`,
+                nextTemplateSent: 'Order Confirmed (scheduled at 8:00 AM IST)',
               });
 
-              if (!confirmRes.confirmed) {
+              recordConfirmationAuditLog({
+                orderId: targetOrder.id,
+                eventType: 'COD_APPROVED_SCHEDULED_8AM',
+                previousStatus: 'Upcoming',
+                newStatus: 'Upcoming',
+                confirmationMethod: 'WhatsApp',
+                whatsappMessageId: wamid,
+                notes: `Customer confirmed COD via WhatsApp (${resolution.resolutionMethod}). Scheduled for 8:00 AM IST batch confirmation at ${scheduled8AmIso}.`,
+              });
+
+              results.actions.push({
+                type: 'cod_scheduled_8am',
+                wamid,
+                orderId: targetOrder.id,
+                orderStatus: 'NEW',
+                resolutionMethod: resolution.resolutionMethod,
+                autoConfirmScheduledAt: scheduled8AmIso,
+              });
+              continue;
+            }
+
+            // =====================================================================
+            // FLOW A2: Customer selected "CANCEL — Cancel Order" (cancel_order)
+            // STRICT RULE: NEVER cancel the order on first CANCEL tap!
+            // Send "Cancellation Reason" Utility template and await reason selection.
+            // =====================================================================
+            if (resolvedAction.actionId === 'cancel_order') {
+              const waPolicyInbound = getEffectiveWhatsAppPolicy();
+              const normTargetId = normalizeWaOrderId(targetOrder.id);
+              const processedCancelState = readProcessedWhatsAppEvents();
+              const alreadyAwaitingReason =
+                Boolean(targetOrder.whatsappCancelReasonRequestedAt) ||
+                Boolean(processedCancelState.cancelReasonSent[normTargetId]);
+
+              if (alreadyAwaitingReason) {
+                saveInboundLog({
+                  orderId: targetOrder.id,
+                  processingStatus: 'ignored_duplicate',
+                  resultingAction:
+                    'Cancellation Reason prompt already sent; order remains active awaiting reason selection.',
+                });
                 results.actions.push({
-                  type: 'yes_ignored_state',
+                  type: 'cancel_already_awaiting_reason',
                   wamid,
                   orderId: targetOrder.id,
-                  currentStatus: confirmRes.order?.orderStatus || targetOrder.orderStatus,
-                  reason: confirmRes.blockedReason,
+                  orderStatus: targetOrder.orderStatus,
                 });
-              } else {
-                results.actions.push({
-                  type: 'confirmed',
-                  wamid,
-                  orderId: targetOrder.id,
-                  orderStatus: 'Confirmed',
-                  delhiverySuccess: Boolean(confirmRes.delhiverySuccess),
-                  awb: confirmRes.awb || null,
-                });
+                continue;
               }
-            } else if (parsedReply.action === 'EDIT_REQUEST') {
-              // Customer wants to change size/color or delivery address — SAVE the order instead of cancelling!
-              if (isAlreadyCancelled || isAlreadyDispatched) {
-                results.actions.push({
-                  type: 'edit_request_ignored_state',
-                  wamid,
-                  orderId: targetOrder.id,
-                  currentStatus: targetOrder.orderStatus,
-                });
-              } else {
-                const editLabel = parsedReply.rawText || 'Order update requested';
-                updateServerOrderById(targetOrder.id, (prev) => ({
+
+              const reasonPromptRes = await dispatchLifecycleWhatsAppTemplate({
+                order: targetOrder,
+                messageType: 'cancel_reason',
+              }).catch((err: any) => ({
+                success: false,
+                error: err?.message || 'Failed to send Cancellation Reason template',
+                errorCode: 'SEND_ERROR',
+              } as any));
+
+              if (reasonPromptRes?.success) {
+                const updatedAwaiting = updateServerOrderById(targetOrder.id, (prev) => ({
                   ...prev,
-                  whatsappCancelReasonRequestedAt: undefined,
-                  whatsappReply: editLabel,
+                  whatsappCancelReasonRequestedAt: nowIso,
+                  whatsappCancelReasonMessageId: reasonPromptRes.wamid || prev.whatsappCancelReasonMessageId,
+                  whatsappReply: extracted.rawText || 'CANCEL — Cancel Order',
                   whatsappReplyAt: nowIso,
-                  needsManualFollowUp: true,
-                  manualFollowUpFlaggedAt: nowIso,
-                  manualFollowUpReason: `Customer requested order edit via WhatsApp: ${editLabel}`,
                   whatsappProcessedMessageIds: Array.from(
                     new Set([
                       ...(Array.isArray(prev.whatsappProcessedMessageIds) ? prev.whatsappProcessedMessageIds : []),
@@ -7397,156 +8355,151 @@ async function startServer() {
                   ),
                   activityLog: appendOrderActivity(
                     prev,
-                    `Customer Requested Order Edit (${editLabel})`,
-                    `Order kept in Upcoming (not cancelled). Free 24h WhatsApp reply sent asking customer for updated details.`,
+                    'Cancel Reason Requested via WhatsApp',
+                    `Customer tapped CANCEL (${resolution.resolutionMethod}). Sent ${
+                      reasonPromptRes.templateName || waPolicyInbound.cancelReasonTemplateName
+                    } (WAMID: ${reasonPromptRes.wamid}); order remains active until customer selects a reason.`,
                     'whatsapp'
                   ),
                 }));
 
+                if (updatedAwaiting && isServerFirestoreEnabled()) {
+                  void persistOrderToFirestore(updatedAwaiting).catch(() => {});
+                }
+
+                markMatchedOutboundProcessed();
+                saveInboundLog({
+                  orderId: targetOrder.id,
+                  processingStatus: 'processed',
+                  resultingAction:
+                    'Sent Cancellation Reason template; order NOT cancelled yet (awaiting reason selection).',
+                  nextTemplateSent: `Cancellation Reason (${
+                    reasonPromptRes.templateName || waPolicyInbound.cancelReasonTemplateName
+                  })`,
+                });
+
                 recordConfirmationAuditLog({
                   orderId: targetOrder.id,
-                  eventType: 'ORDER_EDIT_REQUESTED_WHATSAPP',
+                  eventType: 'WHATSAPP_CANCEL_REASON_SENT',
                   previousStatus: String(targetOrder.orderStatus || 'Upcoming'),
                   newStatus: String(targetOrder.orderStatus || 'Upcoming'),
                   confirmationMethod: 'WhatsApp',
-                  whatsappMessageId: wamid,
-                  notes: `Order saved from cancellation. Customer selected "${editLabel}".`,
+                  whatsappMessageId: reasonPromptRes.wamid,
+                  notes: `Sent ${waPolicyInbound.cancelReasonTemplateName}; awaiting customer reason selection (order remains active).`,
                 });
 
-                const customerName = targetOrder.customer?.name || 'Customer';
-                const replyMsg =
-                  parsedReply.editCategory === 'address'
-                    ? `No problem ${customerName}! Your RedMode order ${targetOrder.id} has NOT been cancelled. Please reply with your updated delivery address (including pincode) and our team will update your order right away.`
-                    : `No problem ${customerName}! Your RedMode order ${targetOrder.id} has NOT been cancelled. Please reply with your preferred size or color and our team will update your order right away.`;
-
-                await dispatchWhatsAppSessionText({
-                  order: targetOrder,
-                  messageType: 'support_reply',
-                  textBody: replyMsg,
-                }).catch(() => {});
-
                 results.actions.push({
-                  type: 'edit_requested_order_saved',
+                  type: 'cancel_reason_requested',
                   wamid,
                   orderId: targetOrder.id,
                   orderStatus: targetOrder.orderStatus,
-                  editCategory: parsedReply.editCategory || 'size_color',
+                  resolutionMethod: resolution.resolutionMethod,
+                  cancelReasonWamid: reasonPromptRes.wamid,
+                  templateName: reasonPromptRes.templateName || waPolicyInbound.cancelReasonTemplateName,
+                });
+              } else {
+                // Do NOT silently cancel the order if Cancellation Reason template failed to send!
+                saveInboundLog({
+                  orderId: targetOrder.id,
+                  processingStatus: 'failed',
+                  resultingAction:
+                    'Failed to send Cancellation Reason template; order kept active for safe follow-up.',
+                  errorCode: reasonPromptRes?.errorCode || 'CANCEL_REASON_SEND_FAILED',
+                  errorMessage: reasonPromptRes?.error || 'Could not dispatch Cancellation Reason template.',
+                });
+                results.actions.push({
+                  type: 'cancel_reason_send_failed',
+                  wamid,
+                  orderId: targetOrder.id,
+                  orderStatus: targetOrder.orderStatus,
+                  error: reasonPromptRes?.error,
                 });
               }
-            } else if (parsedReply.action === 'CANCEL') {
-              const waPolicyInbound = getEffectiveWhatsAppPolicy();
-              const normTargetId = normalizeWaOrderId(targetOrder.id);
-              const processedCancelState = readProcessedWhatsAppEvents();
-              const shouldAskCancelReason =
-                waPolicyInbound.cancelReasonEnabled &&
-                !isAlreadyCancelled &&
-                !isAlreadyDispatched &&
-                !targetOrder.whatsappCancelReasonRequestedAt &&
-                !processedCancelState.cancelReasonSent[normTargetId];
+              continue;
+            }
 
-              if (shouldAskCancelReason) {
-                const reasonPromptRes = await dispatchLifecycleWhatsAppTemplate({
-                  order: targetOrder,
-                  messageType: 'cancel_reason',
-                }).catch(() => ({ success: false } as any));
+            // =====================================================================
+            // FLOW B & C: Customer selected one of the exact 7 Cancellation Reasons
+            // DIRECT CANCELLATION (NO "Are you sure", NO retention, NO "Keep My Order")
+            // =====================================================================
+            if (resolvedAction.legacyAction === 'CANCEL_REASON' && resolvedAction.cancellationReason) {
+              const awaitingCancelReason =
+                Boolean(targetOrder.whatsappCancelReasonRequestedAt) ||
+                resolution.contextInteractionType === 'cancel_reason';
 
-                if (reasonPromptRes?.success) {
-                  updateServerOrderById(targetOrder.id, (prev) => ({
-                    ...prev,
-                    whatsappCancelReasonRequestedAt: nowIso,
-                    whatsappReply: parsedReply.rawText || 'CANCEL',
-                    whatsappReplyAt: nowIso,
-                    whatsappProcessedMessageIds: Array.from(
-                      new Set([
-                        ...(Array.isArray(prev.whatsappProcessedMessageIds) ? prev.whatsappProcessedMessageIds : []),
-                        wamid,
-                      ])
-                    ),
-                    activityLog: appendOrderActivity(
-                      prev,
-                      'Cancel Reason Requested via WhatsApp',
-                      `Customer tapped Cancel. Sent ${waPolicyInbound.cancelReasonTemplateName} (WAMID: ${reasonPromptRes.wamid}) to confirm reason or offer size/address update.`,
-                      'whatsapp'
-                    ),
-                  }));
+              if (!awaitingCancelReason && extracted.messageType === 'text') {
+                saveInboundLog({
+                  orderId: targetOrder.id,
+                  processingStatus: 'ignored_state',
+                  resultingAction:
+                    'Ignored free-text reason because Cancellation Reason prompt was not requested for this order.',
+                });
+                results.actions.push({
+                  type: 'cancel_reason_not_requested',
+                  wamid,
+                  orderId: targetOrder.id,
+                  actionId: resolvedAction.actionId,
+                });
+                continue;
+              }
 
-                  recordConfirmationAuditLog({
-                    orderId: targetOrder.id,
-                    eventType: 'WHATSAPP_CANCEL_REASON_SENT',
-                    previousStatus: String(targetOrder.orderStatus || 'Upcoming'),
-                    newStatus: String(targetOrder.orderStatus || 'Upcoming'),
-                    confirmationMethod: 'WhatsApp',
-                    whatsappMessageId: reasonPromptRes.wamid,
-                    notes: `Sent ${waPolicyInbound.cancelReasonTemplateName}; awaiting customer reason before cancelling.`,
-                  });
+              const exactReason = resolvedAction.cancellationReason;
+              const cancelRes = await cancelOrderAtomically({
+                orderId: targetOrder.id,
+                source: 'whatsapp_customer',
+                wamid,
+                customerReply: extracted.rawText || exactReason,
+                reason: exactReason,
+              });
 
-                  results.actions.push({
-                    type: 'cancel_reason_requested',
-                    wamid,
-                    orderId: targetOrder.id,
-                    orderStatus: targetOrder.orderStatus,
-                    templateName: waPolicyInbound.cancelReasonTemplateName,
-                  });
-                  continue;
+              if (!cancelRes.cancelled) {
+                saveInboundLog({
+                  orderId: targetOrder.id,
+                  processingStatus: 'ignored_state',
+                  resultingAction: `Cancellation blocked: ${cancelRes.blockedReason || 'ineligible_state'}`,
+                });
+                results.actions.push({
+                  type: 'cancel_ignored_state',
+                  wamid,
+                  orderId: targetOrder.id,
+                  currentStatus: cancelRes.order?.orderStatus || targetOrder.orderStatus,
+                  reason: cancelRes.blockedReason,
+                });
+              } else {
+                markMatchedOutboundProcessed();
+                const sentChain: string[] = [];
+                if (cancelRes.cancelConfirmationSent) {
+                  sentChain.push(
+                    `Order Cancellation Confirmed (${cancelRes.cancelConfirmationTemplateName || 'redmode_order_cancelled'})`
+                  );
+                } else {
+                  sentChain.push('Order Cancellation Confirmed (failed — retry scheduled)');
                 }
-              }
+                if (cancelRes.exploreCatalogueSent) {
+                  sentChain.push(
+                    `Explore RedMode Catalogue (${cancelRes.exploreCatalogueTemplateName || 'redmode_explore_catalogue'})`
+                  );
+                }
 
-              // Either cancel-reason step is disabled, already asked once, or prompt send failed → proceed to atomic cancellation
-              const cancelRes = await cancelOrderAtomically({
-                orderId: targetOrder.id,
-                source: 'whatsapp_customer',
-                wamid,
-                customerReply: parsedReply.rawText || 'CANCEL',
-              });
-
-              if (!cancelRes.cancelled) {
-                results.actions.push({
-                  type: 'cancel_ignored_state',
-                  wamid,
+                saveInboundLog({
                   orderId: targetOrder.id,
-                  currentStatus: cancelRes.order?.orderStatus || targetOrder.orderStatus,
-                  reason: cancelRes.blockedReason,
+                  processingStatus: 'processed',
+                  resultingAction: `Order cancelled directly (${exactReason}); stock restored (${cancelRes.restoredUnits || 0} unit(s)).`,
+                  nextTemplateSent: sentChain.join(' → '),
                 });
-              } else {
+
                 results.actions.push({
                   type: 'cancelled',
                   wamid,
                   orderId: targetOrder.id,
                   orderStatus: 'Cancelled',
+                  resolutionMethod: resolution.resolutionMethod,
+                  actionId: resolvedAction.actionId,
+                  reason: exactReason,
                   stockRestored: cancelRes.stockRestored,
                   restoredUnits: cancelRes.restoredUnits,
-                });
-              }
-            } else if (
-              parsedReply.action === 'CANCEL_REASON' ||
-              (parsedReply.action === 'OTHER' && awaitingCancelReason)
-            ) {
-              const reasonText = parsedReply.rawText || 'Customer confirmed cancellation';
-              const cancelRes = await cancelOrderAtomically({
-                orderId: targetOrder.id,
-                source: 'whatsapp_customer',
-                wamid,
-                customerReply: reasonText,
-                reason: `Customer cancelled via WhatsApp: ${reasonText}`,
-              });
-
-              if (!cancelRes.cancelled) {
-                results.actions.push({
-                  type: 'cancel_ignored_state',
-                  wamid,
-                  orderId: targetOrder.id,
-                  currentStatus: cancelRes.order?.orderStatus || targetOrder.orderStatus,
-                  reason: cancelRes.blockedReason,
-                });
-              } else {
-                results.actions.push({
-                  type: 'cancelled',
-                  wamid,
-                  orderId: targetOrder.id,
-                  orderStatus: 'Cancelled',
-                  reason: reasonText,
-                  stockRestored: cancelRes.stockRestored,
-                  restoredUnits: cancelRes.restoredUnits,
+                  cancelConfirmationSent: cancelRes.cancelConfirmationSent,
+                  exploreCatalogueSent: cancelRes.exploreCatalogueSent,
                 });
               }
             }
@@ -7561,11 +8514,13 @@ async function startServer() {
   }
 
   /**
-   * Real Background Scheduler Tick:
-   * 1. Dispatches due 10 AM - 9 PM scheduled confirmations
+   * Real Background Scheduler Tick (runs independently of frontend/browser traffic via timer + Cloud Scheduler cron):
+   * 0A. Daily 8:00 AM IST (Asia/Kolkata) batch confirmation for verified Prepaid & customer-approved COD (YES) orders
+   * 0B. 48-hour unconfirmed COD auto-cancel with atomic stock restore
+   * 1. Immediately flushes any legacy queued confirmations (10 AM-9 PM restriction removed)
    * 2. Safely retries failed outbound WhatsApp template sends whose backoff elapsed
-   * 3. Sends ONE 23-hour reminder for unconfirmed Upcoming orders (atomic idempotency guard)
-   * 4. Flags needsManualFollowUp = true after follow-up period without ever auto-shipping
+   * 3. Sends ONE 23-hour reminder (`redmode_order_reminder_23h`) measured from order creation timestamp if customer has NOT selected YES or CANCEL
+   * 4. Flags needsManualFollowUp = true once at 26 hours without auto-cancelling or sending extra messages
    */
   async function runWhatsAppAutomationTick(options?: { nowMs?: number; ignoreWindowForTest?: boolean }) {
     if (waSchedulerTickRunning) {
@@ -7575,6 +8530,7 @@ async function startServer() {
     const summary = {
       ranAt: new Date(options?.nowMs || Date.now()).toISOString(),
       prepaidAutoConfirmed: 0,
+      codAutoConfirmed8Am: 0,
       codAutoCancelled48h: 0,
       scheduledDispatched: 0,
       retriesAttempted: 0,
@@ -7588,24 +8544,35 @@ async function startServer() {
       const nowDate = new Date(nowMs);
       const nowIso = nowDate.toISOString();
       const policy = getEffectiveWhatsAppPolicy();
-      const windowStatus = options?.ignoreWindowForTest
-        ? { withinWindow: true, istHour: 12, istMinute: 0 }
-        : evaluateIstSendingWindow(nowDate, policy.sendingWindowStartHour, policy.sendingWindowEndHour);
 
-      // Hydrate from Firestore if local cache is empty (handles Cloud Run overnight cold starts seamlessly)
+      // Hydrate orders + processed WhatsApp state from Firestore if local cache is empty (Cloud Run cold starts)
       if (isServerFirestoreEnabled() && readServerOrders().length === 0) {
-        const remoteOrders = await fetchAllOrdersFromFirestore().catch(() => null);
-        if (Array.isArray(remoteOrders) && remoteOrders.length > 0) {
-          writeServerOrders(remoteOrders);
+        const hydrated = await hydrateAllFromFirestore().catch(() => null);
+        if (hydrated?.connected) {
+          if (Array.isArray(hydrated.orders) && hydrated.orders.length > 0) {
+            writeServerOrders(hydrated.orders);
+          }
+          if (hydrated.whatsappProcessed) {
+            try {
+              writeJsonAtomic(whatsappProcessedDbPath, hydrated.whatsappProcessed);
+            } catch {}
+          }
+          if (Array.isArray(hydrated.whatsappLogs) && hydrated.whatsappLogs.length > 0) {
+            try {
+              writeJsonAtomic(whatsappLogsDbPath, hydrated.whatsappLogs.slice(0, 1000));
+            } catch {}
+          }
         }
       }
 
       // =========================================================================
       // STEP 0A (ALWAYS RUNS — 100% INDEPENDENT OF META WHATSAPP API):
-      // Daily 8:00 AM IST Batch Auto-Confirm for Prepaid (PPD) Upcoming Orders
-      //   - Placed before 8:00 AM IST -> auto-confirms SAME DAY at 8:00 AM IST
-      //   - Placed at/after 8:00 AM IST -> auto-confirms NEXT DAY at 8:00 AM IST
-      //   - Moves Upcoming -> Confirmed (NEVER RTD) & auto-creates Delhivery AWB
+      // Daily 8:00 AM IST Batch Auto-Confirm for:
+      //   1. Server-verified Paid Prepaid orders
+      //   2. Customer-approved COD orders (WhatsApp YES)
+      //   - Approved/Paid before 8:00 AM IST -> moves to Confirmed SAME DAY at 8:00 AM IST
+      //   - Approved/Paid at/after 8:00 AM IST -> stays in Upcoming and moves NEXT DAY at 8:00 AM IST
+      //   - Moves Upcoming -> Confirmed (NEVER RTD) & sends redmode_order_confirmed
       // =========================================================================
       const initialOrdersSnapshot = readServerOrders();
       for (const order of initialOrdersSnapshot) {
@@ -7624,7 +8591,7 @@ async function startServer() {
           if (!isPaymentVerifiedPaid) {
             continue;
           }
-          const cutoffIso = order.autoConfirmScheduledAt || computeNextPrepaid8AmCutoffIso(order.createdAt);
+          const cutoffIso = order.autoConfirmScheduledAt || computeNext8AmIstCutoffIso(order.paymentVerifiedAt || order.createdAt);
           const cutoffMs = new Date(cutoffIso).getTime();
           if (Number.isFinite(cutoffMs) && cutoffMs <= nowMs) {
             const confRes = await confirmOrderAtomically({
@@ -7643,9 +8610,33 @@ async function startServer() {
           continue;
         }
 
+        // Customer-approved COD order waiting for its scheduled 8:00 AM IST batch confirmation
+        if (order.codCustomerApproved === true) {
+          const cutoffIso =
+            order.autoConfirmScheduledAt ||
+            computeNext8AmIstCutoffIso(order.codCustomerApprovedAt || order.whatsappReplyAt || order.createdAt);
+          const cutoffMs = new Date(cutoffIso).getTime();
+          if (Number.isFinite(cutoffMs) && cutoffMs <= nowMs) {
+            const confRes = await confirmOrderAtomically({
+              orderId: order.id,
+              method: 'Auto-8AM-COD',
+              confirmationSource: 'Auto 8 AM COD (WhatsApp YES)',
+              note: 'Automatic daily 8:00 AM IST batch confirmation for customer-approved COD order.',
+            }).catch((err: any) => {
+              summary.errors.push(`COD 8AM auto-confirm error (${order.id}): ${err?.message || 'unknown'}`);
+              return null;
+            });
+            if (confRes?.confirmed) {
+              summary.codAutoConfirmed8Am++;
+            }
+          }
+          // NEVER subject an already customer-approved COD order to the 48-hour auto-cancel timeout!
+          continue;
+        }
+
         // =========================================================================
         // STEP 0B (ALWAYS RUNS — 100% INDEPENDENT OF META WHATSAPP API):
-        // 48-Hour Unconfirmed COD Auto-Cancel (Strictly COD Only — NEVER Prepaid!)
+        // 48-Hour Unconfirmed COD Auto-Cancel (Strictly Unapproved COD Only — NEVER Prepaid or Approved COD!)
         //   - Restores reserved inventory atomically once & persists to Firestore
         // =========================================================================
         const deadlineMs = order.confirmationDeadlineAt
@@ -7669,13 +8660,15 @@ async function startServer() {
         }
       }
 
-      // 1. Dispatch scheduled confirmations once inside 10 AM - 9 PM IST window (only when Automation is ON)
+      // 1. Flush any legacy scheduled confirmations immediately (24/7 immediate policy — no 10 AM delay)
       const allOrders = readServerOrders();
       if (policy.enabled && policy.orderConfirmationEnabled) {
         for (const order of allOrders) {
           const rawSt = String(order?.orderStatus || '').toLowerCase();
           const isUpcoming =
             !order?.customerConfirmed &&
+            !order?.codCustomerApproved &&
+            !order?.whatsappCancelReasonRequestedAt &&
             !order?.isExpired &&
             (rawSt === 'new' || rawSt === 'pending' || rawSt === 'cod verification' || rawSt === '');
           if (!isUpcoming) continue;
@@ -7683,12 +8676,7 @@ async function startServer() {
           // Never blindly resend old orders created while automation was OFF
           if (order.confirmationTask?.status === 'automation_off') continue;
 
-          if (
-            order.scheduledConfirmationTime &&
-            !order.confirmationSentAt &&
-            new Date(order.scheduledConfirmationTime).getTime() <= nowMs &&
-            (!policy.respectSendingWindow || windowStatus.withinWindow)
-          ) {
+          if (order.scheduledConfirmationTime && !order.confirmationSentAt) {
             const res = await triggerOrderConfirmationWhatsApp(order, {
               forceNowOverride: true,
               nowDate,
@@ -7698,7 +8686,7 @@ async function startServer() {
         }
       }
 
-      // 2. Retry failed outbound WhatsApp messages safely (only when Automation is ON; never retries confirmed/cancelled)
+      // 2. Retry failed outbound WhatsApp messages safely (only when Automation is ON; never retries responded/confirmed/cancelled)
       const allLogs = readWhatsAppLogs();
       if (policy.enabled) {
         for (const log of allLogs) {
@@ -7708,66 +8696,106 @@ async function startServer() {
             log.retryStatus === 'scheduled' &&
             log.retryCount < log.maxRetries &&
             log.nextRetryAt &&
-            new Date(log.nextRetryAt).getTime() <= nowMs &&
-            (log.messageType === 'order_confirmation' || log.messageType === 'reminder_23h')
+            new Date(log.nextRetryAt).getTime() <= nowMs
           ) {
-            const linkedOrder = readServerOrders().find(
-              (o) => normalizeWaOrderId(o?.id) === normalizeWaOrderId(log.orderId)
-            );
-            if (
-              !linkedOrder ||
-              linkedOrder.customerConfirmed ||
-              String(linkedOrder.orderStatus || '').toLowerCase().includes('cancel')
-            ) {
-              upsertWhatsAppLog({ ...log, retryStatus: 'none', nextRetryAt: undefined });
-              continue;
-            }
-            summary.retriesAttempted++;
-            const retryRes = await dispatchWhatsAppUtilityTemplate({
-              order: linkedOrder,
-              messageType: log.messageType,
-              existingLogId: log.id,
-              retryCount: log.retryCount,
-            });
-            if (retryRes.success && retryRes.wamid) {
-              updateServerOrderById(linkedOrder.id, (prev) => ({
-                ...prev,
-                whatsappStatus: 'Sent',
-                whatsappDeliveryStatus: 'sent',
-                whatsappError: undefined,
-                needsManualFollowUp: false,
-                manualFollowUpReason: undefined,
-                confirmationTask: {
-                  status: 'sent',
-                  createdAt: prev.confirmationTask?.createdAt || nowIso,
-                  updatedAt: nowIso,
-                  lastAttemptAt: nowIso,
-                  method: 'WhatsApp',
-                },
-                ...(log.messageType === 'order_confirmation'
-                  ? {
-                      whatsappMessageId: retryRes.wamid,
-                      confirmationSentAt: prev.confirmationSentAt || nowIso,
-                      whatsappSentAt: nowIso,
-                    }
-                  : {
-                      whatsappReminderMessageId: retryRes.wamid,
-                      reminder23hSent: true,
-                      reminder23hSentAt: nowIso,
-                    }),
-              }));
+            if (log.messageType === 'order_confirmation' || log.messageType === 'reminder_23h') {
+              const linkedOrder = readServerOrders().find(
+                (o) => normalizeWaOrderId(o?.id) === normalizeWaOrderId(log.orderId)
+              );
+              const linkedResponded = Boolean(
+                linkedOrder?.customerConfirmed ||
+                  linkedOrder?.codCustomerApproved ||
+                  linkedOrder?.whatsappCancelReasonRequestedAt ||
+                  linkedOrder?.whatsappReplyAt ||
+                  linkedOrder?.isExpired ||
+                  String(linkedOrder?.orderStatus || '').toLowerCase().includes('cancel')
+              );
+              if (!linkedOrder || linkedResponded) {
+                upsertWhatsAppLog({ ...log, retryStatus: 'none', nextRetryAt: undefined });
+                continue;
+              }
+              summary.retriesAttempted++;
+              const retryRes = await dispatchWhatsAppUtilityTemplate({
+                order: linkedOrder,
+                messageType: log.messageType,
+                existingLogId: log.id,
+                retryCount: log.retryCount,
+              });
+              if (retryRes.success && retryRes.wamid) {
+                updateServerOrderById(linkedOrder.id, (prev) => ({
+                  ...prev,
+                  whatsappStatus: 'Sent',
+                  whatsappDeliveryStatus: 'sent',
+                  whatsappError: undefined,
+                  ...(log.messageType === 'order_confirmation'
+                    ? {
+                        needsManualFollowUp: false,
+                        manualFollowUpReason: undefined,
+                        confirmationTask: {
+                          status: 'sent',
+                          createdAt: prev.confirmationTask?.createdAt || nowIso,
+                          updatedAt: nowIso,
+                          lastAttemptAt: nowIso,
+                          method: 'WhatsApp',
+                        },
+                        whatsappMessageId: retryRes.wamid,
+                        confirmationSentAt: prev.confirmationSentAt || nowIso,
+                        whatsappSentAt: nowIso,
+                      }
+                    : {
+                        whatsappReminderMessageId: retryRes.wamid,
+                        reminder23hSent: true,
+                        reminder23hStatus: 'sent',
+                        reminder23hSentAt: nowIso,
+                      }),
+                }));
+                if (log.messageType === 'reminder_23h') {
+                  summary.remindersSent++;
+                }
+              }
+            } else if (log.messageType === 'order_cancelled') {
+              const linkedOrder = readServerOrders().find(
+                (o) => normalizeWaOrderId(o?.id) === normalizeWaOrderId(log.orderId)
+              );
+              if (!linkedOrder || !String(linkedOrder.orderStatus || '').toLowerCase().includes('cancel')) {
+                upsertWhatsAppLog({ ...log, retryStatus: 'none', nextRetryAt: undefined });
+                continue;
+              }
+              summary.retriesAttempted++;
+              const retryRes = await dispatchLifecycleWhatsAppTemplate({
+                order: linkedOrder,
+                messageType: 'order_cancelled',
+                existingLogId: log.id,
+                retryCount: log.retryCount,
+              });
+              // Only AFTER Order Cancellation Confirmed retry succeeds, trigger Explore RedMode Catalogue if eligible
+              if (
+                retryRes.success &&
+                policy.exploreCatalogueEnabled &&
+                linkedOrder.cancellationSource === 'whatsapp_customer' &&
+                isProductDesignIssueReason(linkedOrder.cancellationReasonExact || linkedOrder.cancellationReason)
+              ) {
+                await dispatchLifecycleWhatsAppTemplate({
+                  order: linkedOrder,
+                  messageType: 'explore_catalogue',
+                }).catch((catErr) => {
+                  console.warn('Non-blocking Explore RedMode Catalogue send failed after retry:', catErr);
+                });
+              }
             }
           }
         }
       }
 
-      // 3 & 4. 23-Hour Reminder (COD only, atomic once-only) & Manual Follow-Up Flagging (COD only)
+      // 3 & 4. 23-Hour Reminder (`redmode_order_reminder_23h`) & 26-Hour Manual Follow-Up Flag (Unanswered COD only)
+      //        Timer strictly starts from the successful order creation timestamp (`order.createdAt`).
       const latestOrders = readServerOrders();
       for (const order of latestOrders) {
         const normId = normalizeWaOrderId(order?.id);
         const rawSt = String(order?.orderStatus || '').toLowerCase();
         const isUpcoming =
           !order?.customerConfirmed &&
+          !order?.codCustomerApproved &&
           !order?.isExpired &&
           (rawSt === 'new' || rawSt === 'pending' || rawSt === 'cod verification' || rawSt === '');
         if (!isUpcoming) continue;
@@ -7775,26 +8803,43 @@ async function startServer() {
         const isPrepaidOrder = String(order?.paymentMode || '').toUpperCase() === 'PREPAID';
         if (isPrepaidOrder) continue; // Prepaid auto-confirms at 8:00 AM IST — never send COD YES/NO reminders
 
-        const referenceIso = order.confirmationSentAt || order.whatsappSentAt || order.createdAt;
-        if (!referenceIso) continue;
-        const elapsedHours = (nowMs - new Date(referenceIso).getTime()) / (1000 * 60 * 60);
+        // If customer has already selected YES or CANCEL (even if awaiting cancel reason), do NOT send 23h reminder or 26h flag
+        const customerAlreadyResponded = Boolean(
+          order.customerConfirmed ||
+            order.codCustomerApproved ||
+            order.whatsappCancelReasonRequestedAt ||
+            order.whatsappReplyAt ||
+            String(order.whatsappStatus || '').toLowerCase() === 'confirmed'
+        );
+        if (customerAlreadyResponded) continue;
 
-        // 3. 23-Hour Gentle Reminder (one-time atomic idempotency guard)
+        const orderCreatedIso = order.createdAt || order.confirmationSentAt;
+        if (!orderCreatedIso) continue;
+        const createdMs = new Date(orderCreatedIso).getTime();
+        if (!Number.isFinite(createdMs)) continue;
+        const elapsedHoursFromCreation = (nowMs - createdMs) / (1000 * 60 * 60);
+
+        // 3. 23-Hour Reminder (one-time atomic idempotency guard; measured from order creation timestamp)
         const processed = readProcessedWhatsAppEvents();
-        const alreadyReminded = Boolean(order.reminder23hSent || processed.remindersSent[normId]);
+        const alreadyRemindedOrAttempted = Boolean(
+          order.reminder23hSent ||
+            order.reminder23hStatus === 'sent' ||
+            order.reminder23hAttemptedAt ||
+            processed.remindersSent[normId]
+        );
 
         if (
           policy.enabled &&
           policy.reminder23hEnabled &&
-          !alreadyReminded &&
+          !alreadyRemindedOrAttempted &&
           !waReminderInFlight.has(normId) &&
-          elapsedHours >= policy.reminderDelayHours &&
-          order.confirmationSentAt
+          elapsedHoursFromCreation >= policy.reminderDelayHours
         ) {
           waReminderInFlight.add(normId);
           try {
             const freshProcessed = readProcessedWhatsAppEvents();
             if (!freshProcessed.remindersSent[normId]) {
+              // Claim idempotency lock BEFORE calling external Meta API so concurrent ticks can never send duplicates
               freshProcessed.remindersSent[normId] = nowIso;
               writeProcessedWhatsAppEvents(freshProcessed);
 
@@ -7805,48 +8850,84 @@ async function startServer() {
 
               updateServerOrderById(order.id, (prev) => ({
                 ...prev,
-                reminder23hSent: true,
-                reminder23hSentAt: nowIso,
+                reminder23hSent: Boolean(remRes.success),
+                reminder23hStatus: remRes.success ? 'sent' : 'failed',
+                reminder23hAttemptedAt: nowIso,
+                reminder23hSentAt: remRes.success ? nowIso : prev.reminder23hSentAt,
                 whatsappReminderMessageId: remRes.wamid || prev.whatsappReminderMessageId,
-                whatsappDeliveryStatus: remRes.success ? 'sent' : 'failed',
+                whatsappDeliveryStatus: remRes.success ? 'sent' : prev.whatsappDeliveryStatus,
                 whatsappError: remRes.success ? undefined : remRes.error,
                 activityLog: appendOrderActivity(
                   prev,
                   remRes.success ? '23-Hour Reminder Sent via WhatsApp' : '23-Hour Reminder Failed (Retry Scheduled)',
                   remRes.success
-                    ? `Gentle 23h reminder (${policy.reminderTemplateName}) sent with YES/CANCEL buttons (WAMID: ${remRes.wamid}).`
-                    : `23h reminder attempt failed: ${remRes.error || 'Unknown error'}.`,
+                    ? `23-hour reminder (${policy.reminderTemplateName}) sent with YES/CANCEL actions (WAMID: ${remRes.wamid}).`
+                    : `23-hour reminder (${policy.reminderTemplateName}) failed: ${remRes.error || 'Unknown error'}.`,
                   'whatsapp'
                 ),
               }));
-              summary.remindersSent++;
+
+              recordConfirmationAuditLog({
+                orderId: order.id,
+                eventType: remRes.success ? 'WHATSAPP_REMINDER_23H_SENT' : 'WHATSAPP_REMINDER_23H_FAILED',
+                previousStatus: 'Upcoming',
+                newStatus: 'Upcoming',
+                confirmationMethod: 'WhatsApp',
+                whatsappMessageId: remRes.wamid,
+                errorDetails: remRes.success ? undefined : remRes.error,
+                notes: remRes.success
+                  ? `23-hour reminder (${policy.reminderTemplateName}) sent after ${elapsedHoursFromCreation.toFixed(1)}h from order placement.`
+                  : `23-hour reminder (${policy.reminderTemplateName}) attempt failed: ${remRes.error || 'Unknown error'}.`,
+              });
+
+              if (remRes.success) {
+                summary.remindersSent++;
+              }
             }
           } finally {
             waReminderInFlight.delete(normId);
           }
-          continue;
         }
 
-        // 4. Still no response after follow-up period -> Flag needsManualFollowUp = true (NEVER auto-ship; auto-cancels at 48h!)
+        // 4. 26-Hour Manual Follow-Up Flag (once only, never auto-cancels at 26h, sends NO extra message at 26h)
         const refreshedOrder = readServerOrders().find((o) => normalizeWaOrderId(o?.id) === normId) || order;
-        if (
-          refreshedOrder.reminder23hSent &&
+        const stillUnanswered =
           !refreshedOrder.customerConfirmed &&
+          !refreshedOrder.codCustomerApproved &&
+          !refreshedOrder.whatsappCancelReasonRequestedAt &&
+          !refreshedOrder.whatsappReplyAt &&
+          !refreshedOrder.isExpired &&
+          !String(refreshedOrder.orderStatus || '').toLowerCase().includes('cancel');
+
+        if (
+          stillUnanswered &&
           !refreshedOrder.needsManualFollowUp &&
-          elapsedHours >= policy.manualFollowUpHours
+          !refreshedOrder.manualFollowUpFlaggedAt &&
+          elapsedHoursFromCreation >= policy.manualFollowUpHours
         ) {
           updateServerOrderById(refreshedOrder.id, (prev) => ({
             ...prev,
             needsManualFollowUp: true,
             manualFollowUpFlaggedAt: nowIso,
+            manualFollowUpReason:
+              prev.manualFollowUpReason ||
+              `No customer response within ${policy.manualFollowUpHours} hours of order placement.`,
             whatsappStatus: 'No Reply',
             activityLog: appendOrderActivity(
               prev,
-              'Flagged for Manual Follow-Up',
-              `No customer reply after ${Math.round(elapsedHours)}h (including 23h reminder). Flagged for manual admin follow-up; auto-cancels at 48h if still unconfirmed.`,
+              'Flagged for Manual Follow-Up (26h)',
+              `No customer response within ${Math.round(elapsedHoursFromCreation)} hours of order placement. Flagged once for admin manual follow-up (order not auto-cancelled at 26h).`,
               'system'
             ),
           }));
+          recordConfirmationAuditLog({
+            orderId: refreshedOrder.id,
+            eventType: 'MANUAL_FOLLOWUP_FLAGGED_26H',
+            previousStatus: 'Upcoming',
+            newStatus: 'Upcoming',
+            confirmationMethod: 'System',
+            notes: `Flagged for manual follow-up after ${elapsedHoursFromCreation.toFixed(1)}h without customer response.`,
+          });
           summary.manualFollowUpFlagged++;
         }
       }
@@ -8107,11 +9188,20 @@ async function startServer() {
       });
     }
 
-    const lifecycle = await runWhatsAppAutomationTick();
-    const tracking = await runCourierTrackingSyncTick();
+    const cronNowMs =
+      process.env.ALLOW_LOCAL_TEST_ENDPOINTS === 'true' && req.body?.simulatedNowMs
+        ? Number(req.body.simulatedNowMs)
+        : Date.now();
+    const lifecycle = await runWhatsAppAutomationTick({
+      nowMs: Number.isFinite(cronNowMs) ? cronNowMs : Date.now(),
+    });
+    const tracking =
+      req.body?.skipTracking === true && process.env.ALLOW_LOCAL_TEST_ENDPOINTS === 'true'
+        ? { skipped: true }
+        : await runCourierTrackingSyncTick();
     return res.json({
       success: true,
-      ranAt: new Date().toISOString(),
+      ranAt: new Date(Number.isFinite(cronNowMs) ? cronNowMs : Date.now()).toISOString(),
       timezone: 'Asia/Kolkata',
       lifecycle,
       tracking,
@@ -9094,6 +10184,29 @@ async function startServer() {
 
     if (updated && isServerFirestoreEnabled()) {
       await persistOrderToFirestore(updated).catch(() => {});
+    }
+
+    // Trigger Order Shipped WhatsApp Utility template ONCE on actual courier handover (RTD -> In Transit)
+    if (
+      updated &&
+      validDispatch === 'Handed Over' &&
+      String(updated.orderStatus || '').toLowerCase() === 'in transit'
+    ) {
+      const waPolicy = getEffectiveWhatsAppPolicy();
+      const genuineAwb = String(updated.awb_number || updated.shipmozo?.awb || '').trim();
+      if (
+        genuineAwb &&
+        !isPlaceholderAwbValue(genuineAwb, updated.awbSource) &&
+        !waPolicy.isLegacyTemplateMode &&
+        waPolicy.orderDispatchTrackingEnabled
+      ) {
+        await dispatchLifecycleWhatsAppTemplate({
+          order: updated,
+          messageType: 'order_shipped',
+          awb: genuineAwb,
+          courierName: updated.courier_name || updated.shipmozo?.courier || 'Delhivery',
+        }).catch(() => {});
+      }
     }
 
     return res.json({
@@ -10199,6 +11312,248 @@ async function startServer() {
     });
   });
 
+  // Separate, OTP-Verified Super Admin Password Recovery (Strictly Bound to Registered Super Admin Mobile)
+  interface AdminPasswordResetChallenge {
+    challengeId: string;
+    targetAccountId: string;
+    targetMobile: string;
+    codeHash: string;
+    expiresAt: number;
+    attempts: number;
+    consumed: boolean;
+  }
+  const adminPasswordResetChallenges = new Map<string, AdminPasswordResetChallenge>();
+  const adminResetRequestRateMap: Record<string, { count: number; resetAt: number }> = {};
+  const adminResetConfirmRateMap: Record<string, { count: number; resetAt: number }> = {};
+  let adminResetLastRequestedAt = 0;
+
+  app.post('/api/admin/password-reset/request-otp', async (req: Request, res: Response) => {
+    if (!verifyCsrfOriginOrHeader(req)) {
+      return res.status(403).json({ success: false, message: 'Cross-site recovery request rejected.' });
+    }
+    const clientIp = getClientIp(req);
+    const now = Date.now();
+    const ipRec = adminResetRequestRateMap[`ip:${clientIp}`];
+    if (ipRec && now < ipRec.resetAt && ipRec.count >= 3) {
+      const waitMin = Math.max(1, Math.ceil((ipRec.resetAt - now) / 60000));
+      return res.status(429).json({
+        success: false,
+        message: `Too many recovery OTP requests. Please wait ${waitMin} minute(s) and try again.`,
+      });
+    }
+    if (now - adminResetLastRequestedAt < 60 * 1000) {
+      const waitSec = Math.max(1, Math.ceil((60 * 1000 - (now - adminResetLastRequestedAt)) / 1000));
+      return res.status(429).json({
+        success: false,
+        message: `Please wait ${waitSec} seconds before requesting another admin recovery OTP.`,
+      });
+    }
+
+    await ensureAdminAuthHydrated();
+
+    if ((process.env.ADMIN_MASTER_PASSWORD || '').trim()) {
+      return res.status(400).json({
+        success: false,
+        message: 'Super Admin password is managed via the ADMIN_MASTER_PASSWORD server secret. Rotate it in Cloud Run secrets.',
+      });
+    }
+
+    const identifier = String(req.body?.identifier || req.body?.username || '').trim().toLowerCase();
+    const cleanIdentifierDigits = identifier.replace(/\D/g, '');
+    const registeredMobileDigits = serverAdminAuthStore.superAdminMobile.replace(/\D/g, '').slice(-10);
+    const masterUsername = (process.env.ADMIN_MASTER_USERNAME || 'admin').trim().toLowerCase();
+
+    const matchesSuperAdmin =
+      identifier === masterUsername ||
+      identifier === 'admin' ||
+      identifier === 'aamir' ||
+      identifier === serverAdminAuthStore.superAdminEmail.toLowerCase() ||
+      (cleanIdentifierDigits.length >= 10 && cleanIdentifierDigits.slice(-10) === registeredMobileDigits);
+
+    recordRateAttempt(adminResetRequestRateMap, `ip:${clientIp}`, now);
+
+    if (!matchesSuperAdmin) {
+      return res.status(400).json({
+        success: false,
+        message: 'Enter the authorized Super Admin username or registered email to request a recovery code.',
+      });
+    }
+
+    const serverCfg = readServerIntegrations();
+    if (serverCfg.smsSettings) {
+      dynamicSmsConfig = serverCfg.smsSettings;
+    }
+
+    const expiryMinutes = 10;
+    const challengeId = crypto.randomBytes(16).toString('hex');
+    const expiresAt = now + expiryMinutes * 60 * 1000;
+    let generatedOtp = crypto.randomInt(100000, 1000000).toString();
+
+    let deliverySuccess = false;
+    let deliveredVia = '';
+    const hasExplicitGateways = Array.isArray(dynamicSmsConfig?.gateways);
+
+    const tryWhatsApp = async () => {
+      const waGw = dynamicSmsConfig?.gateways?.find((g: any) => g.provider === 'meta_whatsapp');
+      if (waGw && waGw.enabled === false) return false;
+      try {
+        const result = await dispatchMetaWhatsAppOtp(registeredMobileDigits, generatedOtp, expiryMinutes, waGw);
+        if (result.ok) {
+          deliverySuccess = true;
+          deliveredVia = 'whatsapp';
+          return true;
+        }
+      } catch {}
+      return false;
+    };
+
+    const tryTwoFactorAdmin = async () => {
+      const tfGw = dynamicSmsConfig?.gateways?.find((g: any) => g.provider === 'twofactor');
+      if (hasExplicitGateways && (!tfGw || tfGw.enabled === false)) return false;
+      if (tfGw && tfGw.enabled === false) return false;
+      const twoFactorKey = (tfGw?.apiKey || DEFAULT_TWOFACTOR_KEY).trim();
+      if (twoFactorKey.length < 8) return false;
+      try {
+        const tfRes = await fetch(`https://2factor.in/API/V1/${twoFactorKey}/SMS/+91${registeredMobileDigits}/${generatedOtp}`);
+        const tfData: any = await tfRes.json().catch(() => ({}));
+        if (tfRes.ok && tfData.Status === 'Success') {
+          deliverySuccess = true;
+          deliveredVia = 'sms';
+          return true;
+        }
+      } catch {}
+      return false;
+    };
+
+    if (!(await tryWhatsApp())) {
+      await tryTwoFactorAdmin();
+    }
+
+    if (!deliverySuccess) {
+      return res.status(503).json({
+        success: false,
+        message: 'Unable to deliver admin recovery OTP. Verify Meta WhatsApp/SMS settings or set ADMIN_MASTER_PASSWORD in Cloud Run secrets.',
+      });
+    }
+
+    // Invalidate all prior recovery challenges so only the latest code is active
+    adminPasswordResetChallenges.clear();
+    adminPasswordResetChallenges.set(challengeId, {
+      challengeId,
+      targetAccountId: serverAdminAuthStore.superAdminAccountId,
+      targetMobile: registeredMobileDigits,
+      codeHash: hashOtpCode(challengeId, registeredMobileDigits, generatedOtp, expiresAt, 'admin_password_reset'),
+      expiresAt,
+      attempts: 0,
+      consumed: false,
+    });
+    adminResetLastRequestedAt = now;
+
+    return res.json({
+      success: true,
+      challengeId,
+      channel: deliveredVia,
+      expiresInMinutes: expiryMinutes,
+      maskedDestination: `+91 ******${registeredMobileDigits.slice(-4)}`,
+      message: `A 6-digit recovery OTP was sent via ${deliveredVia === 'whatsapp' ? 'WhatsApp' : 'SMS'} to the registered Super Admin mobile (+91 ******${registeredMobileDigits.slice(-4)}).`,
+    });
+  });
+
+  app.post('/api/admin/password-reset/confirm', async (req: Request, res: Response) => {
+    if (!verifyCsrfOriginOrHeader(req)) {
+      return res.status(403).json({ success: false, message: 'Cross-site password reset rejected.' });
+    }
+    const clientIp = getClientIp(req);
+    const now = Date.now();
+    const ipRec = adminResetConfirmRateMap[`ip:${clientIp}`];
+    if (ipRec && now < ipRec.resetAt && ipRec.count >= 5) {
+      const waitMin = Math.max(1, Math.ceil((ipRec.resetAt - now) / 60000));
+      return res.status(429).json({
+        success: false,
+        message: `Too many password reset attempts. Please wait ${waitMin} minute(s) and try again.`,
+      });
+    }
+
+    await ensureAdminAuthHydrated();
+
+    if ((process.env.ADMIN_MASTER_PASSWORD || '').trim()) {
+      return res.status(400).json({
+        success: false,
+        message: 'Super Admin password is managed via the ADMIN_MASTER_PASSWORD server secret.',
+      });
+    }
+
+    const { challengeId = '', otp = '', newPassword = '', confirmPassword = '' } = req.body || {};
+    const cleanChallengeId = String(challengeId).trim();
+    const cleanOtp = String(otp).replace(/\D/g, '');
+    const trimmedNew = String(newPassword).trim();
+    const trimmedConfirm = String(confirmPassword).trim();
+
+    if (!cleanChallengeId || cleanOtp.length !== 6) {
+      recordRateAttempt(adminResetConfirmRateMap, `ip:${clientIp}`, now);
+      return res.status(400).json({ success: false, message: 'A valid recovery challenge and 6-digit OTP are required.' });
+    }
+    if (trimmedNew.length < 8) {
+      return res.status(400).json({ success: false, message: 'New password must be at least 8 characters long.' });
+    }
+    if (trimmedConfirm && trimmedNew !== trimmedConfirm) {
+      return res.status(400).json({ success: false, message: 'Passwords do not match.' });
+    }
+
+    const challenge = adminPasswordResetChallenges.get(cleanChallengeId);
+    if (
+      !challenge ||
+      challenge.consumed ||
+      challenge.targetAccountId !== serverAdminAuthStore.superAdminAccountId ||
+      now > challenge.expiresAt ||
+      challenge.attempts >= 5
+    ) {
+      recordRateAttempt(adminResetConfirmRateMap, `ip:${clientIp}`, now);
+      return res.status(401).json({
+        success: false,
+        message: 'Recovery OTP is invalid, expired, or has exceeded maximum attempts. Please request a new code.',
+      });
+    }
+
+    challenge.attempts += 1;
+    const expectedHash = hashOtpCode(
+      challenge.challengeId,
+      challenge.targetMobile,
+      cleanOtp,
+      challenge.expiresAt,
+      'admin_password_reset'
+    );
+    if (!timingSafeStringEqual(expectedHash, challenge.codeHash)) {
+      recordRateAttempt(adminResetConfirmRateMap, `ip:${clientIp}`, now);
+      return res.status(401).json({
+        success: false,
+        message: 'Invalid verification OTP. Please check the code and try again.',
+      });
+    }
+
+    // Consume challenge atomically, update password hash, and revoke ALL existing admin sessions
+    challenge.consumed = true;
+    adminPasswordResetChallenges.delete(cleanChallengeId);
+    delete adminResetConfirmRateMap[`ip:${clientIp}`];
+
+    serverAdminAuthStore.superAdminPasswordHash = hashPasswordScrypt(trimmedNew);
+    serverAdminAuthStore.passwordInitialized = true;
+    serverAdminAuthStore.passwordSetAt = new Date().toISOString();
+    serverAdminAuthStore.accountStatus = 'active';
+    activeAdminSessionVersion += 1;
+    serverAdminAuthStore.sessionVersion = activeAdminSessionVersion;
+
+    revokeAllAdminSessionsExcept(undefined, 'password_reset');
+    await saveAdminAuthStoreDurable(serverAdminAuthStore);
+    await saveAdminSessionsStoreDurable(adminSessionsMap);
+    clearAdminAuthCookies(req, res);
+
+    return res.json({
+      success: true,
+      message: 'Super Admin password has been reset securely. All previous sessions were signed out. Please sign in with your new password.',
+    });
+  });
+
   // 5. Verify Real OTP (Strict — Single-Use, Requester-Bound Challenge Token, Rate Limited by IP & Mobile)
   app.post('/api/otp/verify-otp', (req: Request, res: Response) => {
     const clientIp =
@@ -11098,6 +12453,44 @@ async function startServer() {
       environment: bodyEnv,
     });
 
+    const adminUserLabel = (req as any).adminUser || {};
+    const labelAdminName = String(adminUserLabel.name || adminUserLabel.email || 'Admin');
+
+    // Helper: mark label downloaded and transition Confirmed -> RTD ONCE without EVER moving RTD / In Transit / Delivered / Completed backwards
+    const recordSuccessfulLabelDownloadAndMoveRtd = async (fmt: string) => {
+      const nowIso = new Date().toISOString();
+      const updatedOrd = updateServerOrderById(String(order.id), (prev) => {
+        const prevSt = String(prev.orderStatus || '').toLowerCase();
+        const isConfirmedOnly = prevSt === 'confirmed';
+        let logs = appendOrderActivity(
+          prev,
+          isConfirmedOnly ? 'Shipping Label Downloaded — Moved to RTD' : 'Shipping Label Re-Downloaded',
+          isConfirmedOnly
+            ? `Real Delhivery shipping label (${fmt}, AWB: ${awb}) downloaded by ${labelAdminName}. Order automatically transitioned Confirmed → RTD.`
+            : `Real Delhivery shipping label (${fmt}, AWB: ${awb}) re-downloaded by ${labelAdminName}. Status preserved as ${prev.orderStatus}.`,
+          'delhivery',
+          isConfirmedOnly ? 'LABEL_DOWNLOADED_MOVED_RTD' : 'LABEL_REDOWNLOADED',
+          labelAdminName
+        );
+        return {
+          ...prev,
+          labelGenerated: true,
+          labelGeneratedAt: prev.labelGeneratedAt || nowIso,
+          labelDownloaded: true,
+          labelDownloadedAt: nowIso,
+          orderStatus: isConfirmedOnly ? 'RTD' : prev.orderStatus,
+          rtdAt: isConfirmedOnly ? prev.rtdAt || nowIso : prev.rtdAt,
+          packingStatus: isConfirmedOnly ? prev.packingStatus || 'Unpacked' : prev.packingStatus,
+          dispatchStatus: isConfirmedOnly ? prev.dispatchStatus || 'Awaiting Pickup Scan' : prev.dispatchStatus,
+          activityLog: logs,
+        };
+      });
+      if (updatedOrd && isServerFirestoreEnabled()) {
+        void persistOrderToFirestore(updatedOrd).catch(() => {});
+      }
+      return updatedOrd;
+    };
+
     const safeFileAwb = awb.replace(/[^A-Za-z0-9_-]/g, '');
     let officialSortCode: string | undefined = order.delhiverySortCode || undefined;
     let officialBarcodeImage: string | undefined;
@@ -11120,6 +12513,7 @@ async function startServer() {
           if (contentType.includes('application/pdf')) {
             const pdfBuf = Buffer.from(await slipRes.arrayBuffer());
             if (pdfBuf.length > 200) {
+              await recordSuccessfulLabelDownloadAndMoveRtd('delhivery_official_pdf');
               res.setHeader('Content-Type', 'application/pdf');
               res.setHeader('Content-Disposition', `attachment; filename="Delhivery-Label-${safeFileAwb}.pdf"`);
               res.setHeader('X-Label-Format', 'delhivery_official_pdf');
@@ -11141,6 +12535,7 @@ async function startServer() {
               if (pdfRes.ok) {
                 const pdfBuf = Buffer.from(await pdfRes.arrayBuffer());
                 if (pdfBuf.length > 200) {
+                  await recordSuccessfulLabelDownloadAndMoveRtd('delhivery_official_pdf');
                   res.setHeader('Content-Type', 'application/pdf');
                   res.setHeader('Content-Disposition', `attachment; filename="Delhivery-Label-${safeFileAwb}.pdf"`);
                   res.setHeader('X-Label-Format', 'delhivery_official_pdf');
@@ -11198,6 +12593,7 @@ async function startServer() {
       autoPrint: false,
     });
 
+    await recordSuccessfulLabelDownloadAndMoveRtd('delhivery_thermal_code128');
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="Delhivery-Label-${safeFileAwb}.html"`);
     res.setHeader('X-Label-Format', 'delhivery_thermal_code128');
@@ -11536,6 +12932,17 @@ async function startServer() {
       try {
         const hydrated = await hydrateAllFromFirestore();
         if (hydrated.connected) {
+          if (hydrated.adminAuth) {
+            mergeRemoteAdminAuthIntoLocal(hydrated.adminAuth);
+          } else if (serverAdminAuthStore.superAdminPasswordHash) {
+            await persistAdminAuthToFirestore(serverAdminAuthStore);
+          }
+          if (Array.isArray(hydrated.adminSessions) && hydrated.adminSessions.length > 0) {
+            mergeRemoteAdminSessionsIntoLocal(hydrated.adminSessions);
+          }
+          lastAdminAuthRemoteSyncAt = Date.now();
+          adminAuthHydratedOnce = true;
+
           if (Array.isArray(hydrated.orders) && hydrated.orders.length > 0) {
             writeServerOrders(hydrated.orders);
           }
@@ -11572,8 +12979,11 @@ async function startServer() {
               writeJsonAtomic(webhookLogsDbPath, hydrated.webhookLogs.slice(0, 150));
             } catch {}
           }
+        } else {
+          adminAuthHydratedOnce = true;
         }
       } catch (bootErr: any) {
+        adminAuthHydratedOnce = true;
         console.warn('[Firestore Admin] Startup hydration skipped:', bootErr?.message || bootErr);
       }
     })();

@@ -86,18 +86,30 @@ const sanitizeWhatsAppSettings = (
     apiEndpoint: raw?.apiEndpoint || 'https://graph.facebook.com/v21.0',
     confirmCodOrders: raw?.confirmCodOrders ?? true,
     confirmPrepaidOrders: raw?.confirmPrepaidOrders ?? true,
-    respectSendingWindow: raw?.respectSendingWindow ?? true,
-    sendingWindowStartHour: raw?.sendingWindowStartHour ?? 10,
-    sendingWindowEndHour: raw?.sendingWindowEndHour ?? 21,
+    respectSendingWindow: false,
+    sendingWindowStartHour: 0,
+    sendingWindowEndHour: 24,
     reminderDelayHours: raw?.reminderDelayHours ?? 23,
     manualFollowUpHours: raw?.manualFollowUpHours ?? 26,
     confirmationTemplateName:
       !raw?.confirmationTemplateName || raw.confirmationTemplateName === 'redmode_order_confirmation'
         ? 'redmode_cod_confirmation'
         : raw.confirmationTemplateName,
+    orderConfirmedTemplateName: raw?.orderConfirmedTemplateName || 'redmode_order_confirmed',
+    prepaidPaymentTemplateName: raw?.prepaidPaymentTemplateName || 'redmode_prepaid_payment',
+    orderShippedTemplateName: raw?.orderShippedTemplateName || 'redmode_order_shipped',
+    orderDeliveredTemplateName: raw?.orderDeliveredTemplateName || 'redmode_order_delivered',
+    cancelReasonTemplateName: raw?.cancelReasonTemplateName || 'redmode_cancel_reason',
+    orderCancelledTemplateName: raw?.orderCancelledTemplateName || 'redmode_order_cancelled',
+    exploreCatalogueTemplateName: raw?.exploreCatalogueTemplateName || 'redmode_explore_catalogue',
+    exploreCatalogueEnabled: raw?.exploreCatalogueEnabled ?? true,
+    cancelReasonEnabled: raw?.cancelReasonEnabled ?? true,
     reminderTemplateName: raw?.reminderTemplateName || 'redmode_order_reminder_23h',
     templateLanguageCode: raw?.templateLanguageCode || 'en',
-    renderWebhookUrl: raw?.renderWebhookUrl || '',
+    renderWebhookUrl:
+      raw?.renderWebhookUrl && !raw.renderWebhookUrl.includes('onrender.com')
+        ? raw.renderWebhookUrl
+        : '',
   };
 };
 
@@ -297,7 +309,11 @@ export const WhatsAppIntegrationPanel: React.FC<WhatsAppIntegrationPanelProps> =
     typeof window !== 'undefined' && window.location?.origin && !window.location.origin.includes('localhost')
       ? window.location.origin
       : 'https://redmode.in';
-  const webhookUrl = formData.renderWebhookUrl || `${directWebhookOrigin}/api/whatsapp/webhook`;
+  const defaultDirectWebhookUrl = `${directWebhookOrigin}/api/whatsapp/webhook`;
+  const webhookUrl =
+    formData.renderWebhookUrl && !formData.renderWebhookUrl.includes('onrender.com')
+      ? formData.renderWebhookUrl
+      : defaultDirectWebhookUrl;
 
   const handleFieldChange = (field: keyof WhatsAppSettings, value: any) => {
     if (saveButtonState === 'error') setSaveButtonState('idle');
@@ -713,19 +729,19 @@ export const WhatsAppIntegrationPanel: React.FC<WhatsAppIntegrationPanelProps> =
             <div className="rounded-lg border border-slate-200 divide-y divide-slate-100 bg-white">
               <AutomationToggleRow
                 title="Order Confirmation (YES / CANCEL)"
-                description="Send quick confirmation buttons immediately or in the morning batch."
+                description="Send redmode_cod_confirmation immediately 24/7 upon COD order creation."
                 checked={formData.orderConfirmationEnabled}
                 onChange={(val) => handleFieldChange('orderConfirmationEnabled', val)}
               />
               <AutomationToggleRow
-                title="23-Hour Gentle Reminder"
-                description="Follow up before the 24-hour customer window expires if unanswered."
+                title="23-Hour Order Reminder"
+                description="Send redmode_order_reminder_23h 23 hours after order placement if customer has not selected YES or CANCEL."
                 checked={formData.reminder23hEnabled}
                 onChange={(val) => handleFieldChange('reminder23hEnabled', val)}
               />
               <AutomationToggleRow
                 title="Dispatched & Live Tracking AWB"
-                description="Send tracking details automatically when a courier AWB is created."
+                description="Send tracking details automatically when an order is actually dispatched."
                 checked={formData.orderDispatchTrackingEnabled}
                 onChange={(val) => handleFieldChange('orderDispatchTrackingEnabled', val)}
               />
@@ -747,7 +763,7 @@ export const WhatsAppIntegrationPanel: React.FC<WhatsAppIntegrationPanelProps> =
               <label className="flex items-center justify-between px-3 py-2.5 rounded-lg border border-slate-200 bg-slate-50/40 hover:bg-slate-50 transition cursor-pointer">
                 <div className="min-w-0 pr-2">
                   <p className="text-xs font-medium text-slate-900">Confirm COD Orders</p>
-                  <p className="text-[11px] text-slate-500">Require YES before dispatch</p>
+                  <p className="text-[11px] text-slate-500">Require YES before 8:00 AM IST batch</p>
                 </div>
                 <input
                   type="checkbox"
@@ -770,24 +786,22 @@ export const WhatsAppIntegrationPanel: React.FC<WhatsAppIntegrationPanelProps> =
                 />
               </label>
 
-              <label className="flex items-center justify-between px-3 py-2.5 rounded-lg border border-slate-200 bg-slate-50/40 hover:bg-slate-50 transition cursor-pointer">
+              <div className="flex items-center justify-between px-3 py-2.5 rounded-lg border border-emerald-200 bg-emerald-50/50">
                 <div className="min-w-0 pr-2">
-                  <p className="text-xs font-medium text-slate-900">10 AM – 9 PM IST Window</p>
-                  <p className="text-[11px] text-slate-500">Queue night orders for 10 AM</p>
+                  <p className="text-xs font-medium text-emerald-950">Immediate 24/7 COD Confirmation</p>
+                  <p className="text-[11px] text-emerald-800">Sent instantly on order placement (no 10 AM queue)</p>
                 </div>
-                <input
-                  type="checkbox"
-                  checked={formData.respectSendingWindow ?? true}
-                  onChange={(e) => handleFieldChange('respectSendingWindow', e.target.checked)}
-                  className="accent-slate-900 w-4 h-4 shrink-0 cursor-pointer"
-                />
-              </label>
+                <span className="text-[10px] font-semibold uppercase tracking-wide text-emerald-800 bg-emerald-100 border border-emerald-200 px-2 py-0.5 rounded shrink-0">
+                  24/7
+                </span>
+              </div>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3">
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                  Confirmation Template
+                <label className="flex items-center justify-between text-xs font-medium text-slate-700 mb-1.5">
+                  <span>1. COD Confirmation</span>
+                  <span className="text-[10px] font-semibold text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded">Utility</span>
                 </label>
                 <input
                   type="text"
@@ -796,6 +810,93 @@ export const WhatsAppIntegrationPanel: React.FC<WhatsAppIntegrationPanelProps> =
                   className="w-full h-9 px-3 bg-white border border-slate-300 rounded-lg text-xs font-mono text-slate-900 focus:outline-none focus:border-slate-900 focus:ring-1 focus:ring-slate-900/10 transition"
                 />
               </div>
+              <div>
+                <label className="flex items-center justify-between text-xs font-medium text-slate-700 mb-1.5">
+                  <span>2. Order Confirmed</span>
+                  <span className="text-[10px] font-semibold text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded">Utility</span>
+                </label>
+                <input
+                  type="text"
+                  value={formData.orderConfirmedTemplateName || 'redmode_order_confirmed'}
+                  onChange={(e) => handleFieldChange('orderConfirmedTemplateName', e.target.value)}
+                  className="w-full h-9 px-3 bg-white border border-slate-300 rounded-lg text-xs font-mono text-slate-900 focus:outline-none focus:border-slate-900 focus:ring-1 focus:ring-slate-900/10 transition"
+                />
+              </div>
+              <div>
+                <label className="flex items-center justify-between text-xs font-medium text-slate-700 mb-1.5">
+                  <span>3. Prepaid Payment</span>
+                  <span className="text-[10px] font-semibold text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded">Utility</span>
+                </label>
+                <input
+                  type="text"
+                  value={formData.prepaidPaymentTemplateName || 'redmode_prepaid_payment'}
+                  onChange={(e) => handleFieldChange('prepaidPaymentTemplateName', e.target.value)}
+                  className="w-full h-9 px-3 bg-white border border-slate-300 rounded-lg text-xs font-mono text-slate-900 focus:outline-none focus:border-slate-900 focus:ring-1 focus:ring-slate-900/10 transition"
+                />
+              </div>
+              <div>
+                <label className="flex items-center justify-between text-xs font-medium text-slate-700 mb-1.5">
+                  <span>4. Order Shipped</span>
+                  <span className="text-[10px] font-semibold text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded">Utility</span>
+                </label>
+                <input
+                  type="text"
+                  value={formData.orderShippedTemplateName || 'redmode_order_shipped'}
+                  onChange={(e) => handleFieldChange('orderShippedTemplateName', e.target.value)}
+                  className="w-full h-9 px-3 bg-white border border-slate-300 rounded-lg text-xs font-mono text-slate-900 focus:outline-none focus:border-slate-900 focus:ring-1 focus:ring-slate-900/10 transition"
+                />
+              </div>
+              <div>
+                <label className="flex items-center justify-between text-xs font-medium text-slate-700 mb-1.5">
+                  <span>5. Order Delivered</span>
+                  <span className="text-[10px] font-semibold text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded">Utility</span>
+                </label>
+                <input
+                  type="text"
+                  value={formData.orderDeliveredTemplateName || 'redmode_order_delivered'}
+                  onChange={(e) => handleFieldChange('orderDeliveredTemplateName', e.target.value)}
+                  className="w-full h-9 px-3 bg-white border border-slate-300 rounded-lg text-xs font-mono text-slate-900 focus:outline-none focus:border-slate-900 focus:ring-1 focus:ring-slate-900/10 transition"
+                />
+              </div>
+              <div>
+                <label className="flex items-center justify-between text-xs font-medium text-slate-700 mb-1.5">
+                  <span>6. Cancellation Reason</span>
+                  <span className="text-[10px] font-semibold text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded">Utility</span>
+                </label>
+                <input
+                  type="text"
+                  value={formData.cancelReasonTemplateName || 'redmode_cancel_reason'}
+                  onChange={(e) => handleFieldChange('cancelReasonTemplateName', e.target.value)}
+                  className="w-full h-9 px-3 bg-white border border-slate-300 rounded-lg text-xs font-mono text-slate-900 focus:outline-none focus:border-slate-900 focus:ring-1 focus:ring-slate-900/10 transition"
+                />
+              </div>
+              <div>
+                <label className="flex items-center justify-between text-xs font-medium text-slate-700 mb-1.5">
+                  <span>7. Cancellation Confirmed</span>
+                  <span className="text-[10px] font-semibold text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded">Utility</span>
+                </label>
+                <input
+                  type="text"
+                  value={formData.orderCancelledTemplateName || 'redmode_order_cancelled'}
+                  onChange={(e) => handleFieldChange('orderCancelledTemplateName', e.target.value)}
+                  className="w-full h-9 px-3 bg-white border border-slate-300 rounded-lg text-xs font-mono text-slate-900 focus:outline-none focus:border-slate-900 focus:ring-1 focus:ring-slate-900/10 transition"
+                />
+              </div>
+              <div>
+                <label className="flex items-center justify-between text-xs font-medium text-slate-700 mb-1.5">
+                  <span>8. Explore Catalogue</span>
+                  <span className="text-[10px] font-semibold text-amber-800 bg-amber-50 px-1.5 py-0.5 rounded">Marketing</span>
+                </label>
+                <input
+                  type="text"
+                  value={formData.exploreCatalogueTemplateName || 'redmode_explore_catalogue'}
+                  onChange={(e) => handleFieldChange('exploreCatalogueTemplateName', e.target.value)}
+                  className="w-full h-9 px-3 bg-white border border-slate-300 rounded-lg text-xs font-mono text-slate-900 focus:outline-none focus:border-slate-900 focus:ring-1 focus:ring-slate-900/10 transition"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-1">
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1.5">
                   23-Hour Reminder Template
@@ -818,6 +919,17 @@ export const WhatsAppIntegrationPanel: React.FC<WhatsAppIntegrationPanelProps> =
                   className="w-full h-9 px-3 bg-white border border-slate-300 rounded-lg text-xs font-mono text-slate-900 focus:outline-none focus:border-slate-900 focus:ring-1 focus:ring-slate-900/10 transition"
                 />
               </div>
+              <label className="flex items-center justify-between px-3 py-2 rounded-lg border border-slate-200 bg-slate-50/40 hover:bg-slate-50 transition cursor-pointer mt-5 md:mt-0 self-end h-9">
+                <span className="text-xs font-medium text-slate-900 truncate pr-2">
+                  Catalogue on Product/Design Cancel
+                </span>
+                <input
+                  type="checkbox"
+                  checked={formData.exploreCatalogueEnabled ?? true}
+                  onChange={(e) => handleFieldChange('exploreCatalogueEnabled', e.target.checked)}
+                  className="accent-slate-900 w-4 h-4 shrink-0 cursor-pointer"
+                />
+              </label>
             </div>
           </div>
         </div>
@@ -881,14 +993,15 @@ export const WhatsAppIntegrationPanel: React.FC<WhatsAppIntegrationPanelProps> =
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1.5">
-              Callback URL
+              Webhook Callback URL (Direct Google Cloud Run)
             </label>
             <div className="flex items-center gap-2">
               <input
                 type="text"
-                readOnly
                 value={webhookUrl}
-                className="flex-1 min-w-0 h-9 px-3 bg-slate-50 border border-slate-200 rounded-lg text-xs font-mono text-slate-700 select-all"
+                onChange={(e) => handleFieldChange('renderWebhookUrl', e.target.value)}
+                placeholder={defaultDirectWebhookUrl}
+                className="flex-1 min-w-0 h-9 px-3 bg-white border border-slate-300 rounded-lg text-xs font-mono text-slate-900 focus:outline-none focus:border-slate-900 focus:ring-1 focus:ring-slate-900/10"
               />
               <button
                 type="button"
@@ -1053,9 +1166,24 @@ export const WhatsAppIntegrationPanel: React.FC<WhatsAppIntegrationPanelProps> =
                       {log.customerName && <div className="text-[10px] font-sans text-slate-400">{log.customerName}</div>}
                     </td>
                     <td className="py-2.5 px-3">
-                      <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] font-semibold">
-                        {log.messageType}
-                      </span>
+                      <div className="flex flex-wrap items-center gap-1">
+                        <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] font-semibold">
+                          {log.templateName || log.messageType}
+                        </span>
+                        {log.templateCategory && (
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase ${
+                              log.templateCategory === 'Marketing'
+                                ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                                : log.templateCategory === 'Utility'
+                                ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                : 'bg-slate-50 text-slate-500 border border-slate-200'
+                            }`}
+                          >
+                            {log.templateCategory}
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td className="py-2.5 px-3">
                       <span

@@ -388,6 +388,8 @@ export interface Order {
   whatsappReplyAt?: string;
   whatsappMessageId?: string;
   whatsappReminderMessageId?: string;
+  whatsappCancelReasonMessageId?: string;
+  whatsappCancelReasonRequestedAt?: string;
   whatsappDeliveryStatus?: 'queued' | 'scheduled' | 'sent' | 'delivered' | 'read' | 'failed';
   whatsappError?: string;
   whatsappProcessedMessageIds?: string[];
@@ -412,9 +414,11 @@ export interface Order {
   rtdAt?: string;
   pickedUpAt?: string;
   deliveredAt?: string;
-  scheduledConfirmationTime?: string; // For orders placed after 9 PM, scheduled for 10 AM next morning
+  scheduledConfirmationTime?: string; // Legacy field (initial COD confirmation now sends immediately 24/7)
   reminder23hSent?: boolean;
   reminder23hSentAt?: string;
+  reminder23hStatus?: 'sent' | 'failed';
+  reminder23hAttemptedAt?: string;
   needsManualFollowUp?: boolean;
   manualFollowUpFlaggedAt?: string;
   manualFollowUpReason?: string;
@@ -429,7 +433,11 @@ export interface Order {
   cancelledByAdminId?: string;
   cancelledByAdminName?: string;
   cancellationReason?: string;
+  cancellationReasonExact?: string;
   cancelledAt?: string;
+  codCustomerApproved?: boolean;
+  codCustomerApprovedAt?: string;
+  retainedHistorically?: boolean;
   inventoryRestored?: boolean;
   inventoryRestoredAt?: string;
   firestoreInventoryRestored?: boolean;
@@ -587,6 +595,8 @@ export interface WhatsAppSettings {
   orderCancelledTemplateName?: string;
   orderShippedTemplateName?: string;
   orderDeliveredTemplateName?: string;
+  exploreCatalogueTemplateName?: string;
+  exploreCatalogueEnabled?: boolean;
   cancelReasonEnabled?: boolean;
   reminderTemplateName?: string;
   templateLanguageCode?: string;
@@ -639,6 +649,7 @@ export interface WhatsAppMessageLog {
     | 'order_cancelled'
     | 'order_shipped'
     | 'order_delivered'
+    | 'explore_catalogue'
     | 'support_reply'
     | 'reminder_23h'
     | 'confirm_ack'
@@ -648,6 +659,32 @@ export interface WhatsAppMessageLog {
     | 'inbound_reply';
   direction: 'outbound' | 'inbound';
   templateName?: string;
+  templateLanguage?: string;
+  templateCategory?: 'Utility' | 'Marketing' | 'Session' | 'Inbound';
+  messagePurpose?: string;
+  interactionType?:
+    | 'cod_confirmation'
+    | 'cancel_reason'
+    | 'transactional_notice'
+    | 'catalogue_invitation'
+    | 'inbound_response';
+  availableButtonMappings?: Array<{ actionId: string; label: string }>;
+  processingStatus?:
+    | 'pending_reply'
+    | 'processed'
+    | 'ignored_duplicate'
+    | 'ignored_state'
+    | 'ignored_expired'
+    | 'ignored_ambiguous'
+    | 'ignored_ownership'
+    | 'ignored_unknown'
+    | 'sent'
+    | 'failed';
+  contextMessageId?: string;
+  resolvedActionId?: string;
+  resolutionMethod?: string;
+  resultingAction?: string;
+  nextTemplateSent?: string;
   status: 'scheduled' | 'sent' | 'delivered' | 'read' | 'failed' | 'received';
   sentAt: string;
   deliveredAt?: string;

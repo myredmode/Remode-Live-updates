@@ -18,6 +18,7 @@ import { CustomDomainManager } from './CustomDomainManager';
 import { AnnouncementBarManager } from './AnnouncementBarManager';
 import { CategoriesAndBannersManager } from './CategoriesAndBannersManager';
 import { StaffActivityMonitor } from './StaffActivityMonitor';
+import { CancellationAnalyticsSection } from './CancellationAnalyticsSection';
 import { FestivalAlertModal } from './FestivalAlertModal';
 import { ShopAdvisorEventsModal } from './ShopAdvisorEventsModal';
 import { computeAllFestivalAlerts, formatFestivalDate } from '../../utils/indianFestivals';
@@ -132,7 +133,7 @@ export const AdminPanel: React.FC = () => {
     markLabelDownloaded,
     sendCustomerTrackingUpdate,
     sendDeliveredReviewRequest,
-    createDelhiveryShipment,
+    generateDelhiveryAwbForConfirmedOrder,
     updateDelhiverySettings,
     settings,
     updateSettings,
@@ -701,7 +702,7 @@ export const AdminPanel: React.FC = () => {
   const [integrationSubTab, setIntegrationSubTab] = useState<'couriers' | 'payments' | 'whatsapp' | 'sms' | 'webhooks'>('couriers');
   const [settingsSaveSuccess, setSettingsSaveSuccess] = useState<string | null>(null);
 
-  // Order counts by status (Upcoming -> Confirmed -> RTD -> Shipped -> Delivered)
+  // Order counts by real DB status (Upcoming -> Confirmed -> RTD -> In Transit -> Completed + Cancelled)
   const orderCounts = useMemo(() => {
     let upcoming = 0;
     let confirmed = 0;
@@ -709,24 +710,26 @@ export const AdminPanel: React.FC = () => {
     let shipped = 0;
     let delivered = 0;
     let cancelled = 0;
-    let expired = 0;
 
     orders.forEach((o) => {
       const s = (o.orderStatus || (o as any).status || 'Pending').toLowerCase();
-      const isDelivered = s === 'delivered';
-      const isShipped = (s === 'shipped' || s === 'in transit' || s === 'out for delivery') && !isDelivered;
-      const isRTD = (o.labelDownloaded || s === 'ready to ship' || s === 'rtd') && !isShipped && !isDelivered;
-      const isConf = (s === 'confirmed' || o.customerConfirmed) && !isRTD && !isShipped && !isDelivered;
-
-      // 24-hour unconfirmed orders automatically count towards Cancelled
-      const refTime = o.confirmationSentAt
-        ? new Date(o.confirmationSentAt).getTime()
-        : o.scheduledConfirmationTime
-        ? new Date(o.scheduledConfirmationTime).getTime()
-        : new Date(o.createdAt || Date.now()).getTime();
-      const hoursElapsed = Math.max(0, (Date.now() - refTime) / (1000 * 60 * 60));
-      const is24hExpired = !isConf && (o.isExpired === true || s === 'expired' || hoursElapsed >= 24);
-      const isCancelled = s === 'cancelled' || is24hExpired;
+      const isCancelled = s.includes('cancel') || s.includes('expire') || o.isExpired === true;
+      const isDelivered = !isCancelled && (s === 'delivered' || s === 'completed');
+      const isShipped =
+        !isCancelled &&
+        !isDelivered &&
+        (s === 'shipped' || s === 'in transit' || s === 'out for delivery' || s === 'dispatched');
+      const isRTD =
+        !isCancelled &&
+        !isDelivered &&
+        !isShipped &&
+        (o.labelDownloaded || s === 'ready to ship' || s === 'ready to dispatch' || s === 'rtd');
+      const isConf =
+        !isCancelled &&
+        !isDelivered &&
+        !isShipped &&
+        !isRTD &&
+        (s === 'confirmed' || o.customerConfirmed === true);
 
       if (isCancelled) cancelled++;
       else if (isDelivered) delivered++;
@@ -739,38 +742,31 @@ export const AdminPanel: React.FC = () => {
     return { all: orders.length, upcoming, confirmed, rtd, shipped, delivered, cancelled, expired: 0, pending: upcoming };
   }, [orders]);
 
-  // Filtered orders based on selected tab and search
+  // Filtered orders based on selected tab and search (authoritative DB status — no artificial 24h override)
   const filteredOrders = useMemo(() => {
     return orders.filter((o) => {
       const rawStatus = (o.orderStatus || (o as any).status || 'Pending').toLowerCase();
-      const isDelivered = rawStatus === 'delivered';
+      const isCancelled = rawStatus.includes('cancel') || rawStatus.includes('expire') || o.isExpired === true;
+      const isDelivered = !isCancelled && (rawStatus === 'delivered' || rawStatus === 'completed');
       const isShipped =
-        (rawStatus === 'shipped' || rawStatus === 'in transit' || rawStatus === 'out for delivery') &&
-        !isDelivered;
-      const isRTD =
-        (o.labelDownloaded || rawStatus === 'ready to ship' || rawStatus === 'rtd') &&
-        !isShipped &&
-        !isDelivered;
-      const isConf =
-        (rawStatus === 'confirmed' || o.customerConfirmed) &&
-        !isRTD &&
-        !isShipped &&
-        !isDelivered;
-
-      const refTime = o.confirmationSentAt
-        ? new Date(o.confirmationSentAt).getTime()
-        : o.scheduledConfirmationTime
-        ? new Date(o.scheduledConfirmationTime).getTime()
-        : new Date(o.createdAt || Date.now()).getTime();
-      const hoursElapsed = Math.max(0, (Date.now() - refTime) / (1000 * 60 * 60));
-      const is24hExpired = !isConf && (o.isExpired === true || rawStatus === 'expired' || hoursElapsed >= 24);
-      const isCancelled = rawStatus === 'cancelled' || is24hExpired;
-      const isUpcoming =
-        !isConf &&
-        !isRTD &&
-        !isShipped &&
+        !isCancelled &&
         !isDelivered &&
-        !isCancelled;
+        (rawStatus === 'shipped' ||
+          rawStatus === 'in transit' ||
+          rawStatus === 'out for delivery' ||
+          rawStatus === 'dispatched');
+      const isRTD =
+        !isCancelled &&
+        !isDelivered &&
+        !isShipped &&
+        (o.labelDownloaded || rawStatus === 'ready to ship' || rawStatus === 'ready to dispatch' || rawStatus === 'rtd');
+      const isConf =
+        !isCancelled &&
+        !isDelivered &&
+        !isShipped &&
+        !isRTD &&
+        (rawStatus === 'confirmed' || o.customerConfirmed === true);
+      const isUpcoming = !isConf && !isRTD && !isShipped && !isDelivered && !isCancelled;
 
       if (orderFilterStatus === 'UPCOMING' || orderFilterStatus === 'PENDING') {
         if (!isUpcoming) return false;
@@ -836,15 +832,24 @@ export const AdminPanel: React.FC = () => {
     setTimeout(() => setOrderActionFeedback(null), 4000);
   };
 
-  const handleDelhiveryDispatch = (order: Order, mode: 'Surface' | 'Express' = 'Surface') => {
-    const result = createDelhiveryShipment(order.id, mode);
+  const handleDelhiveryDispatch = async (order: Order, mode: 'Surface' | 'Express' = 'Surface') => {
     const orderNo = order.id.replace(/[^a-zA-Z0-9]/g, '').slice(-6).toUpperCase();
+    const result = await generateDelhiveryAwbForConfirmedOrder(order, mode);
+    if (!result.success || !result.awb) {
+      setOrderActionFeedback({
+        id: order.id,
+        message: `Delhivery AWB generation failed for #${orderNo}: ${result.message || 'Check Delhivery API settings.'}`,
+        type: 'error',
+      });
+      setTimeout(() => setOrderActionFeedback(null), 6000);
+      return;
+    }
     setOrderActionFeedback({
       id: order.id,
-      message: `Order #${orderNo} Dispatched via ${result.courier}! Delhivery AWB #${result.awb} allocated. Ready to print shipping label. 🚚`,
+      message: `Order #${orderNo} manifested with genuine Delhivery AWB #${result.awb}. Ready to print shipping label.`,
       type: 'success',
     });
-    setSelectedOrderForPrint(order);
+    setSelectedOrderForPrint({ ...order, awb_number: result.awb });
     setPrintModalTab('label');
     setIsPrintModalOpen(true);
     setTimeout(() => setOrderActionFeedback(null), 5000);
@@ -892,9 +897,18 @@ export const AdminPanel: React.FC = () => {
     setActiveTab('add-product');
   };
 
-  const handleSaveProduct = (productData: any) => {
+  const handleSaveProduct = async (productData: any): Promise<boolean> => {
     if (editingProduct) {
-      updateProduct(editingProduct.id, productData);
+      const res = await updateProduct(editingProduct.id, productData);
+      if (!res.success) {
+        setOrderActionFeedback({
+          id: editingProduct.id,
+          message: `Failed to save product "${productData.name || editingProduct.name}": ${res.error || 'Server error'}`,
+          type: 'error',
+        });
+        setTimeout(() => setOrderActionFeedback(null), 6000);
+        throw new Error(res.error || 'Failed to update product on server.');
+      }
       logCriticalAdminAction(
         `Updated catalog product '${productData.name || editingProduct.name}'`,
         'Product',
@@ -916,11 +930,21 @@ export const AdminPanel: React.FC = () => {
         type: 'success',
       });
     } else {
-      addProduct(productData);
+      const res = await addProduct(productData);
+      if (!res.success) {
+        setOrderActionFeedback({
+          id: `prod_err_${Date.now()}`,
+          message: `Failed to create product "${productData.name}": ${res.error || 'Server error'}`,
+          type: 'error',
+        });
+        setTimeout(() => setOrderActionFeedback(null), 6000);
+        throw new Error(res.error || 'Failed to create product on server.');
+      }
+      const savedId = res.product?.id || productData.id || `prod_${Date.now()}`;
       logCriticalAdminAction(
         `Created new catalog product '${productData.name}'`,
         'Product',
-        productData.id || `prod_${Date.now()}`,
+        savedId,
         {
           newValue: `Price: ₹${productData.price}, Category: ${productData.category}`,
           metadata: {
@@ -931,7 +955,7 @@ export const AdminPanel: React.FC = () => {
         }
       );
       setOrderActionFeedback({
-        id: `prod_${Date.now()}`,
+        id: savedId,
         message: `New product "${productData.name}" saved permanently to catalog! ✅`,
         type: 'success',
       });
@@ -939,6 +963,7 @@ export const AdminPanel: React.FC = () => {
     setEditingProduct(null);
     setActiveTab('catalog');
     setTimeout(() => setOrderActionFeedback(null), 4000);
+    return true;
   };
 
   // Real-time New Order Notification Watcher
@@ -1037,10 +1062,24 @@ export const AdminPanel: React.FC = () => {
 
     const orderValue = allInPeriod.reduce((sum, o) => sum + (Number(o.total) || 0), 0);
     const confirmedRevenue = validInPeriod.reduce((sum, o) => sum + (Number(o.total) || 0), 0);
+    // Real DB Prepaid Revenue: strictly paid & verified non-cancelled Prepaid orders
+    const prepaidVerifiedRevenue = validInPeriod
+      .filter(
+        (o) =>
+          String(o.paymentMode || '').toUpperCase() === 'PREPAID' &&
+          o.paymentVerified === true &&
+          String(o.paymentStatus || '').toLowerCase() === 'paid'
+      )
+      .reduce((sum, o) => sum + (Number(o.total) || 0), 0);
+    // Real DB COD Order Value: active non-cancelled COD orders
+    const codActiveOrderValue = validInPeriod
+      .filter((o) => String(o.paymentMode || '').toUpperCase() !== 'PREPAID')
+      .reduce((sum, o) => sum + (Number(o.total) || 0), 0);
+
     const collectedPayments = validInPeriod
       .filter((o) => {
         const st = String(o.orderStatus || '').toLowerCase();
-        return o.paymentStatus === 'Paid' || st === 'delivered';
+        return (o.paymentVerified === true && o.paymentStatus === 'Paid') || st === 'delivered' || st === 'completed';
       })
       .reduce((sum, o) => sum + (Number(o.total) || 0), 0);
 
@@ -1051,6 +1090,8 @@ export const AdminPanel: React.FC = () => {
       validInPeriod,
       orderValue,
       confirmedRevenue,
+      prepaidVerifiedRevenue,
+      codActiveOrderValue,
       collectedPayments,
       aov,
     };
@@ -1318,17 +1359,25 @@ export const AdminPanel: React.FC = () => {
     if (!orders || orders.length === 0) {
       return [];
     }
-    return orders.slice(0, 5).map((o, idx) => ({
-      id: o.id || `act-${idx}`,
-      name: o.customer?.name || (o as any).shippingAddress?.fullName || 'Online Shopper',
-      action: `placed order ${o.id} (₹${(Number(o.total) || 0).toLocaleString('en-IN')})`,
-      time: o.createdAt
-        ? new Date(o.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-        : 'Just now',
-      avatar:
-        'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=100&auto=format&fit=crop&q=80',
-      iconType: 'purchase' as const,
-    }));
+    return orders.slice(0, 5).map((o, idx) => {
+      const custName = o.customer?.name || (o as any).shippingAddress?.fullName || 'Online Shopper';
+      const initials = custName
+        .split(/\s+/)
+        .filter(Boolean)
+        .slice(0, 2)
+        .map((part) => part[0]?.toUpperCase() || '')
+        .join('') || 'RM';
+      return {
+        id: o.id || `act-${idx}`,
+        name: custName,
+        initials,
+        action: `placed order ${o.id} (₹${(Number(o.total) || 0).toLocaleString('en-IN')})`,
+        time: o.createdAt
+          ? new Date(o.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+          : 'Just now',
+        iconType: 'purchase' as const,
+      };
+    });
   }, [orders]);
 
   // Dedicated Authentication & Admin-Role Security Guard:
@@ -2427,6 +2476,55 @@ export const AdminPanel: React.FC = () => {
                         <p className="text-[11px] text-slate-400">vs prev ({metricsData.subtitleDays})</p>
                       </div>
                     </div>
+
+                    {/* Real-DB Order Pipeline & Verified Financial Split */}
+                    <div className="mt-5 pt-5 border-t border-slate-100 space-y-4">
+                      <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2">
+                        {[
+                          { label: 'Total Orders', count: orderCounts.all, cls: 'bg-slate-50 border-slate-200 text-slate-900' },
+                          { label: 'Upcoming', count: orderCounts.upcoming, cls: 'bg-amber-50/70 border-amber-200/80 text-amber-900' },
+                          { label: 'Confirmed', count: orderCounts.confirmed, cls: 'bg-blue-50/70 border-blue-200/80 text-blue-900' },
+                          { label: 'RTD', count: orderCounts.rtd, cls: 'bg-indigo-50/70 border-indigo-200/80 text-indigo-900' },
+                          { label: 'In Transit', count: orderCounts.shipped, cls: 'bg-violet-50/70 border-violet-200/80 text-violet-900' },
+                          { label: 'Completed', count: orderCounts.delivered, cls: 'bg-emerald-50/70 border-emerald-200/80 text-emerald-900' },
+                          { label: 'Cancelled', count: orderCounts.cancelled, cls: 'bg-rose-50/70 border-rose-200/80 text-rose-900' },
+                        ].map((st) => (
+                          <button
+                            key={st.label}
+                            type="button"
+                            onClick={() => setActiveTab('orders')}
+                            className={`p-2.5 rounded-xl border text-left transition hover:shadow-2xs cursor-pointer ${st.cls}`}
+                          >
+                            <p className="text-[10px] font-semibold uppercase tracking-wide opacity-75">{st.label}</p>
+                            <p className="text-lg font-bold tabular-nums mt-0.5">{st.count}</p>
+                          </button>
+                        ))}
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/80">
+                          <p className="text-[11px] font-medium text-slate-500">Total Revenue ({revenueData.title})</p>
+                          <p className="text-base font-bold text-slate-900 mt-0.5 tabular-nums">
+                            ₹{periodFinancials.confirmedRevenue.toLocaleString('en-IN')}
+                          </p>
+                          <p className="text-[10px] text-slate-400">Active non-cancelled orders</p>
+                        </div>
+                        <div className="p-3 rounded-xl bg-emerald-50/60 border border-emerald-200/80">
+                          <p className="text-[11px] font-medium text-emerald-800">Prepaid Revenue (Paid &amp; Verified)</p>
+                          <p className="text-base font-bold text-emerald-950 mt-0.5 tabular-nums">
+                            ₹{periodFinancials.prepaidVerifiedRevenue.toLocaleString('en-IN')}
+                          </p>
+                          <p className="text-[10px] text-emerald-700/80">Server-verified prepaid payments only</p>
+                        </div>
+                        <div className="p-3 rounded-xl bg-amber-50/60 border border-amber-200/80">
+                          <p className="text-[11px] font-medium text-amber-800">COD Order Value (Active)</p>
+                          <p className="text-base font-bold text-amber-950 mt-0.5 tabular-nums">
+                            ₹{periodFinancials.codActiveOrderValue.toLocaleString('en-IN')}
+                          </p>
+                          <p className="text-[10px] text-amber-700/80">Non-cancelled COD orders in period</p>
+                        </div>
+                      </div>
+                    </div>
                   </div>
                 </div>
 
@@ -2736,7 +2834,7 @@ export const AdminPanel: React.FC = () => {
                     </div>
 
                     <div className="flex items-center justify-between py-2.5">
-                      <span className="text-xs font-medium text-slate-600">Expired</span>
+                      <span className="text-xs font-medium text-slate-600">Low stock (&lt;10)</span>
                       <span className="text-sm font-bold text-slate-900">{lowStockCount}</span>
                     </div>
 
@@ -2769,20 +2867,12 @@ export const AdminPanel: React.FC = () => {
                       activities.map((act) => (
                         <div key={act.id} className="flex items-center gap-3">
                           <div className="relative shrink-0">
-                            <img
-                              src={act.avatar}
-                              alt={act.name}
-                              className="w-9 h-9 rounded-full object-cover border border-slate-100"
-                            />
-                            {act.iconType === 'heart' ? (
-                              <div className="absolute -bottom-0.5 -right-0.5 w-3.5 h-3.5 rounded-full bg-rose-500 text-white flex items-center justify-center text-[8px]">
-                                ♥
-                              </div>
-                            ) : (
-                              <div className="absolute -bottom-0.5 -right-0.5 w-3.5 h-3.5 rounded-full bg-emerald-500 text-white flex items-center justify-center text-[8px]">
-                                ✓
-                              </div>
-                            )}
+                            <div className="w-9 h-9 rounded-full bg-slate-900 text-white text-xs font-bold flex items-center justify-center border border-slate-200">
+                              {act.initials}
+                            </div>
+                            <div className="absolute -bottom-0.5 -right-0.5 w-3.5 h-3.5 rounded-full bg-emerald-500 text-white flex items-center justify-center text-[8px]">
+                              ✓
+                            </div>
                           </div>
 
                           <div className="min-w-0 flex-1">
@@ -2853,8 +2943,9 @@ export const AdminPanel: React.FC = () => {
               initialProduct={editingProduct}
               initialSelectedColorIndex={editingColorIndex}
               categories={categories}
-              onSave={(productData) => {
-                handleSaveProduct(productData);
+              existingProducts={products}
+              onSave={async (productData) => {
+                await handleSaveProduct(productData);
                 setActiveTab('catalog');
                 setEditingProduct(null);
                 setEditingColorIndex(0);
@@ -2998,7 +3089,7 @@ export const AdminPanel: React.FC = () => {
               </div>
 
               {/* Metric KPI Cards (Consistent across all time frames) */}
-              <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+              <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-4">
                 <div className="bg-white border border-slate-200/80 rounded-2xl p-5 shadow-2xs">
                   <p className="text-xs font-medium text-slate-400">Total Sales ({revenueData.title})</p>
                   <p className="text-2xl font-bold text-slate-900 mt-1">{revenueData.totalFormatted}</p>
@@ -3021,7 +3112,17 @@ export const AdminPanel: React.FC = () => {
                     ₹{periodFinancials.aov.toLocaleString('en-IN')}
                   </p>
                   <p className="text-[11px] text-slate-500 font-semibold mt-1">
-                    {periodFinancials.validInPeriod.length > 0 ? 'Based on confirmed orders' : '0 orders in period'}
+                    {periodFinancials.validInPeriod.length > 0 ? 'Based on active orders' : '0 orders in period'}
+                  </p>
+                </div>
+
+                <div className="bg-white border border-slate-200/80 rounded-2xl p-5 shadow-2xs">
+                  <p className="text-xs font-medium text-slate-400">Prepaid (Verified) / COD</p>
+                  <p className="text-lg font-bold text-slate-900 mt-1 tabular-nums">
+                    ₹{periodFinancials.prepaidVerifiedRevenue.toLocaleString('en-IN')}
+                  </p>
+                  <p className="text-[11px] text-amber-700 font-semibold mt-1 tabular-nums">
+                    COD: ₹{periodFinancials.codActiveOrderValue.toLocaleString('en-IN')}
                   </p>
                 </div>
 
@@ -3031,6 +3132,9 @@ export const AdminPanel: React.FC = () => {
                   <p className="text-[11px] text-slate-500 mt-1">{metricsData.visits} store visits</p>
                 </div>
               </div>
+
+              {/* CANCELLATION ANALYTICS SECTION (Exact 7 Finalized WhatsApp Reasons + Donut Chart) */}
+              <CancellationAnalyticsSection orders={orders} />
 
               {/* Main Sales Trend Chart */}
               <div className="bg-white border border-slate-200/80 rounded-2xl p-6 shadow-2xs space-y-4">
