@@ -1398,7 +1398,7 @@ export function parseCurrentLocation(allProducts?: Product[]): {
   if (first === 'cancellation-policy') {
     return { view: 'cancellation-policy', productId: null, categorySlug: null, subcategorySlug: null, blogId: null };
   }
-  if (first === 'shipping-delivery' || first === 'shipping') {
+  if (first === 'shipping-policy' || first === 'shipping-delivery' || first === 'shipping') {
     return { view: 'shipping-delivery', productId: null, categorySlug: null, subcategorySlug: null, blogId: null };
   }
   if (first === 'returns-exchange' || first === 'returns') {
@@ -1414,7 +1414,12 @@ export function parseCurrentLocation(allProducts?: Product[]): {
     let foundId = slugOrId;
     if (slugOrId) {
       const prodsToSearch = allProducts && allProducts.length > 0 ? allProducts : INITIAL_PRODUCTS;
-      const matched = prodsToSearch.find((p) => p.slug === slugOrId || p.id === slugOrId);
+      const matched = prodsToSearch.find(
+        (p) =>
+          p.slug === slugOrId ||
+          p.id === slugOrId ||
+          (p.seo?.urlSlug && p.seo.urlSlug.toLowerCase() === slugOrId.toLowerCase())
+      );
       if (matched) foundId = matched.id;
     }
     return { view: 'product-detail', productId: foundId, categorySlug: null, subcategorySlug: null, blogId: null };

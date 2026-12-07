@@ -468,7 +468,8 @@ const StoreContent: React.FC = () => {
           const foundProduct = products.find(
             (p) =>
               p.id.toLowerCase() === second.toLowerCase() ||
-              p.slug.toLowerCase() === second.toLowerCase()
+              p.slug.toLowerCase() === second.toLowerCase() ||
+              (p.seo?.urlSlug && p.seo.urlSlug.toLowerCase() === second.toLowerCase())
           );
           setSelectedProductId(foundProduct ? foundProduct.id : second);
           setIsLoginOpen(false);
@@ -522,7 +523,8 @@ const StoreContent: React.FC = () => {
       const directProduct = products.find(
         (p) =>
           p.id.toLowerCase() === first.toLowerCase() ||
-          p.slug.toLowerCase() === first.toLowerCase()
+          p.slug.toLowerCase() === first.toLowerCase() ||
+          (p.seo?.urlSlug && p.seo.urlSlug.toLowerCase() === first.toLowerCase())
       );
       if (directProduct) {
         setSelectedProductId(directProduct.id);

@@ -1,6 +1,10 @@
 User-agent: *
 Allow: /
+Allow: /api/google-merchant-feed.xml
 Disallow: /admin
+Disallow: /checkout
+Disallow: /account
+Disallow: /order-success
 Disallow: /api/
 
 Sitemap: https://redmode.in/sitemap.xml

@@ -35,6 +35,13 @@ import {
   isWhatsAppInteractionExpired,
   type WhatsAppInteractionType,
 } from './server/whatsappAutomation.ts';
+import {
+  resolveRequestBaseUrl,
+  buildRouteSeoMetadata,
+  injectSeoIntoHtml,
+  buildSitemapXml,
+  buildGoogleMerchantFeedXml,
+} from './server/seoHelpers.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -5783,14 +5790,9 @@ async function startServer() {
         'redmode_order_reminder_23h'
       ).trim(),
       reminderTemplateVariables: (() => {
-        const defaultVars = [
-          'customerName',
-          'orderId',
-          'itemsSummary',
-          'paymentMode',
-          'amount',
-          'deliveryAddress',
-        ];
+        // Matches approved Meta template `redmode_order_reminder_23h`:
+        // "Your COD order for {{1}} is still awaiting your confirmation."
+        const defaultVars = ['itemsSummary'];
         if (Array.isArray(waCfg.reminderTemplateVariables) && waCfg.reminderTemplateVariables.length > 0) {
           return waCfg.reminderTemplateVariables.map((v: any) => String(v || '').trim()).filter(Boolean);
         }
@@ -12824,48 +12826,45 @@ async function startServer() {
     }
   });
 
-  // Dynamic SEO Sitemap (includes core storefront categories, All Products, policy pages, and live published products)
+  // Dynamic SEO Sitemap (includes core storefront categories, All Products, policy pages, and live published products with image tags)
   app.get('/sitemap.xml', (req: Request, res: Response) => {
-    const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
-    const host = String(req.headers['x-forwarded-host'] || req.headers.host || 'redmode.in').split(',')[0].trim();
-    const baseUrl = `${proto}://${host}`;
-    const today = new Date().toISOString().slice(0, 10);
-
-    const staticPaths = [
-      { path: '/', priority: '1.0', changefreq: 'daily' },
-      { path: '/all-products', priority: '0.95', changefreq: 'daily' },
-      { path: '/kurti', priority: '0.9', changefreq: 'daily' },
-      { path: '/kurti-set', priority: '0.9', changefreq: 'daily' },
-      { path: '/trouser', priority: '0.9', changefreq: 'daily' },
-      { path: '/jewellery', priority: '0.85', changefreq: 'daily' },
-      { path: '/size-guide', priority: '0.5', changefreq: 'monthly' },
-      { path: '/faqs', priority: '0.5', changefreq: 'monthly' },
-      { path: '/shipping-delivery', priority: '0.4', changefreq: 'monthly' },
-      { path: '/returns-exchange', priority: '0.4', changefreq: 'monthly' },
-      { path: '/contact', priority: '0.5', changefreq: 'monthly' },
-      { path: '/stitching-services', priority: '0.6', changefreq: 'monthly' },
-    ];
-
-    const escapeXml = (s: string) =>
-      s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;');
-
-    const liveProducts = readServerProducts().filter((p: any) => p && p.published !== false && (p.slug || p.id));
-    const urlEntries = [
-      ...staticPaths.map(
-        (u) =>
-          `  <url>\n    <loc>${escapeXml(baseUrl + u.path)}</loc>\n    <lastmod>${today}</lastmod>\n    <changefreq>${u.changefreq}</changefreq>\n    <priority>${u.priority}</priority>\n  </url>`
-      ),
-      ...liveProducts.map((p: any) => {
-        const slug = encodeURIComponent(String(p.slug || p.id).trim());
-        const lastmod = p.updatedAt ? String(p.updatedAt).slice(0, 10) : today;
-        return `  <url>\n    <loc>${escapeXml(`${baseUrl}/product/${slug}`)}</loc>\n    <lastmod>${lastmod}</lastmod>\n    <changefreq>weekly</changefreq>\n    <priority>0.8</priority>\n  </url>`;
-      }),
-    ];
-
-    const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urlEntries.join('\n')}\n</urlset>\n`;
+    const baseUrl = resolveRequestBaseUrl(req);
+    const xml = buildSitemapXml(baseUrl, readServerProducts());
     res.setHeader('Content-Type', 'application/xml; charset=utf-8');
-    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.setHeader('Cache-Control', 'public, max-age=1800');
     return res.status(200).send(xml);
+  });
+
+  // Google Merchant Center Product Feed (RSS 2.0 XML for Free Google Shopping & Shopping Ads)
+  const serveMerchantFeed = (req: Request, res: Response) => {
+    const baseUrl = resolveRequestBaseUrl(req);
+    const feedXml = buildGoogleMerchantFeedXml(baseUrl, readServerProducts());
+    res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=1800');
+    return res.status(200).send(feedXml);
+  };
+  app.get('/google-merchant-feed.xml', serveMerchantFeed);
+  app.get('/api/google-merchant-feed.xml', serveMerchantFeed);
+
+  // Dynamic robots.txt pointing to active canonical host sitemap
+  app.get('/robots.txt', (req: Request, res: Response) => {
+    const baseUrl = resolveRequestBaseUrl(req);
+    const robots = [
+      'User-agent: *',
+      'Allow: /',
+      'Allow: /api/google-merchant-feed.xml',
+      'Disallow: /admin',
+      'Disallow: /checkout',
+      'Disallow: /account',
+      'Disallow: /order-success',
+      'Disallow: /api/',
+      '',
+      `Sitemap: ${baseUrl}/sitemap.xml`,
+      '',
+    ].join('\n');
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    return res.status(200).send(robots);
   });
 
   // Vite Middleware for development, or static files for production
@@ -12879,21 +12878,40 @@ async function startServer() {
   }
 
   const hasDist = fs.existsSync(path.join(distPath, 'index.html'));
+  const sendRouteAwareSeoHtml = (req: Request, res: Response, rawHtml: string) => {
+    const baseUrl = resolveRequestBaseUrl(req);
+    const seoPayload = buildRouteSeoMetadata({
+      pathname: req.path || '/',
+      baseUrl,
+      products: readServerProducts(),
+    });
+    const patchedHtml = injectSeoIntoHtml(rawHtml, seoPayload);
+    if (seoPayload.robots === 'noindex, nofollow') {
+      res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+    }
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    return res.status(200).send(patchedHtml);
+  };
 
   if (hasDist) {
-    app.use(express.static(distPath));
+    // Pass index: false so `/` and all HTML routes run through route-aware SEO meta + JSON-LD injection
+    app.use(express.static(distPath, { index: false }));
     app.get('*', (req: Request, res: Response) => {
+      if (req.path.startsWith('/api/')) {
+        return res.status(404).json({ success: false, message: 'API endpoint not found.' });
+      }
       const indexPath = path.join(distPath, 'index.html');
-      res.sendFile(indexPath, (err) => {
-        if (err && !res.headersSent) {
-          const rootHtml = path.resolve(appRoot, 'index.html');
-          if (fs.existsSync(rootHtml)) {
-            res.sendFile(rootHtml);
-          } else {
-            res.status(200).send('<!DOCTYPE html><html><head><meta charset="UTF-8"><title>REDMODE</title></head><body><div id="root"></div></body></html>');
-          }
-        }
-      });
+      const rootHtml = path.resolve(appRoot, 'index.html');
+      const targetFile = fs.existsSync(indexPath) ? indexPath : fs.existsSync(rootHtml) ? rootHtml : '';
+      if (targetFile) {
+        try {
+          const rawHtml = fs.readFileSync(targetFile, 'utf-8');
+          return sendRouteAwareSeoHtml(req, res, rawHtml);
+        } catch {}
+      }
+      const fallbackHtml =
+        '<!DOCTYPE html><html><head><meta charset="UTF-8"><title>REDMODE</title></head><body><div id="root"></div></body></html>';
+      return sendRouteAwareSeoHtml(req, res, fallbackHtml);
     });
   } else {
     try {
@@ -12902,17 +12920,48 @@ async function startServer() {
         server: { middlewareMode: true },
         appType: 'spa',
       });
+      // Inject route-aware SEO tags into dev HTML requests before Vite serves raw index.html
+      app.use(async (req: Request, res: Response, next: express.NextFunction) => {
+        const p = req.path || '/';
+        const accept = String(req.headers.accept || '');
+        if (
+          req.method === 'GET' &&
+          !p.startsWith('/api/') &&
+          !p.startsWith('/src/') &&
+          !p.startsWith('/@') &&
+          !p.startsWith('/node_modules/') &&
+          !p.startsWith('/uploads/') &&
+          !path.extname(p) &&
+          accept.includes('text/html')
+        ) {
+          try {
+            const rootHtmlPath = path.resolve(appRoot, 'index.html');
+            if (fs.existsSync(rootHtmlPath)) {
+              const template = fs.readFileSync(rootHtmlPath, 'utf-8');
+              const transformed = await vite.transformIndexHtml(req.originalUrl, template);
+              return sendRouteAwareSeoHtml(req, res, transformed);
+            }
+          } catch {}
+        }
+        return next();
+      });
       app.use(vite.middlewares);
     } catch (viteErr) {
       console.warn('Vite middleware could not be loaded, falling back to static root:', viteErr);
       const rootHtml = path.resolve(appRoot, 'index.html');
-      app.use(express.static(appRoot));
+      app.use(express.static(appRoot, { index: false }));
       app.get('*', (req: Request, res: Response) => {
-        if (fs.existsSync(rootHtml)) {
-          res.sendFile(rootHtml);
-        } else {
-          res.status(200).send('<!DOCTYPE html><html><head><meta charset="UTF-8"><title>REDMODE</title></head><body><div id="root"></div></body></html>');
+        if (req.path.startsWith('/api/')) {
+          return res.status(404).json({ success: false, message: 'API endpoint not found.' });
         }
+        if (fs.existsSync(rootHtml)) {
+          try {
+            return sendRouteAwareSeoHtml(req, res, fs.readFileSync(rootHtml, 'utf-8'));
+          } catch {}
+        }
+        const fallbackHtml =
+          '<!DOCTYPE html><html><head><meta charset="UTF-8"><title>REDMODE</title></head><body><div id="root"></div></body></html>';
+        return sendRouteAwareSeoHtml(req, res, fallbackHtml);
       });
     }
   }
