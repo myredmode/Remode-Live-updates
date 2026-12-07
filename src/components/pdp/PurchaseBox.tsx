@@ -127,12 +127,12 @@ export const PurchaseBox: React.FC<PurchaseBoxProps> = ({
           )}
         </div>
         {selectedColor && (
-          <p className="text-[11px] text-zinc-500 font-medium">
-            Variant: <strong className="text-zinc-800">{selectedColor}</strong>
+          <p className="text-xs text-zinc-600 font-medium">
+            Variant: <strong className="text-zinc-900">{selectedColor}</strong>
             {selectedSize ? ` • Size: ${selectedSize}` : ''}
           </p>
         )}
-        <p className="text-[11px] text-zinc-500">
+        <p className="text-xs text-zinc-600">
           Inclusive of GST • Standard Shipping Included
         </p>
       </div>
@@ -140,35 +140,35 @@ export const PurchaseBox: React.FC<PurchaseBoxProps> = ({
       <hr className="border-zinc-200" />
 
       {/* Dynamic Delivery Information */}
-      <div className="space-y-2.5 text-xs">
+      <div className="space-y-3 text-xs">
         <div className="flex items-start gap-2 text-zinc-800">
           <Truck className="w-4 h-4 text-zinc-700 shrink-0 mt-0.5" />
           <div>
-            <p className="font-bold text-zinc-900">
+            <p className="font-bold text-zinc-950">
               FREE Delivery by{' '}
               <span className="text-emerald-700 font-extrabold">{deliveryDateString}</span>
             </p>
-            <p className="text-[11px] text-zinc-500 mt-0.5">
-              Order within <span className="font-semibold text-zinc-800">3 hrs 45 mins</span> for same-day dispatch from Meerut hub.
+            <p className="text-xs text-zinc-600 mt-1">
+              Order within <span className="font-semibold text-zinc-900">3 hrs 45 mins</span> for same-day dispatch from Meerut hub.
             </p>
           </div>
         </div>
 
         {/* Pincode Checker */}
         <div className="pt-1">
-          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-zinc-600 mb-1.5">
-            <MapPin className="w-3.5 h-3.5 text-zinc-500" />
+          <div className="flex items-center gap-2 text-xs font-semibold text-zinc-700 mb-2">
+            <MapPin className="w-3.5 h-3.5 text-zinc-600" />
             <span>Deliver to your location</span>
           </div>
 
-          <form onSubmit={handlePincodeSubmit} className="flex gap-1.5">
+          <form onSubmit={handlePincodeSubmit} className="flex gap-2">
             <input
               type="text"
               maxLength={6}
               value={pincode}
               onChange={(e) => setPincode(e.target.value.replace(/\D/g, ''))}
               placeholder="Enter 6-digit Pincode"
-              className="flex-1 px-3 py-2 text-xs border border-zinc-300 bg-zinc-50 text-zinc-900 placeholder:text-zinc-400 focus:outline-none focus:border-zinc-950 focus:bg-white rounded-none"
+              className="flex-1 px-3 py-2 text-xs border border-zinc-300 bg-zinc-50 text-zinc-900 placeholder:text-zinc-500 focus:outline-none focus:border-zinc-950 focus:bg-white rounded-none"
             />
             <button
               type="submit"
@@ -192,7 +192,7 @@ export const PurchaseBox: React.FC<PurchaseBoxProps> = ({
                   <div>
                     <span className="font-semibold">{pincodeResult.message}</span>
                     {pincodeResult.deliveryDate && (
-                      <span className="block text-[11px] text-emerald-800">
+                      <span className="block text-xs text-emerald-800 mt-0.5">
                         Expected by {pincodeResult.deliveryDate} via Shipmozo Express.
                       </span>
                     )}
@@ -307,7 +307,7 @@ export const PurchaseBox: React.FC<PurchaseBoxProps> = ({
             <button
               type="button"
               onClick={onViewBag}
-              className="font-bold underline text-emerald-800 hover:text-emerald-950 uppercase text-[11px] tracking-wider"
+              className="font-bold underline text-emerald-800 hover:text-emerald-950 uppercase text-xs tracking-wider"
             >
               View Bag →
             </button>
@@ -316,30 +316,30 @@ export const PurchaseBox: React.FC<PurchaseBoxProps> = ({
       </div>
 
       {/* Payment Options Callout */}
-      <div className="bg-zinc-50 border border-zinc-200 p-3 space-y-2 text-xs">
-        <div className="flex items-center gap-2 font-bold text-zinc-900">
+      <div className="bg-zinc-50 border border-zinc-200 p-4 space-y-2 text-xs">
+        <div className="flex items-center gap-2 font-bold text-zinc-950">
           <Banknote className="w-4 h-4 text-zinc-700" />
           <span>Payment Methods:</span>
         </div>
-        <div className="grid grid-cols-2 gap-2 text-[11px] text-zinc-600">
+        <div className="grid grid-cols-2 gap-2 text-xs text-zinc-700">
           <div className="flex items-center gap-1.5">
-            <Check className="w-3 h-3 text-emerald-600" />
+            <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
             <span>Cash on Delivery</span>
           </div>
           <div className="flex items-center gap-1.5">
-            <Check className="w-3 h-3 text-emerald-600" />
+            <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
             <span>Instant UPI / GPay</span>
           </div>
           <div className="flex items-center gap-1.5">
-            <Check className="w-3 h-3 text-emerald-600" />
+            <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
             <span>Credit & Debit Cards</span>
           </div>
           <div className="flex items-center gap-1.5">
-            <Check className="w-3 h-3 text-emerald-600" />
+            <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
             <span>Net Banking</span>
           </div>
         </div>
-        <p className="text-[10px] text-rose-700 font-semibold pt-1 border-t border-zinc-200">
+        <p className="text-xs text-rose-700 font-semibold pt-2 border-t border-zinc-200">
           ★ Pay Online & Get Extra ₹50 Instant Prepaid Discount.
         </p>
       </div>

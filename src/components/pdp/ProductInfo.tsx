@@ -88,19 +88,19 @@ export const ProductInfo: React.FC<ProductInfoProps> = ({
     <div id="product-center-info" className="flex flex-col space-y-6">
       <div className="space-y-1.5">
         {/* Main Product Title */}
-        <h1 className="font-sans text-xl sm:text-2xl font-bold uppercase tracking-wider text-zinc-950 leading-snug">
+        <h1 className="font-sans text-2xl sm:text-3xl font-bold uppercase tracking-wider text-zinc-950 leading-snug">
           {product.name}
         </h1>
 
         {/* Fancy Color Name */}
-        <p className="text-xs font-semibold uppercase tracking-widest text-zinc-500">
+        <p className="text-xs font-semibold uppercase tracking-widest text-zinc-600">
           {(selectedColor || product.color || 'Standard').toUpperCase()}
         </p>
 
         {/* Pricing & Tax Row */}
-        <div className="flex items-baseline gap-2 sm:gap-2.5 flex-wrap pt-1">
+        <div className="flex items-baseline gap-2 sm:gap-3 flex-wrap pt-1">
           {currentMrp > currentPrice && (
-            <span className="text-sm sm:text-base text-zinc-400 line-through font-normal">
+            <span className="text-sm sm:text-base text-zinc-500 line-through font-normal">
               ₹{currentMrp.toLocaleString('en-IN')}
             </span>
           )}
@@ -112,7 +112,7 @@ export const ProductInfo: React.FC<ProductInfoProps> = ({
               {currentDiscountPercent}% OFF
             </span>
           )}
-          <span className="text-[10px] sm:text-xs text-zinc-400 font-normal tracking-tight">
+          <span className="text-xs text-zinc-600 font-normal tracking-tight">
             incl. of all taxes
           </span>
         </div>
@@ -120,39 +120,39 @@ export const ProductInfo: React.FC<ProductInfoProps> = ({
 
       {/* Available Special Offers & Coupons Card */}
       <div className="bg-zinc-50/80 border border-zinc-200 p-4 space-y-3">
-        <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-zinc-900">
+        <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-zinc-950">
           <Tag className="w-4 h-4 text-rose-700" />
           <span>Available Offers & Instant Discounts</span>
         </div>
 
         <div className="space-y-2">
           {/* Automatic Storewide Offer */}
-          <div className="flex items-start justify-between gap-3 p-2.5 bg-white border border-zinc-200 text-xs">
-            <div className="space-y-0.5">
-              <span className="inline-block px-1.5 py-0.5 bg-rose-100 text-rose-800 text-[10px] font-bold rounded">
+          <div className="flex items-start justify-between gap-3 p-3 bg-white border border-zinc-200 text-xs">
+            <div className="space-y-1">
+              <span className="inline-block px-2 py-0.5 bg-rose-100 text-rose-800 text-[11px] font-bold rounded">
                 AUTO-APPLIED
               </span>
-              <p className="font-semibold text-zinc-900">
+              <p className="font-semibold text-zinc-950">
                 Get extra {autoDiscountPercent}% OFF on orders ₹{autoDiscountThreshold}+
               </p>
-              <p className="text-[11px] text-zinc-500">
+              <p className="text-xs text-zinc-600">
                 Discount applies automatically in your shopping bag.
               </p>
             </div>
           </div>
 
           {/* Instant Coupon REDMODE10 */}
-          <div className="flex items-center justify-between gap-3 p-2.5 bg-white border border-dashed border-rose-300 text-xs">
-            <div className="space-y-0.5">
+          <div className="flex items-center justify-between gap-3 p-3 bg-white border border-dashed border-rose-300 text-xs">
+            <div className="space-y-1">
               <div className="flex items-center gap-2">
                 <span className="font-mono font-bold text-rose-700 bg-rose-50 px-2 py-0.5 border border-rose-200">
                   REDMODE10
                 </span>
-                <span className="text-[11px] font-semibold text-zinc-800">
+                <span className="text-xs font-semibold text-zinc-900">
                   10% Instant Discount
                 </span>
               </div>
-              <p className="text-[11px] text-zinc-500">
+              <p className="text-xs text-zinc-600">
                 Valid on all prepaid and COD orders.
               </p>
             </div>

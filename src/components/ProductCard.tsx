@@ -358,10 +358,10 @@ export const ProductCard: React.FC<ProductCardProps> = ({
           />
         )}
 
-        {/* Top-Left Subtle Badge (Matching Reference: e.g. First Time on Discount, Price Drop) */}
+        {/* Top-Left Subtle Badge */}
         {!photoOnly && badgeText && (
           <div className="absolute top-2 left-2 z-10 pointer-events-none">
-            <span className="font-sans text-[8.5px] sm:text-[9px] tracking-wider uppercase font-medium text-white bg-zinc-950/85 px-2 py-0.5 select-none">
+            <span className="font-sans text-[11px] tracking-wider uppercase font-medium text-white bg-zinc-950/90 px-2 py-0.5 select-none">
               {badgeText}
             </span>
           </div>
@@ -389,7 +389,7 @@ export const ProductCard: React.FC<ProductCardProps> = ({
         {/* Clean minimal Out of Stock tag (keeps photo uncluttered) */}
         {isOutOfStock && (
           <div className="absolute left-2 bottom-2 z-10 pointer-events-none">
-            <span className="font-sans inline-block bg-zinc-950/85 text-white text-[9px] sm:text-[10px] uppercase tracking-[0.14em] px-2 py-1 font-medium">
+            <span className="font-sans inline-block bg-zinc-950/90 text-white text-[11px] uppercase tracking-[0.14em] px-2 py-1 font-medium">
               Out of Stock
             </span>
           </div>
@@ -400,10 +400,10 @@ export const ProductCard: React.FC<ProductCardProps> = ({
       {!photoOnly && isSizeSelectorOpen && (
         <div
           onClick={(e) => e.stopPropagation()}
-          className="bg-white border-t border-b border-zinc-200 px-3 py-2.5 transition-all duration-200"
+          className="bg-white border-t border-b border-zinc-200 px-4 py-3 transition-all duration-200"
         >
           <div className="flex items-center justify-between mb-2">
-            <span className="font-sans text-[10px] uppercase tracking-wider font-semibold text-zinc-900">
+            <span className="font-sans text-xs uppercase tracking-wider font-semibold text-zinc-900">
               SELECT SIZE
             </span>
             <button
@@ -469,20 +469,20 @@ export const ProductCard: React.FC<ProductCardProps> = ({
         </div>
       )}
 
-      {/* PRODUCT INFORMATION (Exact Reference Hierarchy) */}
+      {/* PRODUCT INFORMATION (4/8/16 Spacing & Clear Typography Scale) */}
       {!photoOnly && (
-        <div className="pt-2 sm:pt-2.5 px-0.5 sm:px-1 pb-1 flex-1 flex flex-col justify-between text-zinc-900 bg-white">
+        <div className="pt-3 px-1 pb-2 flex-1 flex flex-col justify-between text-zinc-900 bg-white">
           <div className="space-y-1">
             {/* 2. PRODUCT TITLE & QUICK ACTION BAG / NOTIFY ICON */}
-            <div className="flex items-center justify-between gap-1.5">
-              <h3 className="font-sans text-xs sm:text-[13px] font-normal text-zinc-900 tracking-normal truncate flex-1 leading-snug">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="font-sans text-xs sm:text-sm font-medium text-zinc-950 tracking-normal truncate flex-1 leading-snug">
                 {displayTitle}
               </h3>
               {isOutOfStock ? (
                 <button
                   type="button"
                   onClick={handleNotifyMeClick}
-                  className={`px-2 py-0.5 text-[10px] font-medium flex items-center gap-1 border transition-all duration-300 ease-out active:scale-95 cursor-pointer shrink-0 ${
+                  className={`px-2 py-1 text-xs font-medium flex items-center gap-1 border transition-all duration-300 ease-out active:scale-95 cursor-pointer shrink-0 ${
                     isAnimatingNotify ? 'scale-105' : 'scale-100'
                   } ${
                     isNotified
@@ -502,42 +502,42 @@ export const ProductCard: React.FC<ProductCardProps> = ({
                 <button
                   type="button"
                   onClick={handleBagIconClick}
-                  className="p-0.5 text-zinc-400 hover:text-zinc-950 transition cursor-pointer shrink-0"
+                  className="p-1 text-zinc-500 hover:text-zinc-950 transition cursor-pointer shrink-0"
                   title="Quick Add to Bag"
                   aria-label="Quick Add to Bag"
                 >
-                  <ShoppingBag className="w-3.5 h-3.5 stroke-[1.2]" />
+                  <ShoppingBag className="w-3.5 h-3.5 stroke-[1.3]" />
                 </button>
               )}
             </div>
 
             {/* 3. OPTIONAL PRODUCT VARIANT / COLOR / SHORT DETAIL */}
             {/* Mobile: Do not show color on outside card. Desktop: Show full detail with color */}
-            <p className="font-sans text-[11px] sm:text-xs text-zinc-500 font-normal truncate leading-tight">
+            <p className="font-sans text-xs text-zinc-600 font-normal truncate leading-tight">
               <span className="md:hidden">{product.subcategory || product.fabric || ''}</span>
               <span className="hidden md:inline">{subtitleDetail}</span>
             </p>
 
             {/* 4, 5, 6. PRICE DISPLAY: Original MRP strikethrough, Current Price bold, Discount in red */}
-            <div className="flex items-baseline gap-1.5 sm:gap-2 font-sans pt-0.5">
+            <div className="flex items-baseline gap-2 font-sans pt-1">
               {cardMrp > cardPrice && (
-                <span className="text-[11px] sm:text-xs text-zinc-400 line-through font-normal">
+                <span className="text-xs text-zinc-500 line-through font-normal">
                   {formatPrice(cardMrp)}
                 </span>
               )}
-              <span className="text-xs sm:text-[13px] font-semibold text-zinc-950">
+              <span className="text-sm font-bold text-zinc-950">
                 {formatPrice(cardPrice)}
               </span>
               {discountPercent > 0 && (
-                <span className="text-[11px] sm:text-xs font-semibold text-rose-600">
-                  {discountPercent}%
+                <span className="text-xs font-semibold text-rose-700">
+                  {discountPercent}% OFF
                 </span>
               )}
             </div>
 
             {/* 7. COLOR SWATCHES (Visible on desktop; hidden on mobile per user specification) */}
             {!hideColorOptions && hasMultipleColors && displayedSwatches.length > 0 && (
-              <div className="hidden md:flex items-center gap-1.5 pt-1">
+              <div className="hidden md:flex items-center gap-2 pt-2">
                 {displayedSwatches.map((opt) => {
                   const hex = getColorHex(opt.name);
                   const isMulti = opt.name.toLowerCase().includes('multi');
@@ -569,7 +569,7 @@ export const ProductCard: React.FC<ProductCardProps> = ({
                   );
                 })}
                 {remainingColorsCount > 0 && (
-                  <span className="text-[10px] text-zinc-500 font-normal select-none">
+                  <span className="text-xs text-zinc-600 font-normal select-none">
                     +{remainingColorsCount}
                   </span>
                 )}

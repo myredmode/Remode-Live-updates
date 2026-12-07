@@ -216,11 +216,89 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    function isValidAnalyticsEvent(data) {
+      return data is map &&
+        data.keys().hasAll(['id', 'eventType', 'toView', 'urlPath', 'timestamp', 'sessionId', 'referrer']) &&
+        data.keys().hasOnly([
+          'id', 'eventType', 'fromView', 'toView', 'categorySlug', 'categoryName',
+          'subcategorySlug', 'productId', 'productName', 'productPrice',
+          'searchQuery', 'urlPath', 'timestamp', 'sessionId', 'referrer',
+          'device', 'createdAt'
+        ]) &&
+        data.id is string && data.id.size() > 0 && data.id.size() <= 128 &&
+        data.eventType in ['view_change', 'category_view', 'product_view', 'search'] &&
+        data.toView is string && data.toView.size() > 0 && data.toView.size() <= 100 &&
+        data.urlPath is string && data.urlPath.size() <= 500 &&
+        data.timestamp is string && data.timestamp.size() <= 64 &&
+        data.sessionId is string && data.sessionId.size() > 0 && data.sessionId.size() <= 128 &&
+        data.referrer is string && data.referrer.size() <= 500 &&
+        (!('fromView' in data) || data.fromView == null || (data.fromView is string && data.fromView.size() <= 100)) &&
+        (!('categorySlug' in data) || data.categorySlug == null || (data.categorySlug is string && data.categorySlug.size() <= 128)) &&
+        (!('categoryName' in data) || data.categoryName == null || (data.categoryName is string && data.categoryName.size() <= 200)) &&
+        (!('subcategorySlug' in data) || data.subcategorySlug == null || (data.subcategorySlug is string && data.subcategorySlug.size() <= 128)) &&
+        (!('productId' in data) || data.productId == null || (data.productId is string && data.productId.size() <= 128)) &&
+        (!('productName' in data) || data.productName == null || (data.productName is string && data.productName.size() <= 300)) &&
+        (!('productPrice' in data) || data.productPrice == null || (data.productPrice is number && data.productPrice >= 0)) &&
+        (!('searchQuery' in data) || data.searchQuery == null || (data.searchQuery is string && data.searchQuery.size() <= 200)) &&
+        (!('device' in data) || data.device == null || data.device is map) &&
+        (!('createdAt' in data) || data.createdAt == request.time);
+    }
+
+    function isValidAnalyticsCategory(data) {
+      return data is map &&
+        data.keys().hasAll(['categorySlug', 'categoryName', 'views', 'lastViewedAt', 'updatedAt']) &&
+        data.keys().hasOnly(['categorySlug', 'categoryName', 'views', 'lastViewedAt', 'updatedAt']) &&
+        data.categorySlug is string && data.categorySlug.size() > 0 && data.categorySlug.size() <= 128 &&
+        data.categoryName is string && data.categoryName.size() > 0 && data.categoryName.size() <= 200 &&
+        data.views is number && data.views >= 1 &&
+        data.lastViewedAt is string && data.lastViewedAt.size() <= 64 &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidAnalyticsProduct(data) {
+      return data is map &&
+        data.keys().hasAll(['productId', 'productName', 'views', 'lastViewedAt', 'updatedAt']) &&
+        data.keys().hasOnly(['productId', 'productName', 'categorySlug', 'views', 'lastViewedAt', 'updatedAt']) &&
+        data.productId is string && data.productId.size() > 0 && data.productId.size() <= 128 &&
+        data.productName is string && data.productName.size() > 0 && data.productName.size() <= 300 &&
+        (!('categorySlug' in data) || data.categorySlug == null || (data.categorySlug is string && data.categorySlug.size() <= 128)) &&
+        data.views is number && data.views >= 1 &&
+        data.lastViewedAt is string && data.lastViewedAt.size() <= 64 &&
+        data.updatedAt == request.time;
+    }
+
     match /analytics_events/{eventId} {
-      allow get, list: if true;
-      allow create: if request.resource.data is map &&
-        request.resource.data.type is string;
+      allow get, list: if isAdmin();
+      allow create: if eventId is string && eventId.size() > 0 && eventId.size() <= 128 &&
+        isValidAnalyticsEvent(request.resource.data) &&
+        request.resource.data.id == eventId;
       allow update, delete: if false;
+    }
+
+    match /analytics_categories/{categorySlug} {
+      allow get, list: if isAdmin();
+      allow create: if categorySlug is string && categorySlug.size() > 0 && categorySlug.size() <= 128 &&
+        isValidAnalyticsCategory(request.resource.data) &&
+        request.resource.data.categorySlug == categorySlug &&
+        request.resource.data.views == 1;
+      allow update: if categorySlug is string && categorySlug.size() > 0 && categorySlug.size() <= 128 &&
+        isValidAnalyticsCategory(request.resource.data) &&
+        request.resource.data.categorySlug == resource.data.categorySlug &&
+        (!(resource.data.views is number) || request.resource.data.views == resource.data.views + 1);
+      allow delete: if isAdmin();
+    }
+
+    match /analytics_products/{productId} {
+      allow get, list: if isAdmin();
+      allow create: if productId is string && productId.size() > 0 && productId.size() <= 128 &&
+        isValidAnalyticsProduct(request.resource.data) &&
+        request.resource.data.productId == productId &&
+        request.resource.data.views == 1;
+      allow update: if productId is string && productId.size() > 0 && productId.size() <= 128 &&
+        isValidAnalyticsProduct(request.resource.data) &&
+        request.resource.data.productId == resource.data.productId &&
+        (!(resource.data.views is number) || request.resource.data.views == resource.data.views + 1);
+      allow delete: if isAdmin();
     }
 
     match /analytics_sessions/{sessionId} {

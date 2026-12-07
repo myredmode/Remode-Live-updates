@@ -98,9 +98,9 @@ export const HomeView: React.FC = () => {
       <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/15 to-transparent pointer-events-none group-hover:from-black/90 transition-all duration-300" />
 
       {/* Rare Rabbit Style Minimal Typography at Bottom Center */}
-      <div className="absolute inset-x-0 bottom-8 lg:bottom-12 px-3 text-center flex flex-col items-center justify-end pointer-events-none space-y-1">
+      <div className="absolute inset-x-0 bottom-8 lg:bottom-12 px-4 text-center flex flex-col items-center justify-end pointer-events-none space-y-2">
         {/* Optional Starting Price / Subtitle Tagline */}
-        <span className="text-[10px] lg:text-[11px] font-semibold tracking-[0.2em] text-zinc-300 uppercase drop-shadow-sm transition-transform duration-300 group-hover:-translate-y-0.5">
+        <span className="text-xs font-semibold tracking-[0.2em] text-zinc-200 uppercase drop-shadow-sm transition-transform duration-300 group-hover:-translate-y-0.5">
           {cat.tagline ||
             (cat.slug === 'kurti'
               ? `STARTING AT ${formatPrice(749)}`
@@ -111,8 +111,8 @@ export const HomeView: React.FC = () => {
               : `STARTING AT ${formatPrice(499)}`)}
         </span>
 
-        {/* Category Name in Bold with Elegant Underline (Rare Rabbit Exact Look) */}
-        <h2 className="text-sm lg:text-base xl:text-lg font-bold tracking-[0.16em] uppercase text-white drop-shadow-md underline underline-offset-8 decoration-white/70 group-hover:decoration-white transition-all">
+        {/* Category Name in Bold with Elegant Underline (Clear >= 1.5x Heading Contrast) */}
+        <h2 className="text-lg lg:text-xl xl:text-2xl font-bold tracking-[0.16em] uppercase text-white drop-shadow-md underline underline-offset-8 decoration-white/75 group-hover:decoration-white transition-all">
           {cat.name.toUpperCase()}
         </h2>
       </div>
@@ -155,9 +155,9 @@ export const HomeView: React.FC = () => {
             <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/25 to-transparent pointer-events-none" />
 
             {/* Typography at Bottom Center */}
-            <div className="absolute inset-x-0 bottom-8 px-4 text-center flex flex-col items-center justify-center pointer-events-none space-y-1">
+            <div className="absolute inset-x-0 bottom-8 px-4 text-center flex flex-col items-center justify-center pointer-events-none space-y-2">
               {/* Top Tagline / Starting Price */}
-              <span className="text-[10px] font-semibold tracking-[0.24em] text-zinc-300 uppercase drop-shadow-md">
+              <span className="text-xs font-semibold tracking-[0.22em] text-zinc-200 uppercase drop-shadow-md">
                 {cat.tagline ||
                   (cat.slug === 'kurti'
                     ? `STARTING AT JUST ${formatPrice(749)}`
@@ -169,12 +169,12 @@ export const HomeView: React.FC = () => {
               </span>
 
               {/* Main Bold Category Headline */}
-              <h1 className="text-3xl font-bold uppercase tracking-wider text-white drop-shadow-[0_2px_12px_rgba(0,0,0,0.8)]">
+              <h2 className="text-3xl font-bold uppercase tracking-wider text-white drop-shadow-[0_2px_12px_rgba(0,0,0,0.8)]">
                 {cat.name.toUpperCase()}
-              </h1>
+              </h2>
 
               {/* Action Callout */}
-              <span className="text-[10px] text-white/90 tracking-[0.18em] uppercase font-medium pt-1 underline underline-offset-4 decoration-white/60">
+              <span className="text-xs text-white/95 tracking-[0.18em] uppercase font-medium pt-1 underline underline-offset-4 decoration-white/70">
                 EXPLORE COLLECTION →
               </span>
             </div>

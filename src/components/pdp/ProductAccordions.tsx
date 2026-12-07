@@ -83,11 +83,11 @@ export const ProductAccordions: React.FC<ProductAccordionsProps> = ({
             </p>
 
             {product.highlights && product.highlights.length > 0 && (
-              <div className="pt-2 border-t border-zinc-100 space-y-1.5">
-                <strong className="block text-zinc-900 font-bold uppercase tracking-wider text-[11px]">
+              <div className="pt-3 border-t border-zinc-100 space-y-2">
+                <strong className="block text-zinc-950 font-bold uppercase tracking-wider text-xs">
                   Product Highlights
                 </strong>
-                <ul className="space-y-1 text-xs text-zinc-700">
+                <ul className="space-y-1.5 text-xs sm:text-sm text-zinc-700">
                   {product.highlights.map((bullet, idx) => (
                     <li key={idx} className="flex items-start gap-2">
                       <span className="text-emerald-600 font-bold leading-5">•</span>
@@ -98,11 +98,11 @@ export const ProductAccordions: React.FC<ProductAccordionsProps> = ({
               </div>
             )}
 
-            <div className="p-3 bg-zinc-50 border border-zinc-200 text-xs text-zinc-700 space-y-1 mt-2">
-              <strong className="block text-zinc-900 font-bold uppercase tracking-wider text-[11px]">
+            <div className="p-4 bg-zinc-50 border border-zinc-200 text-xs text-zinc-700 space-y-1.5 mt-3">
+              <strong className="block text-zinc-950 font-bold uppercase tracking-wider text-xs">
                 The REDMODE Artisanal Standard
               </strong>
-              <p className="text-[11px] text-zinc-600 leading-relaxed">
+              <p className="text-xs text-zinc-600 leading-relaxed">
                 Each piece is carefully crafted using azo-free dyes and tailored by master craftsmen in India. Minor variations in motifs are natural hallmarks of authentic artisanal work.
               </p>
             </div>

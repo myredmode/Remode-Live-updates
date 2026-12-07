@@ -381,38 +381,43 @@ export class AnalyticsService {
 
   private static async pushToFirestore(event: NavigationEvent): Promise<void> {
     try {
+      const safeStr = (val: string | null | undefined, max: number): string | null =>
+        typeof val === 'string' && val.length > 0 ? val.slice(0, max) : null;
+
       // 1. Write the individual event doc into analytics_events collection
-      const eventDocRef = doc(db, 'analytics_events', event.id);
+      const safeEventId = event.id.slice(0, 128);
+      const eventDocRef = doc(db, 'analytics_events', safeEventId);
       await setDoc(eventDocRef, {
-        id: event.id,
+        id: safeEventId,
         eventType: event.eventType,
-        fromView: event.fromView || null,
-        toView: event.toView,
-        categorySlug: event.categorySlug || null,
-        categoryName: event.categoryName || null,
-        subcategorySlug: event.subcategorySlug || null,
-        productId: event.productId || null,
-        productName: event.productName || null,
-        productPrice: event.productPrice || null,
-        searchQuery: event.searchQuery || null,
-        urlPath: event.urlPath,
-        timestamp: event.timestamp,
-        sessionId: event.sessionId,
-        referrer: event.referrer,
+        fromView: safeStr(event.fromView, 100),
+        toView: (event.toView || 'home').slice(0, 100),
+        categorySlug: safeStr(event.categorySlug, 128),
+        categoryName: safeStr(event.categoryName, 200),
+        subcategorySlug: safeStr(event.subcategorySlug, 128),
+        productId: safeStr(event.productId, 128),
+        productName: safeStr(event.productName, 300),
+        productPrice: typeof event.productPrice === 'number' && event.productPrice >= 0 ? event.productPrice : null,
+        searchQuery: safeStr(event.searchQuery, 200),
+        urlPath: (event.urlPath || '/').slice(0, 500),
+        timestamp: (event.timestamp || new Date().toISOString()).slice(0, 64),
+        sessionId: (event.sessionId || 'session').slice(0, 128),
+        referrer: (event.referrer || 'direct').slice(0, 500),
         device: event.device || null,
         createdAt: serverTimestamp(),
       });
 
       // 2. If it is a category view, update category analytics counter doc in Firestore
-      if (event.categorySlug) {
-        const catStatRef = doc(db, 'analytics_categories', event.categorySlug);
+      const safeCategorySlug = safeStr(event.categorySlug, 128);
+      if (safeCategorySlug) {
+        const catStatRef = doc(db, 'analytics_categories', safeCategorySlug);
         await setDoc(
           catStatRef,
           {
-            categorySlug: event.categorySlug,
-            categoryName: event.categoryName || event.categorySlug,
+            categorySlug: safeCategorySlug,
+            categoryName: (event.categoryName || safeCategorySlug).slice(0, 200),
             views: increment(1),
-            lastViewedAt: event.timestamp,
+            lastViewedAt: (event.timestamp || new Date().toISOString()).slice(0, 64),
             updatedAt: serverTimestamp(),
           },
           { merge: true }
@@ -420,23 +425,24 @@ export class AnalyticsService {
       }
 
       // 3. If it is a product view, update product analytics doc and increment product views
-      if (event.productId) {
-        const prodStatRef = doc(db, 'analytics_products', event.productId);
+      const safeProductId = safeStr(event.productId, 128);
+      if (safeProductId) {
+        const prodStatRef = doc(db, 'analytics_products', safeProductId);
         await setDoc(
           prodStatRef,
           {
-            productId: event.productId,
-            productName: event.productName || event.productId,
-            categorySlug: event.categorySlug || null,
+            productId: safeProductId,
+            productName: (event.productName || safeProductId).slice(0, 300),
+            categorySlug: safeCategorySlug,
             views: increment(1),
-            lastViewedAt: event.timestamp,
+            lastViewedAt: (event.timestamp || new Date().toISOString()).slice(0, 64),
             updatedAt: serverTimestamp(),
           },
           { merge: true }
         );
 
         // Also increment `views` on the product catalog document if it already exists
-        const catalogProdRef = doc(db, 'products', event.productId);
+        const catalogProdRef = doc(db, 'products', safeProductId);
         await updateDoc(catalogProdRef, {
           views: increment(1),
         }).catch(() => {
