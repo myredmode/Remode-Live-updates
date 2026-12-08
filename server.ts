@@ -1479,6 +1479,39 @@ function buildDelhiveryThermalLabelHtml(params: {
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
+
+  // Canonical host & HTTPS enforcement (https://redmode.in only; preserves localhost, *.run.app & internal probes)
+  app.use((req: Request, res: Response, next: express.NextFunction) => {
+    if (req.path === '/api/health') {
+      return next();
+    }
+    const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    const hostname = rawHost.replace(/:\d+$/, '');
+
+    // Only enforce canonical redirect for our custom production domain(s)
+    if (hostname !== 'redmode.in' && hostname !== 'www.redmode.in') {
+      return next();
+    }
+
+    const forwardedProto = String(req.headers['x-forwarded-proto'] || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    const isPlainHttp = forwardedProto === 'http';
+    const isWwwHost = hostname === 'www.redmode.in';
+
+    if (isWwwHost || isPlainHttp) {
+      const rawUrl = req.originalUrl || '/';
+      const safePath = rawUrl.startsWith('//') ? `/${rawUrl.replace(/^\/+/, '')}` : rawUrl;
+      const statusCode = req.method === 'GET' || req.method === 'HEAD' ? 301 : 308;
+      return res.redirect(statusCode, `https://redmode.in${safePath}`);
+    }
+
+    return next();
+  });
   
   // Port binding:
   // - Standalone Production Google Cloud Run (Docker sets REDMODE_STANDALONE_CLOUD_RUN=true): honor Cloud Run's PORT (8080).
