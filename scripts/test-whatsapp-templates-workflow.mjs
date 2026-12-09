@@ -28,6 +28,9 @@ const MOCK_UPSTREAM_PORT = 3998;
 const VERIFY_TOKEN = 'redmode_wa_verify_2026';
 const META_APP_SECRET = 'test_meta_app_secret_templates_2026';
 const TEST_META_TOKEN = 'EAATEST_TEMPLATES_7_ACTIVE_TOKEN_99999';
+const TEST_ADMIN_PASSWORD = crypto.randomBytes(12).toString('hex');
+const TEST_SHIPPING_SECRET = 'test_shipping_wh_templates_2026';
+let sharedAdminHeaders = { 'Content-Type': 'application/json' };
 
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'redmode-wa-7tpl-'));
 const backendDataDir = path.join(tempRoot, 'backend-data');
@@ -269,12 +272,13 @@ function makeOrder(id, overrides = {}) {
         price: 1299,
       },
     ],
+    _syntheticWhatsappFixture: true,
     ...overrides,
   };
 }
 
 async function getOrder(id) {
-  const res = await fetch(`http://127.0.0.1:${BACKEND_PORT}/api/orders`);
+  const res = await fetch(`http://127.0.0.1:${BACKEND_PORT}/api/orders`, { headers: sharedAdminHeaders });
   const data = await res.json();
   return (data.orders || []).find((o) => o.id === id);
 }
@@ -314,6 +318,8 @@ async function main() {
       HOST: '127.0.0.1',
       REDMODE_DATA_DIR: backendDataDir,
       ALLOW_LOCAL_TEST_ENDPOINTS: 'true',
+      ADMIN_MASTER_PASSWORD: TEST_ADMIN_PASSWORD,
+      DELHIVERY_WEBHOOK_SECRET: TEST_SHIPPING_SECRET,
       WHATSAPP_TEST_API_ENDPOINT: `http://127.0.0.1:${MOCK_UPSTREAM_PORT}/v21.0`,
       DELHIVERY_TEST_BASE_URL: `http://127.0.0.1:${MOCK_UPSTREAM_PORT}`,
       WHATSAPP_APP_SECRET: META_APP_SECRET,
@@ -322,14 +328,14 @@ async function main() {
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
-  await waitForHttp(`http://127.0.0.1:${BACKEND_PORT}/api/orders`);
+  await waitForHttp(`http://127.0.0.1:${BACKEND_PORT}/api/settings/public`);
 
   const loginRes = await fetch(`http://127.0.0.1:${BACKEND_PORT}/api/admin/login`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       username: 'myredmode@gmail.com',
-      password: process.env.ADMIN_MASTER_PASSWORD || 'RedMode@100',
+      password: TEST_ADMIN_PASSWORD,
     }),
   });
   const loginJson = await loginRes.json();
@@ -338,6 +344,7 @@ async function main() {
     'Content-Type': 'application/json',
     Authorization: `Bearer ${loginJson.token}`,
   };
+  sharedAdminHeaders = adminHeaders;
 
   let passed = 0;
   const step = async (idx, name, fn) => {
@@ -629,19 +636,19 @@ async function main() {
     const createdOrder = (await createdRes.json()).order;
 
     const beforeWebCxl = mockState.metaMessagesSent.length;
-    await fetch(`http://127.0.0.1:${BACKEND_PORT}/api/orders`, {
+    await fetch(`http://127.0.0.1:${BACKEND_PORT}/api/customer/orders/${encodeURIComponent(webCxlId)}/cancel`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ order: { ...createdOrder, orderStatus: 'Cancelled' } }),
+      body: JSON.stringify({ phone: '9876500005', pincode: '700016', reason: 'Cancelled via website' }),
     });
     assert.equal(mockState.metaMessagesSent.length, beforeWebCxl + 1);
     assert.equal(mockState.metaMessagesSent.at(-1).payload.template.name, 'redmode_order_cancelled');
 
     // Repeat website cancel POST must NOT resend
-    await fetch(`http://127.0.0.1:${BACKEND_PORT}/api/orders`, {
+    await fetch(`http://127.0.0.1:${BACKEND_PORT}/api/customer/orders/${encodeURIComponent(webCxlId)}/cancel`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ order: { ...createdOrder, orderStatus: 'Cancelled' } }),
+      body: JSON.stringify({ phone: '9876500005', pincode: '700016', reason: 'Cancelled via website' }),
     });
     assert.equal(mockState.metaMessagesSent.length, beforeWebCxl + 1);
 
@@ -679,7 +686,7 @@ async function main() {
     const rtdIso = new Date().toISOString();
     await fetch(`http://127.0.0.1:${BACKEND_PORT}/api/orders`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: adminHeaders,
       body: JSON.stringify({
         order: { ...confirmedCod, orderStatus: 'RTD', labelDownloaded: true, labelDownloadedAt: rtdIso, rtdAt: rtdIso },
       }),
@@ -690,7 +697,7 @@ async function main() {
     const beforeTransit = mockState.metaMessagesSent.length;
     const whRes = await fetch(`http://127.0.0.1:${BACKEND_PORT}/api/shipping/webhook`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-webhook-secret': TEST_SHIPPING_SECRET },
       body: JSON.stringify({
         Shipment: {
           AWB: codAwb,
@@ -718,7 +725,7 @@ async function main() {
     // Second In Transit webhook must NOT resend redmode_order_shipped
     await fetch(`http://127.0.0.1:${BACKEND_PORT}/api/shipping/webhook`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-webhook-secret': TEST_SHIPPING_SECRET },
       body: JSON.stringify({
         Shipment: {
           AWB: codAwb,
@@ -735,7 +742,7 @@ async function main() {
     const beforeDel = mockState.metaMessagesSent.length;
     const whRes = await fetch(`http://127.0.0.1:${BACKEND_PORT}/api/shipping/webhook`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-webhook-secret': TEST_SHIPPING_SECRET },
       body: JSON.stringify({
         Shipment: {
           AWB: codAwb,
@@ -759,7 +766,7 @@ async function main() {
     // Duplicate Delivered scan must NOT resend
     await fetch(`http://127.0.0.1:${BACKEND_PORT}/api/shipping/webhook`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-webhook-secret': TEST_SHIPPING_SECRET },
       body: JSON.stringify({
         Shipment: {
           AWB: codAwb,

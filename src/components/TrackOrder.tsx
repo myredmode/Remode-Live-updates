@@ -21,8 +21,13 @@ import { CustomerEditOrderModal } from './CustomerEditOrderModal';
 import { isOrderModifiableBeforeDispatch, normalizeIndianPhone } from '../utils/orderModification';
 
 export const TrackOrder: React.FC = () => {
-  const { trackOrder, updateOrderStatus, updateCodVerificationStatus, userProfile, setIsLoginOpen } = useStore();
+  const { trackOrder, cancelCustomerOrder, userProfile, setIsLoginOpen } = useStore();
   const [orderInput, setOrderInput] = useState('');
+  const [verifyInput, setVerifyInput] = useState('');
+  const [requiresVerification, setRequiresVerification] = useState(false);
+  const [isFullAccess, setIsFullAccess] = useState(false);
+  const [isTrackingOrder, setIsTrackingOrder] = useState(false);
+  const [isCancellingOrder, setIsCancellingOrder] = useState(false);
   const [searchedOrder, setSearchedOrder] = useState<Order | null>(null);
   const [showEditOrderModal, setShowEditOrderModal] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -70,26 +75,47 @@ export const TrackOrder: React.FC = () => {
     }
   }, [searchedOrder?.id, searchedOrder?.awb_number]);
 
-  const handleTrackSubmit = (e?: React.FormEvent, directQuery?: string) => {
+  const handleTrackSubmit = async (e?: React.FormEvent, directQuery?: string) => {
     if (e) e.preventDefault();
-    const query = directQuery || orderInput;
-    if (!query.trim()) return;
+    const query = (directQuery || orderInput).trim();
+    if (!query) return;
 
-    const result = trackOrder(query);
-    if (result) {
-      setSearchedOrder(result);
-      setErrorMessage(null);
-      setCancelSuccessMsg(null);
-      const awb = result.awb_number || result.shipmozo?.awb;
-      if (awb) {
-        fetchDelhiveryTracking(awb, result);
+    setIsTrackingOrder(true);
+    setErrorMessage(null);
+    setCancelSuccessMsg(null);
+
+    try {
+      const lookupRes = await trackOrder(query, verifyInput.trim() || undefined);
+      if (lookupRes.order) {
+        setSearchedOrder(lookupRes.order);
+        setRequiresVerification(false);
+        setIsFullAccess(Boolean(lookupRes.fullAccess));
+        setErrorMessage(null);
+        const awb = lookupRes.order.awb_number || lookupRes.order.shipmozo?.awb;
+        if (awb) {
+          void fetchDelhiveryTracking(awb, lookupRes.order);
+        }
+      } else if (lookupRes.requiresVerification) {
+        setSearchedOrder(null);
+        setLiveDelhiveryData(null);
+        setRequiresVerification(true);
+        setIsFullAccess(false);
+        setErrorMessage(
+          lookupRes.message ||
+            'Please enter the 10-digit mobile number or 6-digit PIN code used for this order (or sign in via OTP).'
+        );
+      } else {
+        setSearchedOrder(null);
+        setLiveDelhiveryData(null);
+        setRequiresVerification(false);
+        setIsFullAccess(false);
+        setErrorMessage(
+          lookupRes.message ||
+            `No shipment found matching "${query}". Please check your Order ID (e.g. #12345), or Delhivery AWB number.`
+        );
       }
-    } else {
-      setSearchedOrder(null);
-      setLiveDelhiveryData(null);
-      setErrorMessage(
-        `No shipment found matching "${query}". Please check your Order ID (e.g. #12345), 10-digit mobile number, or Delhivery AWB number.`
-      );
+    } finally {
+      setIsTrackingOrder(false);
     }
   };
 
@@ -100,23 +126,32 @@ export const TrackOrder: React.FC = () => {
     setTimeout(() => setCopiedAwb(false), 2000);
   };
 
-  const handleCustomerCancel = () => {
+  const handleCustomerCancel = async () => {
     if (!searchedOrder) return;
-    updateOrderStatus(searchedOrder.id, 'Cancelled');
-    if (searchedOrder.paymentMode === 'COD' || (searchedOrder as any).paymentMethod === 'COD') {
-      updateCodVerificationStatus(
-        searchedOrder.id,
-        'REJECTED',
-        `Customer (Via Tracking Portal: ${cancelReason})`
-      );
+    if (!userProfile.isLoggedIn) {
+      setShowCancelModal(false);
+      setErrorMessage('Please sign in with the OTP-verified mobile number used for this order to cancel.');
+      setIsLoginOpen(true);
+      return;
     }
-    const updated = {
-      ...searchedOrder,
-      orderStatus: 'Cancelled' as const,
-    };
-    setSearchedOrder(updated);
-    setShowCancelModal(false);
-    setCancelSuccessMsg('Your order cancellation request has been processed successfully.');
+    setIsCancellingOrder(true);
+    try {
+      const res = await cancelCustomerOrder(searchedOrder.id, cancelReason);
+      if (!res.success) {
+        setShowCancelModal(false);
+        setErrorMessage(res.message || 'Unable to cancel this order.');
+        return;
+      }
+      const updated = {
+        ...searchedOrder,
+        orderStatus: 'Cancelled' as const,
+      };
+      setSearchedOrder(updated);
+      setShowCancelModal(false);
+      setCancelSuccessMsg(res.message || 'Your order cancellation request has been processed successfully.');
+    } finally {
+      setIsCancellingOrder(false);
+    }
   };
 
   const activeAwb = searchedOrder?.awb_number || searchedOrder?.shipmozo?.awb || liveDelhiveryData?.awb;
@@ -188,19 +223,59 @@ export const TrackOrder: React.FC = () => {
               <input
                 type="text"
                 value={orderInput}
-                onChange={(e) => setOrderInput(e.target.value)}
-                placeholder="Enter Order ID (e.g. #12345), Mobile, or AWB (e.g. DLH-99281741)"
+                onChange={(e) => {
+                  setOrderInput(e.target.value);
+                  if (requiresVerification) setRequiresVerification(false);
+                }}
+                placeholder="Enter Order ID (e.g. #12345) or AWB (e.g. DLH-99281741)"
                 className="w-full pl-11 pr-4 py-3 border border-zinc-300 rounded-xl text-sm font-medium text-zinc-900 placeholder:text-zinc-400 focus:outline-none focus:border-zinc-950 focus:ring-1 focus:ring-zinc-950"
               />
             </div>
             <button
               type="submit"
-              className="px-7 py-3 bg-zinc-950 hover:bg-[#E52229] text-white text-xs font-bold tracking-widest uppercase rounded-xl flex items-center justify-center gap-2 shadow-sm cursor-pointer transition-colors"
+              disabled={isTrackingOrder}
+              className="px-7 py-3 bg-zinc-950 hover:bg-[#E52229] disabled:opacity-60 text-white text-xs font-bold tracking-widest uppercase rounded-xl flex items-center justify-center gap-2 shadow-sm cursor-pointer transition-colors"
             >
               <Truck className="w-4 h-4" />
-              <span>Track Status</span>
+              <span>{isTrackingOrder ? 'Checking...' : 'Track Status'}</span>
             </button>
           </form>
+
+          {requiresVerification && (
+            <form
+              onSubmit={handleTrackSubmit}
+              className="p-4 bg-zinc-50 border border-zinc-200 rounded-xl space-y-3"
+            >
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <p className="text-xs font-bold text-zinc-900 uppercase tracking-wider">
+                  Verify Order Ownership
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setIsLoginOpen(true)}
+                  className="text-xs font-bold text-[#E52229] hover:underline text-left sm:text-right cursor-pointer"
+                >
+                  Or Sign In with Mobile OTP →
+                </button>
+              </div>
+              <div className="flex flex-col sm:flex-row gap-2.5">
+                <input
+                  type="text"
+                  value={verifyInput}
+                  onChange={(e) => setVerifyInput(e.target.value)}
+                  placeholder="Enter 10-digit Mobile Number or 6-digit PIN Code"
+                  className="flex-1 px-3.5 py-2.5 bg-white border border-zinc-300 rounded-xl text-xs font-medium text-zinc-900 placeholder:text-zinc-400 focus:outline-none focus:border-zinc-950"
+                />
+                <button
+                  type="submit"
+                  disabled={isTrackingOrder || !verifyInput.trim()}
+                  className="px-5 py-2.5 bg-zinc-950 hover:bg-[#E52229] disabled:opacity-50 text-white text-xs font-bold uppercase tracking-wider rounded-xl cursor-pointer transition-colors"
+                >
+                  Verify & Track
+                </button>
+              </div>
+            </form>
+          )}
 
           {errorMessage && (
             <div className="p-3.5 bg-rose-50 border border-rose-200 rounded-xl text-rose-800 text-xs flex items-center gap-2.5">
@@ -281,7 +356,7 @@ export const TrackOrder: React.FC = () => {
                 )}
 
                 {/* Pre-Dispatch Customer Edit Option (Address / Size / Color) */}
-                {isOrderModifiableBeforeDispatch(searchedOrder, Boolean(liveDelhiveryData?.isPickedUp)) && (
+                {isFullAccess && isOrderModifiableBeforeDispatch(searchedOrder, Boolean(liveDelhiveryData?.isPickedUp)) && (
                   <button
                     type="button"
                     onClick={() => {
@@ -312,7 +387,16 @@ export const TrackOrder: React.FC = () => {
                 ) && (
                   <button
                     type="button"
-                    onClick={() => setShowCancelModal(true)}
+                    onClick={() => {
+                      if (!userProfile.isLoggedIn) {
+                        setErrorMessage(
+                          'Please sign in with the OTP-verified mobile number used for this order to cancel.'
+                        );
+                        setIsLoginOpen(true);
+                        return;
+                      }
+                      setShowCancelModal(true);
+                    }}
                     className="px-3 py-1.5 bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 text-xs font-semibold rounded-xl cursor-pointer flex items-center gap-1.5"
                   >
                     <X className="w-3.5 h-3.5" />
@@ -583,10 +667,11 @@ export const TrackOrder: React.FC = () => {
                 <button
                   type="button"
                   onClick={handleCustomerCancel}
-                  className="flex-1 py-3 px-4 bg-[#E52229] hover:bg-rose-700 text-white font-bold text-xs uppercase tracking-wider rounded-xl flex items-center justify-center gap-1.5 cursor-pointer shadow-md"
+                  disabled={isCancellingOrder}
+                  className="flex-1 py-3 px-4 bg-[#E52229] hover:bg-rose-700 disabled:opacity-60 text-white font-bold text-xs uppercase tracking-wider rounded-xl flex items-center justify-center gap-1.5 cursor-pointer shadow-md"
                 >
                   <X className="w-4 h-4" />
-                  <span>Confirm Cancel</span>
+                  <span>{isCancellingOrder ? 'Cancelling...' : 'Confirm Cancel'}</span>
                 </button>
               </div>
             </div>

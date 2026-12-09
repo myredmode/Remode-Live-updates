@@ -17,8 +17,7 @@ import {
   ArrowRight,
 } from 'lucide-react';
 import { Order } from '../../types';
-import { db } from '../../firebase';
-import { collection, onSnapshot } from 'firebase/firestore';
+import { getAdminAuthHeaders } from '../../utils/authSession';
 
 interface WhatsAppCustomerHubProps {
   orders: Order[];
@@ -47,44 +46,46 @@ export const WhatsAppCustomerHub: React.FC<WhatsAppCustomerHubProps> = ({ orders
   const [sentQueue, setSentQueue] = useState<Record<string, boolean>>({});
   const [firestoreCustomers, setFirestoreCustomers] = useState<CustomerRecord[]>([]);
 
-  // Subscribe to real Firestore `customers` collection
+  // Fetch customer records via authenticated admin API endpoint
   useEffect(() => {
-    let unsubscribe: (() => void) | undefined;
-    try {
-      unsubscribe = onSnapshot(
-        collection(db, 'customers'),
-        (snap) => {
-          const list: CustomerRecord[] = [];
-          snap.forEach((d) => {
-            const data = d.data() as any;
-            const rawPhone = String(data?.phone || data?.mobile || data?.mobileOrEmail || '');
-            const digits = rawPhone.replace(/\D/g, '').slice(-10);
-            if (digits.length === 10) {
-              const firstAddr = Array.isArray(data?.savedAddresses) && data.savedAddresses[0] ? data.savedAddresses[0] : {};
-              list.push({
-                id: data.id || d.id,
-                name: data.name || firstAddr.name || 'Valued Customer',
-                phone: digits,
-                email: data.email || firstAddr.email || '',
-                city: data.city || firstAddr.city || 'India',
-                state: data.state || firstAddr.state || '',
-                totalOrders: 0,
-                totalSpent: 0,
-                lastOrderDate: data.updatedAt
-                  ? new Date(data.updatedAt).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })
-                  : 'Registered',
-                isVIP: false,
-                status: 'Registered',
-              });
-            }
-          });
-          setFirestoreCustomers(list);
-        },
-        () => {}
-      );
-    } catch {}
+    let isCancelled = false;
+    fetch('/api/admin/customers', {
+      method: 'GET',
+      headers: getAdminAuthHeaders(false),
+      credentials: 'include',
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((payload) => {
+        if (isCancelled || !payload?.success || !Array.isArray(payload.customers)) return;
+        const list: CustomerRecord[] = [];
+        for (const data of payload.customers) {
+          const rawPhone = String(data?.phone || data?.mobile || data?.mobileOrEmail || '');
+          const digits = rawPhone.replace(/\D/g, '').slice(-10);
+          if (digits.length === 10) {
+            const firstAddr = Array.isArray(data?.savedAddresses) && data.savedAddresses[0] ? data.savedAddresses[0] : {};
+            list.push({
+              id: data.id || digits,
+              name: data.name || firstAddr.name || 'Valued Customer',
+              phone: digits,
+              email: data.email || firstAddr.email || '',
+              city: data.city || firstAddr.city || 'India',
+              state: data.state || firstAddr.state || '',
+              totalOrders: Number(data.totalOrders || 0),
+              totalSpent: Number(data.totalSpent || 0),
+              lastOrderDate: data.updatedAt
+                ? new Date(data.updatedAt).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })
+                : 'Registered',
+              isVIP: Boolean(Number(data.totalSpent || 0) >= 3000 || Number(data.totalOrders || 0) >= 2),
+              status: Number(data.totalOrders || 0) > 1 ? 'Repeat Buyer' : Number(data.totalOrders || 0) === 1 ? 'Recent Buyer' : 'Registered',
+            });
+          }
+        }
+        setFirestoreCustomers(list);
+      })
+      .catch(() => {});
+
     return () => {
-      if (unsubscribe) unsubscribe();
+      isCancelled = true;
     };
   }, []);
 

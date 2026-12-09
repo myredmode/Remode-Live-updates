@@ -11,8 +11,6 @@ import { Footer } from './components/Footer';
 import { AdminSessionExpiredModal } from './components/admin/AdminSessionExpiredModal';
 import { SeoManager } from './components/SeoManager';
 import { resolveCanonicalPath } from './utils/seo';
-import { db } from './firebase';
-import { doc, getDoc } from 'firebase/firestore';
 import { useNavigationAnalytics } from './hooks/useNavigationAnalytics';
 
 // Lazy-loaded routes & heavy modules to keep storefront initial bundle fast and lightweight

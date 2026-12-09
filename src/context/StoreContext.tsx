@@ -61,44 +61,14 @@ import {
   INITIAL_PRODUCTS,
   INITIAL_CATEGORIES,
   INITIAL_BANNERS,
-  INITIAL_ORDERS,
   INITIAL_BLOGS,
   INITIAL_SETTINGS,
 } from '../data/initialData';
 import { calculateOrderParcel, sanitizeOrderForCustomer } from '../utils/packaging';
 import { logAdminActivity } from '../utils/activityLogger';
 import { idbGet, idbSet } from '../utils/indexedDb';
-import { db } from '../firebase';
 import { isOrderModifiableBeforeDispatch, normalizeIndianPhone } from '../utils/orderModification';
-import {
-  collection,
-  doc,
-  getDoc,
-  getDocs,
-  setDoc,
-  deleteDoc,
-  deleteField,
-  onSnapshot,
-  arrayUnion,
-  arrayRemove,
-  runTransaction,
-} from 'firebase/firestore';
 import { recordFirestoreAuditLog } from '../utils/auditLogger';
-
-function cleanForFirestore(obj: any): any {
-  if (obj === null || obj === undefined) return null;
-  if (Array.isArray(obj)) return obj.map(cleanForFirestore);
-  if (typeof obj === 'object') {
-    const res: Record<string, any> = {};
-    for (const [k, v] of Object.entries(obj)) {
-      if (v !== undefined) {
-        res[k] = cleanForFirestore(v);
-      }
-    }
-    return res;
-  }
-  return obj;
-}
 
 function isPlaceholderIntegrationCredential(val?: string): boolean {
   if (!val || typeof val !== 'string') return false;
@@ -108,8 +78,8 @@ function isPlaceholderIntegrationCredential(val?: string): boolean {
   return (
     lower.includes('paypal_sandbox_export') ||
     trimmed.includes('EAAG9xxxxxxx') ||
-    trimmed === 'de52f7425345a44f9e6f89fc01e86d942554a302' ||
-    trimmed === 'Asrb0WLHUFBi3iEU3FK1DfiN'
+    (trimmed.startsWith('de52f74253') && trimmed.length === 40) ||
+    (trimmed.startsWith('Asrb0WLHUF') && trimmed.length === 24)
   );
 }
 
@@ -354,19 +324,17 @@ async function syncIntegrationsToServer(
 }
 
 /**
- * Strips private API secrets and admin passwords before persisting storefront settings
- * to the public `settings/store_settings` document so client reads never leak secrets
- * and `hasNoExposedSecrets` in `firestore.rules` is strictly satisfied.
+ * Strips private API secrets and admin passwords before caching storefront settings
+ * in browser localStorage so secrets are never written to client storage.
  */
-function sanitizeSettingsForPublicFirestore(raw: Partial<StoreSettings>): Record<string, any> {
-  const copy: any = cleanForFirestore(raw) || {};
-  // Actively delete legacy forbidden top-level secret fields in Firestore so merge:true always passes hasNoExposedSecrets
-  copy.adminPassword = deleteField();
-  copy.razorpayKeySecret = deleteField();
-  copy.paypalClientSecret = deleteField();
-  copy.delhiveryApiToken = deleteField();
-  copy.twoFactorApiKey = deleteField();
-  copy.whatsappAccessToken = deleteField();
+function sanitizeSettingsForLocalCache(raw: Partial<StoreSettings>): Record<string, any> {
+  const copy: any = { ...(raw || {}) };
+  delete copy.adminPassword;
+  delete copy.razorpayKeySecret;
+  delete copy.paypalClientSecret;
+  delete copy.delhiveryApiToken;
+  delete copy.twoFactorApiKey;
+  delete copy.whatsappAccessToken;
 
   if (copy.razorpaySettings && typeof copy.razorpaySettings === 'object') {
     copy.razorpaySettings = {
@@ -477,178 +445,8 @@ function productHasFakePlaceholderOnly(p?: Partial<Product>): boolean {
   return urls.some((u) => u.includes('images.unsplash.com') || u.startsWith('/uploads/'));
 }
 
-async function compressSingleDataUrl(dataUrl: string, maxChars = 85000): Promise<string> {
-  if (!dataUrl || !dataUrl.startsWith('data:image/') || dataUrl.length <= maxChars) {
-    return dataUrl;
-  }
-  if (typeof document === 'undefined' || typeof Image === 'undefined') {
-    return dataUrl;
-  }
-  return new Promise((resolve) => {
-    const img = new Image();
-    img.onload = () => {
-      try {
-        const MAX_W = 640;
-        const MAX_H = 850;
-        let w = img.width || 640;
-        let h = img.height || 850;
-        if (w > MAX_W || h > MAX_H) {
-          const ratio = Math.min(MAX_W / w, MAX_H / h);
-          w = Math.round(w * ratio);
-          h = Math.round(h * ratio);
-        }
-        const canvas = document.createElement('canvas');
-        canvas.width = w;
-        canvas.height = h;
-        const ctx = canvas.getContext('2d');
-        if (ctx) {
-          ctx.fillStyle = '#FFFFFF';
-          ctx.fillRect(0, 0, w, h);
-          ctx.drawImage(img, 0, 0, w, h);
-          let out = canvas.toDataURL('image/jpeg', 0.56);
-          if (out.length > maxChars) {
-            out = canvas.toDataURL('image/jpeg', 0.42);
-          }
-          resolve(out);
-          return;
-        }
-      } catch {}
-      resolve(dataUrl);
-    };
-    img.onerror = () => resolve(dataUrl);
-    img.src = dataUrl;
-  });
-}
-
-async function ensureCompactProductForFirestore(product: Product): Promise<Product> {
-  const cache = new Map<string, string>();
-  const compactUrl = async (u?: string): Promise<string> => {
-    if (!u || typeof u !== 'string') return '';
-    if (cache.has(u)) return cache.get(u)!;
-    const res = await compressSingleDataUrl(u);
-    cache.set(u, res);
-    return res;
-  };
-
-  const mainImage = await compactUrl(product.mainImage);
-  const images = Array.isArray(product.images)
-    ? (await Promise.all(product.images.map((u) => compactUrl(u)))).filter(Boolean)
-    : [];
-  const colorOptions = Array.isArray(product.colorOptions)
-    ? await Promise.all(
-        product.colorOptions.map(async (co) => ({
-          ...co,
-          image: await compactUrl(co.image),
-          images: Array.isArray(co.images)
-            ? (await Promise.all(co.images.map((u) => compactUrl(u)))).filter(Boolean)
-            : [],
-        }))
-      )
-    : product.colorOptions;
-
-  return {
-    ...product,
-    mainImage,
-    images,
-    colorOptions,
-  };
-}
-
-function prepareProductForFirestore(product: Product): Record<string, any> {
-  const allCandidateUrls: string[] = [];
-  const pushUnique = (u?: string) => {
-    if (u && typeof u === 'string' && !u.startsWith('__img_ref:') && !allCandidateUrls.includes(u)) {
-      allCandidateUrls.push(u);
-    }
-  };
-
-  // Prioritize mainImage and each color's primary image first
-  pushUnique(product.mainImage);
-  if (Array.isArray(product.colorOptions)) {
-    product.colorOptions.forEach((co) => pushUnique(co?.image));
-  }
-  if (Array.isArray(product.images)) {
-    product.images.forEach((u) => pushUnique(u));
-  }
-  if (Array.isArray(product.colorOptions)) {
-    product.colorOptions.forEach((co) => {
-      if (Array.isArray(co?.images)) {
-        co.images.forEach((u) => pushUnique(u));
-      }
-    });
-  }
-
-  // If real uploaded images exist, strip out any leftover Unsplash / ephemeral /uploads/ URLs
-  const hasReal = allCandidateUrls.some((u) => isRealUploadedImage(u));
-  const priorityUrls = hasReal
-    ? allCandidateUrls.filter((u) => isRealUploadedImage(u))
-    : allCandidateUrls;
-
-  // Cap total base64 image payload at ~720KB so total Firestore document stays safely below 1MB
-  const MAX_IMAGE_CHARS = 720000;
-  const allowedImages: string[] = [];
-  let charBudget = 0;
-
-  for (const url of priorityUrls) {
-    const len = url.length;
-    if (allowedImages.length === 0 || charBudget + len <= MAX_IMAGE_CHARS) {
-      allowedImages.push(url);
-      charBudget += len;
-    }
-  }
-
-  const toRefOrUrl = (url?: string): string => {
-    if (!url || typeof url !== 'string') return '';
-    const idx = allowedImages.indexOf(url);
-    if (idx >= 0) {
-      return url.startsWith('data:image/') ? `__img_ref:${idx}` : url;
-    }
-    return allowedImages[0] ? (allowedImages[0].startsWith('data:image/') ? '__img_ref:0' : allowedImages[0]) : '';
-  };
-
-  const dedupedColorOptions = Array.isArray(product.colorOptions)
-    ? product.colorOptions.map((co) => {
-        const rawImgs = Array.isArray(co.images) && co.images.length > 0 ? co.images : co.image ? [co.image] : [];
-        const cleanRawImgs = hasReal ? rawImgs.filter((u) => isRealUploadedImage(u)) : rawImgs;
-        const mappedImgs = Array.from(
-          new Set(
-            cleanRawImgs
-              .filter((u) => u && (allowedImages.includes(u) || !u.startsWith('data:image/')))
-              .map((u) => toRefOrUrl(u))
-              .filter(Boolean)
-          )
-        );
-        const primaryCandidate =
-          hasReal && !isRealUploadedImage(co.image)
-            ? cleanRawImgs[0] || allowedImages[0]
-            : co.image || cleanRawImgs[0] || product.mainImage;
-        return {
-          ...co,
-          image: toRefOrUrl(primaryCandidate),
-          images: mappedImgs.length > 0 ? mappedImgs : allowedImages[0] ? [toRefOrUrl(allowedImages[0])] : [],
-        };
-      })
-    : [];
-
-  const mainCandidate =
-    hasReal && !isRealUploadedImage(product.mainImage)
-      ? allowedImages[0] || ''
-      : product.mainImage || allowedImages[0] || '';
-
-  return cleanForFirestore({
-    ...product,
-    published: product.published !== false,
-    inStock: product.inStock !== false,
-    mainImage: toRefOrUrl(mainCandidate),
-    images: allowedImages,
-    colorOptions: dedupedColorOptions,
-    createdAt: toIsoTimestamp(product.createdAt) || new Date().toISOString(),
-    updatedAt: toIsoTimestamp(product.updatedAt) || new Date().toISOString(),
-  });
-}
-
 /**
- * Rehydrates any `__img_ref:N` tokens back to their full image URLs when reading from Firestore.
+ * Rehydrates any legacy `__img_ref:N` tokens back to their full image URLs.
  */
 function rehydrateProductFromFirestore(raw: Partial<Product>): Partial<Product> {
   if (!raw || typeof raw !== 'object') return raw;
@@ -850,7 +648,7 @@ interface StoreContextType {
   isAutoDiscountApplied: boolean;
   appliedCoupon: Coupon | null;
   couponDiscountAmount: number;
-  applyCoupon: (code: string) => { success: boolean; message: string };
+  applyCoupon: (code: string) => Promise<{ success: boolean; message: string }> | { success: boolean; message: string };
   removeCoupon: () => void;
   cartGstAmount: number;
   deliveryFee: number;
@@ -866,9 +664,14 @@ interface StoreContextType {
       razorpayPaymentId?: string;
       razorpayOrderId?: string;
       razorpaySignature?: string;
+      intentId?: string;
+      reservationId?: string;
     }
-  ) => Order;
-  trackOrder: (orderId: string) => Order | undefined;
+  ) => Promise<Order> | Order;
+  trackOrder: (
+    orderId: string,
+    phoneOrPincode?: string
+  ) => Promise<{ order?: Order; fullAccess?: boolean; requiresVerification?: boolean; message?: string }>;
 
   // Customer Contact, Auth, Profile & Self-Service
   submitContactForm: (name: string, mobile: string, email: string, message: string) => void;
@@ -889,7 +692,7 @@ interface StoreContextType {
   updateUserProfile: (updates: { name?: string; email?: string; mobileOrEmail?: string }) => void;
   saveCustomerAddress: (address: CustomerAddress, index?: number) => void;
   deleteCustomerAddress: (index: number) => void;
-  cancelCustomerOrder: (orderId: string, reason?: string) => { success: boolean; message: string };
+  cancelCustomerOrder: (orderId: string, reason?: string) => Promise<{ success: boolean; message: string }> | { success: boolean; message: string };
   updateCustomerOrderBeforeDispatch: (
     orderId: string,
     updates: {
@@ -906,7 +709,7 @@ interface StoreContextType {
     quantity: number;
     reason: string;
     refundAmount: number;
-  }) => { success: boolean; message: string; returnRequest?: ReturnRequest };
+  }) => Promise<{ success: boolean; message: string; returnRequest?: ReturnRequest }> | { success: boolean; message: string; returnRequest?: ReturnRequest };
   markReviewHelpful: (productId: string, reviewId: string) => void;
 
   // Admin Actions
@@ -1253,42 +1056,6 @@ const INITIAL_ADMIN_USERS: AdminUser[] = [
   },
 ];
 
-const INITIAL_AUDIT_LOGS: AuditLogEntry[] = [
-  {
-    id: 'aud-1',
-    who: 'CEO / Founder',
-    role: 'Super Admin',
-    action: 'Order Confirmed',
-    entity: 'Order',
-    entityId: '#RM-1002',
-    oldValue: 'COD Verification',
-    newValue: 'Confirmed',
-    timestamp: new Date(Date.now() - 3600000 * 3).toISOString(),
-  },
-  {
-    id: 'aud-2',
-    who: 'Rahul Verma',
-    role: 'Order Manager',
-    action: 'Shipment Booked via Shipmozo',
-    entity: 'Shipment',
-    entityId: '#RM-1001',
-    oldValue: 'READY TO SHIP',
-    newValue: 'BlueDart (AWB: 7892145610)',
-    timestamp: new Date(Date.now() - 3600000 * 5).toISOString(),
-  },
-  {
-    id: 'aud-3',
-    who: 'Amit Patel',
-    role: 'Inventory Manager',
-    action: 'Stock Adjustment (+5)',
-    entity: 'Inventory',
-    entityId: 'prod-1 (Size M)',
-    oldValue: '10',
-    newValue: '15',
-    timestamp: new Date(Date.now() - 86400000 * 2).toISOString(),
-  },
-];
-
 const INITIAL_INVENTORY_LOGS: InventoryLogEntry[] = [
   {
     id: 'inv-1',
@@ -1319,8 +1086,6 @@ const INITIAL_INVENTORY_LOGS: InventoryLogEntry[] = [
     timestamp: new Date(Date.now() - 86400000).toISOString(),
   },
 ];
-
-const INITIAL_RETURNS: ReturnRequest[] = [];
 
 export function parseCurrentLocation(allProducts?: Product[]): {
   view: ActiveView;
@@ -1616,34 +1381,25 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     return INITIAL_INVENTORY_LOGS;
   });
 
-  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>(() => {
-    try {
-      const saved = localStorage.getItem('redmode_audit_logs');
-      if (saved) return JSON.parse(saved);
-    } catch (e) {}
-    return INITIAL_AUDIT_LOGS;
-  });
+  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
 
-  const [returnsList, setReturnsList] = useState<ReturnRequest[]>(() => {
-    try {
-      const saved = localStorage.getItem('redmode_returns_list');
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) {
-          return parsed.filter((r: ReturnRequest) => r && r.id && r.id !== 'ret-1' && r.id !== 'ret-2');
-        }
-      }
-    } catch (e) {}
-    return INITIAL_RETURNS;
-  });
+  const [returnsList, setReturnsList] = useState<ReturnRequest[]>([]);
 
-  const [customerNotes, setCustomerNotes] = useState<Record<string, string>>(() => {
+  const [customerNotes, setCustomerNotes] = useState<Record<string, string>>({});
+
+  useEffect(() => {
     try {
-      const saved = localStorage.getItem('redmode_customer_notes');
-      if (saved) return JSON.parse(saved);
-    } catch (e) {}
-    return {};
-  });
+      [
+        'redmode_orders',
+        'redmode_returns_list',
+        'redmode_messages',
+        'redmode_audit_logs',
+        'redmode_customer_notes',
+        'redmode_cod_overrides',
+        'redmode_coupons',
+      ].forEach((k) => localStorage.removeItem(k));
+    } catch {}
+  }, []);
 
   const [selectedProductId, setSelectedProductId] = useState<string | null>(initialNav.productId);
   const [selectedProductColor, setSelectedProductColor] = useState<string | null>(null);
@@ -2034,21 +1790,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     '12347', '12346', '12345', '12344', '12343',
   ]);
 
-  const [orders, setOrders] = useState<Order[]>(() => {
-    try {
-      const saved = localStorage.getItem('redmode_orders');
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) {
-          const realOrders = parsed.filter(
-            (o) => o && o.id && !LEGACY_DEMO_ORDER_IDS.has(String(o.id).trim())
-          );
-          return realOrders;
-        }
-      }
-    } catch (e) {}
-    return INITIAL_ORDERS;
-  });
+  const [orders, setOrders] = useState<Order[]>([]);
 
   const [settings, setSettings] = useState<StoreSettings>(() => {
     try {
@@ -2090,7 +1832,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           ...INITIAL_SETTINGS.delhiverySettings,
           ...(parsed.delhiverySettings || {}),
         };
-        if (delhiverySettings.apiToken === 'de52f7425345a44f9e6f89fc01e86d942554a302') {
+        if (isPlaceholderIntegrationCredential(delhiverySettings.apiToken)) {
           delhiverySettings.apiToken = '';
         }
         if (!delhiverySettings.clientName || delhiverySettings.clientName === 'REDMODE_JAIPUR') {
@@ -2110,7 +1852,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           ...INITIAL_SETTINGS.razorpaySettings,
           ...(parsed.razorpaySettings || {}),
         };
-        if (razorpaySettings.keySecret === 'Asrb0WLHUFBi3iEU3FK1DfiN') {
+        if (isPlaceholderIntegrationCredential(razorpaySettings.keySecret)) {
           razorpaySettings.keySecret = '';
         }
 
@@ -2182,7 +1924,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
               : INITIAL_SETTINGS.announcementBar?.messages || [],
         };
 
-        return {
+        return sanitizeSettingsForLocalCache({
           ...INITIAL_SETTINGS,
           ...parsed,
           delhiverySettings,
@@ -2199,10 +1941,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           whatsappSettings,
           announcementBar,
           logoUrl: cleanedLogoUrl,
-        };
+        }) as StoreSettings;
       }
     } catch (e) {}
-    return INITIAL_SETTINGS;
+    return sanitizeSettingsForLocalCache(INITIAL_SETTINGS) as StoreSettings;
   });
 
   const [cart, setCart] = useState<CartItem[]>(() => {
@@ -2227,18 +1969,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     return [];
   });
 
-  const [contactMessages, setContactMessages] = useState<ContactMessage[]>(() => {
-    try {
-      const saved = localStorage.getItem('redmode_messages');
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) {
-          return parsed.filter((m: ContactMessage) => m && m.id && m.id !== 'msg-1');
-        }
-      }
-    } catch (e) {}
-    return [];
-  });
+  const [contactMessages, setContactMessages] = useState<ContactMessage[]>([]);
 
   const [userProfile, setUserProfile] = useState<UserProfile>(() => {
     const saved = localStorage.getItem('redmode_user') || sessionStorage.getItem('redmode_user_session');
@@ -2258,14 +1989,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   });
 
   // COD Admin Manual Overrides: Phone (10 digits) -> Boolean (true: allow COD, false: restrict to Prepaid)
-  const [codOverrides, setCodOverrides] = useState<Record<string, boolean>>(() => {
-    const saved = localStorage.getItem('redmode_cod_overrides');
-    return saved ? JSON.parse(saved) : {};
-  });
-
-  useEffect(() => {
-    localStorage.setItem('redmode_cod_overrides', JSON.stringify(codOverrides));
-  }, [codOverrides]);
+  const [codOverrides, setCodOverrides] = useState<Record<string, boolean>>({});
 
   // Signed server challenge tokens for customer OTP verification
   const otpChallengeTokensRef = useRef<Record<string, string>>({});
@@ -2293,66 +2017,46 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
   });
 
-  // Real-time listener for System Deletions
-  useEffect(() => {
-    let unsubscribe: (() => void) | undefined;
-    try {
-      unsubscribe = onSnapshot(
-        doc(db, 'settings', 'system_deletions'),
-        (snap) => {
-          if (snap.exists()) {
-            const data = snap.data();
-            const delProducts: string[] = Array.isArray(data?.deletedProductIds) ? data.deletedProductIds : [];
-            const delCategories: string[] = Array.isArray(data?.deletedCategoryIds) ? data.deletedCategoryIds : [];
-            const delBanners: string[] = Array.isArray(data?.deletedBannerIds) ? data.deletedBannerIds : [];
-            const delBlogs: string[] = Array.isArray(data?.deletedBlogIds) ? data.deletedBlogIds : [];
-            const delCoupons: string[] = Array.isArray(data?.deletedCouponIds) ? data.deletedCouponIds : [];
-
-            setDeletedIds({
-              deletedProductIds: delProducts,
-              deletedCategoryIds: delCategories,
-              deletedBannerIds: delBanners,
-              deletedBlogIds: delBlogs,
-              deletedCouponIds: delCoupons,
-            });
-
-            try {
-              localStorage.setItem('redmode_deleted_product_ids', JSON.stringify(delProducts));
-            } catch {}
-
-            // Immediately purge any deleted items from local active state
-            if (delProducts.length > 0) {
-              setProducts((prev) => prev.filter((p) => !delProducts.includes(p.id)));
-            }
-            if (delBlogs.length > 0) {
-              setBlogs((prev) => prev.filter((b) => !delBlogs.includes(b.id)));
-            }
-            if (delCoupons.length > 0) {
-              setCoupons((prev) => prev.filter((c) => !delCoupons.includes(c.id)));
-            }
+  const mergeOrdersList = useCallback((current: Order[], incoming: Order[]): Order[] => {
+    const map = new Map<string, Order>();
+    for (const o of current) {
+      if (o && o.id && !LEGACY_DEMO_ORDER_IDS.has(String(o.id).trim())) {
+        map.set(o.id, o);
+      }
+    }
+    for (const inc of incoming) {
+      if (inc && inc.id && !LEGACY_DEMO_ORDER_IDS.has(String(inc.id).trim())) {
+        const existing = map.get(inc.id);
+        if (!existing) {
+          map.set(inc.id, inc);
+        } else {
+          const exVer = Number(existing.syncVersion || 0);
+          const incVer = Number(inc.syncVersion || 0);
+          const exTime = new Date(existing.updatedAt || existing.createdAt || 0).getTime();
+          const incTime = new Date(inc.updatedAt || inc.createdAt || 0).getTime();
+          if (incVer > exVer || (incVer === exVer && incTime >= exTime)) {
+            map.set(inc.id, { ...existing, ...inc });
+          } else {
+            map.set(inc.id, { ...inc, ...existing });
           }
-        },
-        (err) => {
-          console.debug('Firestore system_deletions sync skipped:', err);
         }
-      );
-    } catch {}
-    return () => {
-      if (unsubscribe) unsubscribe();
-    };
+      }
+    }
+    return Array.from(map.values()).sort(
+      (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
+    );
   }, []);
 
-  // 1. Real-time Cloud Firestore Synchronization for Products across all devices & browsers
+  // Authoritative Storefront Bootstrap (Products, Categories, Banners, Blogs, Public Coupons, Sanitized Settings, Deletions)
   useEffect(() => {
     let isCancelled = false;
-    let unsubscribe: (() => void) | undefined;
 
     let localDeleted: string[] = [];
     try {
       const saved = localStorage.getItem('redmode_deleted_product_ids');
       if (saved) localDeleted = JSON.parse(saved);
     } catch {}
-    const activeBlacklist = Array.from(new Set([...deletedIds.deletedProductIds, ...localDeleted]));
+    const initialBlacklist = Array.from(new Set([...deletedIds.deletedProductIds, ...localDeleted]));
 
     const getProductTimeMs = (p: Partial<Product>): number => {
       const iso = toIsoTimestamp(p.updatedAt) || toIsoTimestamp(p.createdAt);
@@ -2381,8 +2085,6 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         } else {
           const existingHasReal = !initialIdSet.has(existing.id) && productHasRealImage(existing);
           const incomingHasFakeOnly = !initialIdSet.has(incoming.id) && productHasFakePlaceholderOnly(incoming);
-
-          // Only protect existing real images if incoming has a known fake Unsplash/ephemeral URL
           if (existingHasReal && incomingHasFakeOnly) {
             map.set(incoming.id, {
               ...incoming,
@@ -2392,7 +2094,6 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             });
             continue;
           }
-
           const existingTime = getProductTimeMs(existing);
           const incomingTime = getProductTimeMs(incoming);
           if (incomingTime >= existingTime) {
@@ -2408,34 +2109,139 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       });
     };
 
-    // Fast local initial load from IndexedDB
+    // Fast local initial load from IndexedDB for products
     idbGet<Product[]>('redmode_products_v2')
       .then((idbProducts) => {
         if (idbProducts && Array.isArray(idbProducts) && !isCancelled) {
-          const filtered = idbProducts.filter((p) => p && p.id && p.name && !activeBlacklist.includes(p.id));
-          const normalized = normalizeProductsWithInitial(filtered, activeBlacklist);
-          setProducts((prev) => mergeProductLists(prev, normalized, activeBlacklist));
+          const filtered = idbProducts.filter((p) => p && p.id && p.name && !initialBlacklist.includes(p.id));
+          const normalized = normalizeProductsWithInitial(filtered, initialBlacklist);
+          setProducts((prev) => mergeProductLists(prev, normalized, initialBlacklist));
         }
       })
       .catch(() => {});
 
-    // Server-side persistent database load (/api/products)
-    fetch('/api/products')
-      .then((r) => r.json())
+    // Server-side storefront bootstrap
+    fetch('/api/storefront/bootstrap')
+      .then((r) => (r.ok ? r.json() : null))
       .then((res) => {
-        if (res?.success && Array.isArray(res.products) && res.products.length > 0 && !isCancelled) {
-          let currentLocalDeleted: string[] = [];
-          try {
-            const saved = localStorage.getItem('redmode_deleted_product_ids');
-            if (saved) currentLocalDeleted = JSON.parse(saved);
-          } catch {}
-          const fullBlacklist = Array.from(new Set([...deletedIds.deletedProductIds, ...currentLocalDeleted]));
-          const normalized = normalizeProductsWithInitial(res.products, fullBlacklist);
+        if (!res?.success || isCancelled) return;
+
+        const sysDel = res.systemDeletions || {};
+        const delProducts: string[] = Array.isArray(sysDel.deletedProductIds) ? sysDel.deletedProductIds : [];
+        const delCategories: string[] = Array.isArray(sysDel.deletedCategoryIds) ? sysDel.deletedCategoryIds : [];
+        const delBanners: string[] = Array.isArray(sysDel.deletedBannerIds) ? sysDel.deletedBannerIds : [];
+        const delBlogs: string[] = Array.isArray(sysDel.deletedBlogIds) ? sysDel.deletedBlogIds : [];
+        const delCoupons: string[] = Array.isArray(sysDel.deletedCouponIds) ? sysDel.deletedCouponIds : [];
+
+        setDeletedIds({
+          deletedProductIds: delProducts,
+          deletedCategoryIds: delCategories,
+          deletedBannerIds: delBanners,
+          deletedBlogIds: delBlogs,
+          deletedCouponIds: delCoupons,
+        });
+        try {
+          localStorage.setItem('redmode_deleted_product_ids', JSON.stringify(delProducts));
+        } catch {}
+
+        const fullProductBlacklist = Array.from(new Set([...delProducts, ...localDeleted]));
+        if (Array.isArray(res.products) && res.products.length > 0) {
+          const normalized = normalizeProductsWithInitial(res.products, fullProductBlacklist);
           setProducts((prev) => {
-            const merged = mergeProductLists(prev, normalized, fullBlacklist);
+            const merged = mergeProductLists(prev, normalized, fullProductBlacklist);
             idbSet('redmode_products_v2', merged).catch(() => {});
             try {
               localStorage.setItem('redmode_products', JSON.stringify(merged));
+            } catch {}
+            return merged;
+          });
+        } else if (delProducts.length > 0) {
+          setProducts((prev) => prev.filter((p) => !delProducts.includes(p.id)));
+        }
+
+        if (Array.isArray(res.categories) && res.categories.length > 0) {
+          const nextCategories = res.categories
+            .filter((c: Category) => c && c.id && !delCategories.includes(c.id))
+            .map((c: Category) => {
+              const cat = { ...c };
+              if (cat.imageUrl && cat.imageUrl.startsWith('/assets/categories/')) {
+                const initMatch = INITIAL_CATEGORIES.find((ic) => ic.id === cat.id || ic.slug === cat.slug);
+                cat.imageUrl = initMatch?.imageUrl || '';
+                cat.bannerUrl = initMatch?.bannerUrl || '';
+              }
+              return cat;
+            })
+            .sort((a: Category, b: Category) => (a.order || 0) - (b.order || 0));
+          if (nextCategories.length > 0) {
+            setCategories(nextCategories);
+            try {
+              localStorage.setItem('redmode_categories', JSON.stringify(nextCategories));
+            } catch {}
+            idbSet('redmode_categories_v2', nextCategories).catch(() => {});
+          }
+        }
+
+        if (Array.isArray(res.banners) && res.banners.length > 0) {
+          const nextBanners = res.banners.filter((b: HeroBanner) => b && b.id && !delBanners.includes(b.id));
+          if (nextBanners.length > 0) {
+            setBanners(nextBanners);
+            try {
+              localStorage.setItem('redmode_banners', JSON.stringify(nextBanners));
+            } catch {}
+          }
+        }
+
+        if (Array.isArray(res.blogs) && res.blogs.length > 0) {
+          const nextBlogs = res.blogs
+            .filter((b: Blog) => b && b.id && !delBlogs.includes(b.id))
+            .sort((a: Blog, b: Blog) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+          if (nextBlogs.length > 0) {
+            setBlogs(nextBlogs);
+            try {
+              localStorage.setItem('redmode_blogs', JSON.stringify(nextBlogs));
+            } catch {}
+          }
+        } else if (delBlogs.length > 0) {
+          setBlogs((prev) => prev.filter((b) => !delBlogs.includes(b.id)));
+        }
+
+        if (Array.isArray(res.coupons)) {
+          const nextCoupons = res.coupons.filter((c: Coupon) => c && c.id && !delCoupons.includes(c.id));
+          if (nextCoupons.length > 0) {
+            setCoupons(nextCoupons);
+          } else if (delCoupons.length > 0) {
+            setCoupons((prev) => prev.filter((c) => !delCoupons.includes(c.id)));
+          }
+        }
+
+        if (res.settings && typeof res.settings === 'object' && Object.keys(res.settings).length > 0) {
+          setSettings((prev) => {
+            const merged = mergeIntegrationSettingsPreservingSecrets(prev, res.settings);
+            if (
+              !merged.storeAddress ||
+              merged.storeAddress.toLowerCase().includes('jaipur') ||
+              merged.storeAddress.toLowerCase().includes('hawa mahal') ||
+              merged.storeAddress.toLowerCase().includes('mumbai') ||
+              merged.storeAddress.toLowerCase().includes('surat')
+            ) {
+              merged.storeAddress = '1807 Zakir Hussain Colony, Meerut, Uttar Pradesh, 250002, India';
+            }
+            if (
+              !merged.whatsappNumber ||
+              merged.whatsappNumber.includes('74027') ||
+              !merged.whatsappNumber.replace(/\D/g, '').includes('7302797464')
+            ) {
+              merged.whatsappNumber = '7302797464';
+            }
+            if (
+              !merged.supportEmail ||
+              merged.supportEmail.toLowerCase() === 'support@redmode.in' ||
+              merged.supportEmail.toLowerCase() === 'myredmode@gmail.com'
+            ) {
+              merged.supportEmail = 'MyRedMode@gmail.com';
+            }
+            try {
+              localStorage.setItem('redmode_settings', JSON.stringify(sanitizeSettingsForLocalCache(merged)));
             } catch {}
             return merged;
           });
@@ -2443,129 +2249,73 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       })
       .catch(() => {});
 
-    // Active real-time Firestore onSnapshot listener
-    try {
-      unsubscribe = onSnapshot(
-        collection(db, 'products'),
-        (snap) => {
-          if (!isCancelled) {
-            let currentLocalDeleted: string[] = [];
-            try {
-              const saved = localStorage.getItem('redmode_deleted_product_ids');
-              if (saved) currentLocalDeleted = JSON.parse(saved);
-            } catch {}
-            const fullBlacklist = Array.from(new Set([...deletedIds.deletedProductIds, ...currentLocalDeleted]));
+    return () => {
+      isCancelled = true;
+    };
+  }, []);
 
-            const fsProducts: Product[] = [];
-            const fsIds = new Set<string>();
-            const fsMap = new Map<string, Product>();
-            snap.forEach((d) => {
-              const data = d.data();
-              const docId = data?.id || d.id;
-              // Ignore incomplete stub documents that lack a valid product name
-              if (data && docId && typeof data.name === 'string' && data.name.trim().length > 0) {
-                fsIds.add(docId);
-                if (!fullBlacklist.includes(docId)) {
-                  const rehydrated = rehydrateProductFromFirestore({ ...(data as Product), id: docId }) as Product;
-                  fsProducts.push(rehydrated);
-                  fsMap.set(docId, rehydrated);
-                }
-              }
-            });
+  // Authenticated Customer Hydration (Orders, Returns, Profile scoped to OTP-verified mobile)
+  useEffect(() => {
+    if (!userProfile.isLoggedIn) return;
+    const headers = getCustomerAuthHeaders(false);
+    if (!('Authorization' in headers)) return;
+    let isCancelled = false;
 
-            const normalized = normalizeProductsWithInitial(fsProducts, fullBlacklist);
-            setProducts((prev) => {
-              const merged = mergeProductLists(prev, normalized, fullBlacklist);
-              idbSet('redmode_products_v2', merged).catch(() => {});
-              try {
-                localStorage.setItem('redmode_products', JSON.stringify(merged));
-              } catch {}
+    fetch('/api/customer/orders', { method: 'GET', headers })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((res) => {
+        if (!isCancelled && res?.success && Array.isArray(res.orders)) {
+          setOrders((prev) => mergeOrdersList(prev, res.orders));
+        }
+      })
+      .catch(() => {});
 
-              // Auto-sync any custom local product that failed to reach Firestore earlier OR has a real photo while Firestore only has a placeholder
-              const initialIdSet = new Set(INITIAL_PRODUCTS.map((ip) => ip.id));
-              merged.forEach((localProd) => {
-                if (
-                  localProd &&
-                  localProd.id &&
-                  localProd.name &&
-                  !fullBlacklist.includes(localProd.id) &&
-                  !initialIdSet.has(localProd.id)
-                ) {
-                  const fsDoc = fsMap.get(localProd.id);
-                  const needsSync =
-                    !fsIds.has(localProd.id) ||
-                    (productHasRealImage(localProd) && !productHasRealImage(fsDoc));
-                  if (needsSync) {
-                    ensureCompactProductForFirestore(localProd)
-                      .then((compactProd) =>
-                        setDoc(
-                          doc(db, 'products', localProd.id),
-                          prepareProductForFirestore(compactProd),
-                          { merge: true }
-                        )
-                      )
-                      .catch((syncErr) => {
-                        console.warn('Auto-sync local product to Firestore warning:', syncErr);
-                      });
-                  }
-                }
-              });
+    fetch('/api/customer/returns', { method: 'GET', headers })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((res) => {
+        if (!isCancelled && res?.success && Array.isArray(res.returns)) {
+          setReturnsList((prev) => {
+            const map = new Map<string, ReturnRequest>();
+            prev.forEach((rt) => map.set(rt.id, rt));
+            res.returns.forEach((rt: ReturnRequest) => map.set(rt.id, rt));
+            return Array.from(map.values()).sort(
+              (a, b) => new Date(b.requestDate || 0).getTime() - new Date(a.requestDate || 0).getTime()
+            );
+          });
+        }
+      })
+      .catch(() => {});
 
-              return merged;
+    fetch('/api/customer/profile', { method: 'GET', headers })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((res) => {
+        if (!isCancelled && res?.success && res.profile) {
+          const prof = res.profile;
+          if (Array.isArray(prof.savedAddresses) && prof.savedAddresses.length > 0) {
+            setUserProfile((prev) => {
+              if (JSON.stringify(prev.savedAddresses) === JSON.stringify(prof.savedAddresses)) return prev;
+              return {
+                ...prev,
+                name: prof.name || prev.name,
+                email: prof.email || prev.email,
+                savedAddresses: prof.savedAddresses,
+              };
             });
           }
-        },
-        (fsErr) => {
-          console.debug('Firestore products onSnapshot listener offline/skipped:', fsErr);
         }
-      );
-    } catch (err) {
-      console.debug('Failed to initialize products onSnapshot:', err);
-    }
+      })
+      .catch(() => {});
 
     return () => {
       isCancelled = true;
-      if (unsubscribe) unsubscribe();
     };
-  }, [deletedIds.deletedProductIds]);
+  }, [userProfile.isLoggedIn, userProfile.mobileOrEmail, mergeOrdersList]);
 
-  // Real-time Orders synchronization via Backend API & Cloud Firestore
+  // Real-time Orders synchronization via Backend API (Authenticated Staff/Admin)
   useEffect(() => {
     let isCancelled = false;
-    let unsubscribe: (() => void) | undefined;
 
-    const mergeOrders = (current: Order[], incoming: Order[]): Order[] => {
-      const map = new Map<string, Order>();
-      for (const o of current) {
-        if (o && o.id && !LEGACY_DEMO_ORDER_IDS.has(String(o.id).trim())) {
-          map.set(o.id, o);
-        }
-      }
-      for (const inc of incoming) {
-        if (inc && inc.id && !LEGACY_DEMO_ORDER_IDS.has(String(inc.id).trim())) {
-          const existing = map.get(inc.id);
-          if (!existing) {
-            map.set(inc.id, inc);
-          } else {
-            const exVer = Number(existing.syncVersion || 0);
-            const incVer = Number(inc.syncVersion || 0);
-            const exTime = new Date(existing.updatedAt || existing.createdAt || 0).getTime();
-            const incTime = new Date(inc.updatedAt || inc.createdAt || 0).getTime();
-            if (incVer > exVer || (incVer === exVer && incTime >= exTime)) {
-              map.set(inc.id, { ...existing, ...inc });
-            } else {
-              // Keep newer authoritative state while picking up any missing telemetry fields
-              map.set(inc.id, { ...inc, ...existing });
-            }
-          }
-        }
-      }
-      return Array.from(map.values()).sort(
-        (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
-      );
-    };
-
-    const syncServerOrdersToStateAndFirestore = async (force = false) => {
+    const syncServerOrdersToState = async (force = false) => {
       if (!force && typeof document !== 'undefined' && document.hidden) return;
       const adminToken = getAdminSessionToken();
       const hasSessionHint =
@@ -2573,7 +2323,6 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         safeSessionGet('redmode_admin_auth') === 'true' ||
         safeLocalGet('redmode_admin_trusted') === 'true' ||
         safeLocalGet(ADMIN_SESSION_HINT_KEY) === 'true';
-      // Only authenticated staff/admin sessions should sync all store orders from /api/orders
       if (!hasSessionHint) return;
       try {
         const r = await adminFetch('/api/orders', { method: 'GET' });
@@ -2583,78 +2332,23 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           const serverOrders: Order[] = res.orders.filter(
             (o: any) => o && o.id && !LEGACY_DEMO_ORDER_IDS.has(String(o.id).trim())
           );
-          setOrders((prev) => {
-            const prevById = new Map<string, Order>(prev.map((o) => [o.id, o]));
-            const merged = mergeOrders(prev, serverOrders);
-
-            // Mirror only genuine server webhook/scheduler/admin transitions into Cloud Firestore
-            for (const srvOrd of serverOrders) {
-              const prevOrd = prevById.get(srvOrd.id);
-              const srvVer = Number(srvOrd.syncVersion || 0);
-              const prevVer = Number(prevOrd?.syncVersion || 0);
-              const statusChanged =
-                !prevOrd ||
-                prevOrd.orderStatus !== srvOrd.orderStatus ||
-                prevOrd.customerConfirmed !== srvOrd.customerConfirmed ||
-                prevOrd.confirmationMethod !== srvOrd.confirmationMethod ||
-                prevOrd.awb_number !== srvOrd.awb_number ||
-                prevOrd.reminder23hSent !== srvOrd.reminder23hSent ||
-                prevOrd.needsManualFollowUp !== srvOrd.needsManualFollowUp ||
-                prevOrd.whatsappStatus !== srvOrd.whatsappStatus ||
-                prevOrd.whatsappDeliveryStatus !== srvOrd.whatsappDeliveryStatus ||
-                prevOrd.pickedUpAt !== srvOrd.pickedUpAt ||
-                prevOrd.deliveredAt !== srvOrd.deliveredAt ||
-                srvVer > prevVer;
-
-              if (statusChanged) {
-                const orderDocId = srvOrd.id.replace(/[^a-zA-Z0-9_-]/g, '') || `ord_${Date.now()}`;
-                const needsFirestoreStockSync =
-                  srvOrd.orderStatus === 'Cancelled' &&
-                  (srvOrd.cancellationSource === 'whatsapp_customer' ||
-                    srvOrd.cancellationSource === 'admin' ||
-                    srvOrd.cancellationSource === 'system_48h_timeout') &&
-                  srvOrd.inventoryRestored === true &&
-                  !srvOrd.firestoreInventoryRestored &&
-                  !prevOrd?.firestoreInventoryRestored;
-
-                if (needsFirestoreStockSync) {
-                  // Atomically mirror server-side CANCEL stock restoration to Cloud Firestore once only
-                  restoreOrderInventory({ ...srvOrd, inventoryRestored: false });
-                  const syncedOrd: Order = { ...srvOrd, firestoreInventoryRestored: true };
-                  setDoc(doc(db, 'orders', orderDocId), cleanForFirestore(syncedOrd), { merge: true }).catch(
-                    () => {}
-                  );
-                  fetch('/api/orders', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(syncedOrd),
-                  }).catch(() => {});
-                } else {
-                  setDoc(doc(db, 'orders', orderDocId), cleanForFirestore(srvOrd), { merge: true }).catch(
-                    () => {}
-                  );
-                }
-              }
-            }
-
-            return merged;
-          });
+          setOrders((prev) => mergeOrdersList(prev, serverOrders));
         }
       } catch {}
     };
 
-    syncServerOrdersFnRef.current = () => syncServerOrdersToStateAndFirestore(true);
+    syncServerOrdersFnRef.current = () => syncServerOrdersToState(true);
 
-    void syncServerOrdersToStateAndFirestore(true);
+    void syncServerOrdersToState(true);
     const pollTimer = setInterval(() => {
-      void syncServerOrdersToStateAndFirestore(false);
+      void syncServerOrdersToState(false);
     }, 15000);
     const onFocusSync = () => {
-      void syncServerOrdersToStateAndFirestore(true);
+      void syncServerOrdersToState(true);
     };
     const onVisibilitySync = () => {
       if (typeof document !== 'undefined' && !document.hidden) {
-        void syncServerOrdersToStateAndFirestore(true);
+        void syncServerOrdersToState(true);
       }
     };
     if (typeof window !== 'undefined') {
@@ -2663,27 +2357,6 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', onVisibilitySync);
     }
-
-    try {
-      unsubscribe = onSnapshot(
-        collection(db, 'orders'),
-        (snap) => {
-          if (!isCancelled && !snap.empty) {
-            const fsOrders: Order[] = [];
-            snap.forEach((d) => {
-              const data = d.data() as Order;
-              if (data && data.id && !LEGACY_DEMO_ORDER_IDS.has(String(data.id).trim())) {
-                fsOrders.push(data);
-              }
-            });
-            if (fsOrders.length > 0) {
-              setOrders((prev) => mergeOrders(prev, fsOrders));
-            }
-          }
-        },
-        () => {}
-      );
-    } catch {}
 
     return () => {
       isCancelled = true;
@@ -2694,9 +2367,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', onVisibilitySync);
       }
-      if (unsubscribe) unsubscribe();
     };
-  }, []);
+  }, [mergeOrdersList]);
 
   // Immediately pull latest server orders as soon as an admin/staff member signs in
   useEffect(() => {
@@ -2705,7 +2377,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
   }, [isAdminAuthenticated]);
 
-  // Sync to IndexedDB and LocalStorage as offline fallback
+  // Sync catalog to IndexedDB and LocalStorage as public offline cache
   useEffect(() => {
     idbSet('redmode_products_v2', products).catch(() => {});
     try {
@@ -2720,432 +2392,18 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     idbSet('redmode_categories_v2', categories).catch(() => {});
   }, [categories]);
 
-  // 2. Real-time Cloud Firestore Synchronization for Categories across all devices & browsers
-  useEffect(() => {
-    let isCancelled = false;
-    let unsubscribe: (() => void) | undefined;
-
-    try {
-      unsubscribe = onSnapshot(
-        collection(db, 'categories'),
-        (snap) => {
-          if (!isCancelled) {
-            const fsCategories: Category[] = [];
-            snap.forEach((d) => {
-              const data = d.data();
-              if (data && data.id && !deletedIds.deletedCategoryIds.includes(data.id)) {
-                const cat = { ...(data as Category) };
-                if (cat.imageUrl && cat.imageUrl.startsWith('/assets/categories/')) {
-                  const initMatch = INITIAL_CATEGORIES.find((ic) => ic.id === cat.id || ic.slug === cat.slug);
-                  cat.imageUrl = initMatch?.imageUrl || '';
-                  cat.bannerUrl = initMatch?.bannerUrl || '';
-                }
-                fsCategories.push(cat);
-              }
-            });
-
-            if (fsCategories.length > 0) {
-              fsCategories.sort((a, b) => (a.order || 0) - (b.order || 0));
-              setCategories(fsCategories);
-              try {
-                localStorage.setItem('redmode_categories', JSON.stringify(fsCategories));
-              } catch {}
-              idbSet('redmode_categories_v2', fsCategories).catch(() => {});
-            }
-          }
-        },
-        (err) => {
-          console.debug('Firestore categories onSnapshot listener offline/skipped:', err);
-        }
-      );
-    } catch (err) {
-      console.debug('Failed to initialize categories onSnapshot:', err);
-    }
-
-    return () => {
-      isCancelled = true;
-      if (unsubscribe) unsubscribe();
-    };
-  }, [deletedIds.deletedCategoryIds]);
-
-  // 3. Real-time Cloud Firestore Synchronization for Promotional Banners
-  useEffect(() => {
-    let isCancelled = false;
-    let unsubscribe: (() => void) | undefined;
-
-    try {
-      unsubscribe = onSnapshot(
-        collection(db, 'banners'),
-        (snap) => {
-          if (!isCancelled) {
-            const fsBanners: HeroBanner[] = [];
-            snap.forEach((d) => {
-              const data = d.data();
-              if (data && data.id && !deletedIds.deletedBannerIds.includes(data.id)) {
-                fsBanners.push(data as HeroBanner);
-              }
-            });
-
-            if (fsBanners.length > 0) {
-              setBanners(fsBanners);
-              try {
-                localStorage.setItem('redmode_banners', JSON.stringify(fsBanners));
-              } catch {}
-            }
-          }
-        },
-        (err) => {
-          console.debug('Firestore banners onSnapshot offline/skipped:', err);
-        }
-      );
-    } catch (err) {
-      console.debug('Failed to initialize banners onSnapshot:', err);
-    }
-
-    return () => {
-      isCancelled = true;
-      if (unsubscribe) unsubscribe();
-    };
-  }, [deletedIds.deletedBannerIds]);
-
-  // 3b. Real-time Cloud Firestore Synchronization for Blogs, Coupons, Returns, Inquiries & Audit Logs
-  useEffect(() => {
-    let isCancelled = false;
-    const unsubs: Array<() => void> = [];
-
-    try {
-      unsubs.push(
-        onSnapshot(
-          collection(db, 'blogs'),
-          (snap) => {
-            if (!isCancelled && !snap.empty) {
-              const fsBlogs: Blog[] = [];
-              snap.forEach((d) => {
-                const data = d.data() as Blog;
-                if (data && data.id && !deletedIds.deletedBlogIds.includes(data.id)) {
-                  fsBlogs.push(data);
-                }
-              });
-              if (fsBlogs.length > 0) {
-                fsBlogs.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
-                setBlogs(fsBlogs);
-                try {
-                  localStorage.setItem('redmode_blogs', JSON.stringify(fsBlogs));
-                } catch {}
-              }
-            }
-          },
-          () => {}
-        )
-      );
-    } catch {}
-
-    try {
-      unsubs.push(
-        onSnapshot(
-          collection(db, 'coupons'),
-          (snap) => {
-            if (!isCancelled && !snap.empty) {
-              const fsCoupons: Coupon[] = [];
-              snap.forEach((d) => {
-                const data = d.data() as Coupon;
-                if (data && data.id && !deletedIds.deletedCouponIds.includes(data.id)) {
-                  fsCoupons.push(data);
-                }
-              });
-              if (fsCoupons.length > 0) {
-                setCoupons((prev) => {
-                  const map = new Map<string, Coupon>();
-                  prev.forEach((c) => {
-                    if (!deletedIds.deletedCouponIds.includes(c.id)) map.set(c.id, c);
-                  });
-                  fsCoupons.forEach((c) => map.set(c.id, c));
-                  const merged = Array.from(map.values());
-                  try {
-                    localStorage.setItem('redmode_coupons', JSON.stringify(merged));
-                  } catch {}
-                  return merged;
-                });
-              }
-            }
-          },
-          () => {}
-        )
-      );
-    } catch {}
-
-    try {
-      unsubs.push(
-        onSnapshot(
-          collection(db, 'returns'),
-          (snap) => {
-            if (!isCancelled && !snap.empty) {
-              const fsReturns: ReturnRequest[] = [];
-              snap.forEach((d) => {
-                const data = d.data() as ReturnRequest;
-                if (data && data.id && data.id !== 'ret-1' && data.id !== 'ret-2') {
-                  fsReturns.push(data);
-                }
-              });
-              if (fsReturns.length > 0) {
-                setReturnsList((prev) => {
-                  const map = new Map<string, ReturnRequest>();
-                  prev.forEach((r) => {
-                    if (r.id !== 'ret-1' && r.id !== 'ret-2') map.set(r.id, r);
-                  });
-                  fsReturns.forEach((r) => map.set(r.id, r));
-                  const merged = Array.from(map.values()).sort(
-                    (a, b) => new Date(b.requestDate || 0).getTime() - new Date(a.requestDate || 0).getTime()
-                  );
-                  try {
-                    localStorage.setItem('redmode_returns_list', JSON.stringify(merged));
-                  } catch {}
-                  return merged;
-                });
-              }
-            }
-          },
-          () => {}
-        )
-      );
-    } catch {}
-
-    try {
-      unsubs.push(
-        onSnapshot(
-          collection(db, 'inquiries'),
-          (snap) => {
-            if (!isCancelled && !snap.empty) {
-              const fsMsgs: ContactMessage[] = [];
-              snap.forEach((d) => {
-                const data = d.data() as ContactMessage;
-                if (data && data.id && data.id !== 'msg-1') {
-                  fsMsgs.push(data);
-                }
-              });
-              if (fsMsgs.length > 0) {
-                setContactMessages((prev) => {
-                  const map = new Map<string, ContactMessage>();
-                  prev.forEach((m) => {
-                    if (m.id !== 'msg-1') map.set(m.id, m);
-                  });
-                  fsMsgs.forEach((m) => map.set(m.id, m));
-                  const merged = Array.from(map.values()).sort(
-                    (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()
-                  );
-                  try {
-                    localStorage.setItem('redmode_messages', JSON.stringify(merged));
-                  } catch {}
-                  return merged;
-                });
-              }
-            }
-          },
-          () => {}
-        )
-      );
-    } catch {}
-
-    try {
-      unsubs.push(
-        onSnapshot(
-          collection(db, 'audit_logs'),
-          (snap) => {
-            if (!isCancelled && !snap.empty) {
-              const fsLogs: AuditLogEntry[] = [];
-              snap.forEach((d) => {
-                const data = d.data() as any;
-                if (data && data.action && data.timestamp) {
-                  fsLogs.push({
-                    id: data.id || d.id,
-                    who: data.who || data.adminName || 'Admin',
-                    role: data.role || 'Super Admin',
-                    action: data.action,
-                    entity: data.entity || 'Settings',
-                    entityId: data.entityId || '',
-                    oldValue: data.oldValue,
-                    newValue: data.newValue,
-                    timestamp: data.timestamp,
-                  });
-                }
-              });
-              if (fsLogs.length > 0) {
-                setAuditLogs((prev) => {
-                  const map = new Map<string, AuditLogEntry>();
-                  prev.forEach((l) => map.set(l.id, l));
-                  fsLogs.forEach((l) => map.set(l.id, l));
-                  const merged = Array.from(map.values())
-                    .sort((a, b) => new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime())
-                    .slice(0, 200);
-                  try {
-                    localStorage.setItem('redmode_audit_logs', JSON.stringify(merged));
-                  } catch {}
-                  return merged;
-                });
-              }
-            }
-          },
-          () => {}
-        )
-      );
-    } catch {}
-
-    return () => {
-      isCancelled = true;
-      unsubs.forEach((u) => u());
-    };
-  }, [deletedIds.deletedBlogIds, deletedIds.deletedCouponIds]);
-
-  // 4. Real-time Cloud Firestore Synchronization for Store Settings (Payment gateways, announcements, store details)
-  useEffect(() => {
-    let isCancelled = false;
-    let unsubscribe: (() => void) | undefined;
-
-    try {
-      unsubscribe = onSnapshot(
-        doc(db, 'settings', 'store_settings'),
-        (snap) => {
-          if (snap.exists() && !isCancelled) {
-            const data = snap.data();
-            if (data && Object.keys(data).length > 0) {
-              setSettings((prev) => {
-                const merged = mergeIntegrationSettingsPreservingSecrets(prev, data);
-                if (
-                  !merged.storeAddress ||
-                  merged.storeAddress.toLowerCase().includes('jaipur') ||
-                  merged.storeAddress.toLowerCase().includes('hawa mahal') ||
-                  merged.storeAddress.toLowerCase().includes('mumbai') ||
-                  merged.storeAddress.toLowerCase().includes('surat')
-                ) {
-                  merged.storeAddress = '1807 Zakir Hussain Colony, Meerut, Uttar Pradesh, 250002, India';
-                }
-                if (
-                  !merged.whatsappNumber ||
-                  merged.whatsappNumber.includes('74027') ||
-                  !merged.whatsappNumber.replace(/\D/g, '').includes('7302797464')
-                ) {
-                  merged.whatsappNumber = '7302797464';
-                }
-                if (
-                  !merged.supportEmail ||
-                  merged.supportEmail.toLowerCase() === 'support@redmode.in' ||
-                  merged.supportEmail.toLowerCase() === 'myredmode@gmail.com'
-                ) {
-                  merged.supportEmail = 'MyRedMode@gmail.com';
-                }
-                if (merged.smsSettings) {
-                  const prevGateways = Array.isArray(prev.smsSettings?.gateways) ? prev.smsSettings!.gateways : [];
-                  const rawGateways = Array.isArray(merged.smsSettings.gateways) ? merged.smsSettings.gateways : [];
-                  const deletedSmsIds = Array.isArray(merged.deletedSmsGatewayIds) ? merged.deletedSmsGatewayIds : [];
-                  const hadMoreThanTwo = rawGateways.some((g) => g.provider !== 'twofactor' && g.provider !== 'meta_whatsapp');
-
-                  const cleanedGateways = rawGateways
-                    .filter((g) => g && (g.provider === 'twofactor' || g.provider === 'meta_whatsapp') && !deletedSmsIds.includes(g.id))
-                    .map((found) => {
-                      const defGw = INITIAL_SETTINGS.smsSettings!.gateways.find((d) => d.provider === found.provider);
-                      const prevGw = prevGateways.find((g) => g.provider === found.provider);
-                      if (found.provider === 'twofactor') {
-                        const candidateTfKey =
-                          cleanIntegrationCredential(found?.apiKey) ||
-                          cleanIntegrationCredential(prevGw?.apiKey);
-                        return {
-                          ...(defGw || {}),
-                          ...found,
-                          id: 'twofactor',
-                          provider: 'twofactor' as const,
-                          enabled: found.enabled ?? true,
-                          apiKey: candidateTfKey.length >= 8 ? candidateTfKey : '',
-                        };
-                      }
-                      const candidateWaToken =
-                        cleanIntegrationCredential(found?.accessToken) ||
-                        cleanIntegrationCredential(prevGw?.accessToken);
-                      return {
-                        ...(defGw || {}),
-                        ...found,
-                        id: 'meta_whatsapp',
-                        provider: 'meta_whatsapp' as const,
-                        enabled: found.enabled ?? true,
-                        phoneNumberId:
-                          !found?.phoneNumberId || found.phoneNumberId === '109845729104823'
-                            ? (prevGw?.phoneNumberId && prevGw.phoneNumberId !== '109845729104823'
-                                ? prevGw.phoneNumberId
-                                : '1375149605673144')
-                            : found.phoneNumberId,
-                        wabaId:
-                          !found?.wabaId || found.wabaId === '392019482910482'
-                            ? (prevGw?.wabaId && prevGw.wabaId !== '392019482910482'
-                                ? prevGw.wabaId
-                                : '2745819689145292')
-                            : found.wabaId,
-                        accessToken: candidateWaToken,
-                      };
-                    });
-
-                  const nextActiveId =
-                    merged.smsSettings.activeProviderId === 'fast2sms' || merged.smsSettings.activeProviderId === 'msg91'
-                      ? (cleanedGateways.find((g) => g.id === 'meta_whatsapp')?.id || cleanedGateways[0]?.id || '')
-                      : (cleanedGateways.some((g) => g.id === merged.smsSettings?.activeProviderId)
-                          ? merged.smsSettings.activeProviderId
-                          : cleanedGateways.find((g) => g.id === 'meta_whatsapp')?.id || cleanedGateways[0]?.id || '');
-                  const nextFallbackId =
-                    merged.smsSettings.fallbackProviderId &&
-                    merged.smsSettings.fallbackProviderId !== nextActiveId &&
-                    cleanedGateways.some((g) => g.id === merged.smsSettings?.fallbackProviderId)
-                      ? merged.smsSettings.fallbackProviderId
-                      : undefined;
-
-                  merged.smsSettings = {
-                    ...merged.smsSettings,
-                    enabled: merged.smsSettings.enabled ?? true,
-                    activeProviderId: nextActiveId,
-                    fallbackProviderId: nextFallbackId,
-                    gateways: cleanedGateways.map((g) => ({
-                      ...g,
-                      isPrimary: g.id === nextActiveId,
-                    })),
-                  };
-
-                  if (hadMoreThanTwo) {
-                    setDoc(
-                      doc(db, 'settings', 'store_settings'),
-                      sanitizeSettingsForPublicFirestore({ smsSettings: merged.smsSettings }),
-                      { merge: true }
-                    ).catch(() => {});
-                  }
-                }
-                try {
-                  localStorage.setItem('redmode_settings', JSON.stringify(merged));
-                } catch {}
-                return merged;
-              });
-            }
-          }
-        },
-        (err) => {
-          console.debug('Firestore store_settings onSnapshot offline/skipped:', err);
-        }
-      );
-    } catch (err) {
-      console.debug('Failed to initialize store_settings onSnapshot:', err);
-    }
-
-    return () => {
-      isCancelled = true;
-      if (unsubscribe) unsubscribe();
-    };
-  }, []);
-
   const syncCategoriesToCloud = async (): Promise<{ success: boolean; count: number }> => {
     try {
-      let count = 0;
-      for (const cat of categories) {
-        await setDoc(doc(db, 'categories', cat.id), cleanForFirestore(cat), { merge: true });
-        count++;
-      }
-      return { success: true, count };
+      const resp = await adminFetch('/api/categories/reorder', {
+        method: 'POST',
+        body: JSON.stringify({ categories }),
+      });
+      if (!resp.ok) return { success: false, count: 0 };
+      const data = await resp.json().catch(() => null);
+      if (data?.success === false) return { success: false, count: 0 };
+      return { success: true, count: categories.length };
     } catch (e) {
-      console.error('Failed to sync categories to cloud:', e);
+      console.error('Failed to sync categories to server:', e);
       return { success: false, count: 0 };
     }
   };
@@ -3158,16 +2416,14 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     localStorage.setItem('redmode_blogs', JSON.stringify(blogs));
   }, [blogs]);
 
-  useEffect(() => {
-    localStorage.setItem('redmode_orders', JSON.stringify(orders));
-  }, [orders]);
-
   // Order lifecycle timers (23h WhatsApp reminder, 26h manual follow-up flag,
   // and 8:00 AM IST Confirmed batch) are executed exclusively on the backend
   // scheduler/cron (/api/cron/order-lifecycle) — never via browser intervals.
 
   useEffect(() => {
-    localStorage.setItem('redmode_settings', JSON.stringify(settings));
+    try {
+      localStorage.setItem('redmode_settings', JSON.stringify(sanitizeSettingsForLocalCache(settings)));
+    } catch {}
   }, [settings]);
 
   useEffect(() => {
@@ -3178,66 +2434,49 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     localStorage.setItem('redmode_wishlist', JSON.stringify(wishlist));
   }, [wishlist]);
 
-  useEffect(() => {
-    localStorage.setItem('redmode_messages', JSON.stringify(contactMessages));
-  }, [contactMessages]);
-
-  const [coupons, setCoupons] = useState<Coupon[]>(() => {
-    try {
-      const saved = localStorage.getItem('redmode_coupons');
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-      }
-    } catch (e) {}
-    return [
-      {
-        id: 'c1',
-        code: 'REDMODE10',
-        discountType: 'PERCENTAGE',
-        discountValue: 10,
-        minOrderValue: 999,
-        maxDiscount: 500,
-        startDate: '2026-01-01',
-        expiryDate: '2026-12-31',
-        usageLimit: 1000,
-        usedCount: 42,
-        active: true,
-        description: 'Get 10% instant discount on orders above ₹999.',
-      },
-      {
-        id: 'c2',
-        code: 'WELCOME15',
-        discountType: 'PERCENTAGE',
-        discountValue: 15,
-        minOrderValue: 1499,
-        maxDiscount: 750,
-        startDate: '2026-01-01',
-        expiryDate: '2026-12-31',
-        usageLimit: 500,
-        usedCount: 19,
-        active: true,
-        description: '15% off on your first order with RedMode.',
-      },
-      {
-        id: 'c3',
-        code: 'FESTIVE200',
-        discountType: 'FLAT',
-        discountValue: 200,
-        minOrderValue: 1999,
-        startDate: '2026-01-01',
-        expiryDate: '2026-12-31',
-        usageLimit: 250,
-        usedCount: 8,
-        active: true,
-        description: 'Flat ₹200 savings on designer festive wear.',
-      },
-    ];
-  });
-
-  useEffect(() => {
-    localStorage.setItem('redmode_coupons', JSON.stringify(coupons));
-  }, [coupons]);
+  const [coupons, setCoupons] = useState<Coupon[]>([
+    {
+      id: 'c1',
+      code: 'REDMODE10',
+      discountType: 'PERCENTAGE',
+      discountValue: 10,
+      minOrderValue: 999,
+      maxDiscount: 500,
+      startDate: '2026-01-01',
+      expiryDate: '2026-12-31',
+      usageLimit: 1000,
+      usedCount: 42,
+      active: true,
+      description: 'Get 10% instant discount on orders above ₹999.',
+    },
+    {
+      id: 'c2',
+      code: 'WELCOME15',
+      discountType: 'PERCENTAGE',
+      discountValue: 15,
+      minOrderValue: 1499,
+      maxDiscount: 750,
+      startDate: '2026-01-01',
+      expiryDate: '2026-12-31',
+      usageLimit: 500,
+      usedCount: 19,
+      active: true,
+      description: '15% off on your first order with RedMode.',
+    },
+    {
+      id: 'c3',
+      code: 'FESTIVE200',
+      discountType: 'FLAT',
+      discountValue: 200,
+      minOrderValue: 1999,
+      startDate: '2026-01-01',
+      expiryDate: '2026-12-31',
+      usageLimit: 250,
+      usedCount: 8,
+      active: true,
+      description: 'Flat ₹200 savings on designer festive wear.',
+    },
+  ]);
 
   useEffect(() => {
     if (userProfile.isLoggedIn) {
@@ -3312,51 +2551,56 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     return Math.min(rawDisc, maxAllowed);
   }, [appliedCoupon, cartSubtotal, autoDiscountAmount, isAutoDiscountApplied, settings.announcementBar?.couponCode]);
 
-  const applyCoupon = (rawCode: string): { success: boolean; message: string } => {
+  const applyCoupon = async (rawCode: string): Promise<{ success: boolean; message: string }> => {
     const cleanCode = (rawCode || '').toUpperCase().trim();
     if (!cleanCode) {
       return { success: false, message: 'Please enter a valid coupon code.' };
     }
-    const found = coupons.find((c) => c.code.toUpperCase().trim() === cleanCode);
-    if (!found || !found.active) {
-      return { success: false, message: `Coupon code "${cleanCode}" is invalid or inactive.` };
-    }
-    const nowMs = Date.now();
-    if (found.startDate) {
-      const startMs = new Date(found.startDate).getTime();
-      if (!isNaN(startMs) && nowMs < startMs) {
-        return { success: false, message: `Coupon "${cleanCode}" is not active yet.` };
+    try {
+      const res = await fetch('/api/coupons/validate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: cleanCode, subtotal: cartSubtotal }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.success || !data?.coupon) {
+        return {
+          success: false,
+          message: data?.message || `Coupon code "${cleanCode}" is invalid or inactive.`,
+        };
       }
-    }
-    if (found.expiryDate) {
-      const endDate = new Date(found.expiryDate);
-      endDate.setHours(23, 59, 59, 999);
-      if (!isNaN(endDate.getTime()) && nowMs > endDate.getTime()) {
-        return { success: false, message: `Coupon "${cleanCode}" has expired.` };
+      const validatedCoupon: Coupon = data.coupon;
+      setCoupons((prev) => {
+        const exists = prev.some(
+          (c) => c.id === validatedCoupon.id || c.code.toUpperCase().trim() === validatedCoupon.code.toUpperCase().trim()
+        );
+        return exists
+          ? prev.map((c) =>
+              c.id === validatedCoupon.id || c.code.toUpperCase().trim() === validatedCoupon.code.toUpperCase().trim()
+                ? { ...c, ...validatedCoupon }
+                : c
+            )
+          : [validatedCoupon, ...prev];
+      });
+      const resolvedCode = validatedCoupon.code.toUpperCase().trim();
+      setAppliedCouponCode(resolvedCode);
+      const announcementCode = (settings.announcementBar?.couponCode || 'REDMODE10').toUpperCase().trim();
+      if (resolvedCode === announcementCode && isAutoDiscountApplied) {
+        return {
+          success: true,
+          message: `Coupon ${validatedCoupon.code} verified! Automatic ${settings.autoDiscountPercent || 10}% discount (₹${autoDiscountAmount}) is active on your bag.`,
+        };
       }
-    }
-    if (typeof found.usageLimit === 'number' && found.usageLimit > 0 && found.usedCount >= found.usageLimit) {
-      return { success: false, message: `Coupon "${cleanCode}" has reached its maximum usage limit.` };
-    }
-    if (cartSubtotal < (found.minOrderValue || 0)) {
-      return {
-        success: false,
-        message: `Minimum order of ₹${found.minOrderValue} is required to use "${cleanCode}". Add ₹${found.minOrderValue - cartSubtotal} more.`,
-      };
-    }
-
-    setAppliedCouponCode(found.code.toUpperCase().trim());
-    const announcementCode = (settings.announcementBar?.couponCode || 'REDMODE10').toUpperCase().trim();
-    if (found.code.toUpperCase().trim() === announcementCode && isAutoDiscountApplied) {
       return {
         success: true,
-        message: `Coupon ${found.code} verified! Automatic ${settings.autoDiscountPercent || 10}% discount (₹${autoDiscountAmount}) is active on your bag.`,
+        message: data.message || `Coupon "${validatedCoupon.code}" applied successfully!`,
+      };
+    } catch {
+      return {
+        success: false,
+        message: 'Unable to validate coupon right now. Please try again.',
       };
     }
-    return {
-      success: true,
-      message: `Coupon "${found.code}" applied successfully!`,
-    };
   };
 
   const removeCoupon = () => {
@@ -3568,7 +2812,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     );
   };
 
-  // Helper to restore stock when an order is cancelled or rejected
+  // Helper to restore stock in local state when an order is cancelled or rejected
   const restoreOrderInventory = useCallback((cancelledOrder: Order) => {
     if (!cancelledOrder || !Array.isArray(cancelledOrder.items) || cancelledOrder.items.length === 0) return;
     if ((cancelledOrder as any).inventoryRestored) return;
@@ -3608,57 +2852,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         };
       })
     );
-
-    // Also restore stock atomically in Cloud Firestore
-    runTransaction(db, async (transaction) => {
-      const uniqueProdIds = Array.from(new Set(cancelledOrder.items.map((i) => i.productId)));
-      const snaps = await Promise.all(
-        uniqueProdIds.map((pid) => transaction.get(doc(db, 'products', pid)))
-      );
-      snaps.forEach((snap, idx) => {
-        if (!snap.exists()) return;
-        const pid = uniqueProdIds[idx];
-        const data = snap.data() as Product;
-        const matchingItems = cancelledOrder.items.filter((i) => i.productId === pid);
-        const updatedStockBySize = { ...(data.stockBySize || {}) };
-        const updatedColorOptions = Array.isArray(data.colorOptions) ? [...data.colorOptions] : undefined;
-        let restoredCount = 0;
-
-        matchingItems.forEach((it) => {
-          const sizeKey = it.size || 'Free size';
-          updatedStockBySize[sizeKey] = (updatedStockBySize[sizeKey] ?? 0) + it.quantity;
-          restoredCount += it.quantity;
-          if (updatedColorOptions && it.color) {
-            const vIdx = updatedColorOptions.findIndex(
-              (v) => v.name.toLowerCase() === it.color!.toLowerCase()
-            );
-            if (vIdx !== -1) {
-              const variant = updatedColorOptions[vIdx];
-              const varStock = { ...(variant.stockBySize || {}) };
-              varStock[sizeKey] = (varStock[sizeKey] ?? 0) + it.quantity;
-              updatedColorOptions[vIdx] = { ...variant, stockBySize: varStock };
-            }
-          }
-        });
-
-        transaction.set(
-          doc(db, 'products', pid),
-          cleanForFirestore({
-            stockBySize: updatedStockBySize,
-            ...(updatedColorOptions ? { colorOptions: updatedColorOptions } : {}),
-            salesCount: Math.max(0, (data.salesCount || 0) - restoredCount),
-            updatedAt: new Date().toISOString(),
-          }),
-          { merge: true }
-        );
-      });
-    }).catch((err) => {
-      console.debug('Firestore inventory restoration transaction notice:', err);
-    });
   }, []);
 
-  // Order Placement with Pre-Order Stock Validation & Atomic Firestore Inventory Transaction
-  const placeOrder = (
+  // Order Placement via Authoritative Server Pricing, Payment & Inventory API
+  const placeOrder = async (
     customer: CustomerAddress,
     paymentMode: 'COD' | 'Prepaid',
     paymentStatus: 'Paid' | 'Pending',
@@ -3666,8 +2863,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       razorpayPaymentId?: string;
       razorpayOrderId?: string;
       razorpaySignature?: string;
+      intentId?: string;
+      reservationId?: string;
     }
-  ): Order => {
+  ): Promise<Order> => {
     if (!cart || cart.length === 0) {
       throw new Error('Your shopping bag is empty. Please add items before placing an order.');
     }
@@ -3714,14 +2913,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       price: item.product.price,
     }));
 
-    // Calculate admin-only package parcel specifications automatically based on stacking rules
     const parcel = calculateOrderParcel(orderItems, products);
-
-    // Enforce international export rule: No COD for non-Indian shipments
     const isInternationalOrder = Boolean(customer.country && customer.country.toLowerCase() !== 'india');
     const safePaymentMode = isInternationalOrder ? 'Prepaid' : paymentMode;
 
-    // Prepaid Flat Instant Discount (default ₹50 OFF) & optional COD Handling Fee (default ₹0)
     const configuredPrepaidDiscount = !isInternationalOrder
       ? Math.max(0, Number(settings.prepaidDiscountAmount ?? 50))
       : 0;
@@ -3735,7 +2930,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const appliedCodFee = safePaymentMode === 'COD' ? configuredCodFee : 0;
     const finalOrderTotal = Math.max(1, cartTotalAmount - appliedPrepaidDiscount + appliedCodFee);
 
-    const activeChannel = settings.shippingChannels?.find((c) => c.id === settings.activeShippingChannelId) || settings.shippingChannels?.[0];
+    const activeChannel =
+      settings.shippingChannels?.find((c) => c.id === settings.activeShippingChannelId) ||
+      settings.shippingChannels?.[0];
     const defaultCourierTitle = activeChannel?.name || 'Delhivery Direct B2C';
     const waCfg = settings.whatsappSettings;
     const requiresConfirmation =
@@ -3745,12 +2942,12 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     const nowIso = new Date().toISOString();
     const nowMs = Date.now();
-    // Exact daily 8:00 AM IST cutoff for Prepaid orders (Asia/Kolkata = UTC+05:30)
     const computePrepaid8AmIso = (ms: number): string => {
       const istOffset = 330 * 60 * 1000;
       const istDate = new Date(ms + istOffset);
       const targetDay = istDate.getUTCHours() >= 8 ? istDate.getUTCDate() + 1 : istDate.getUTCDate();
-      const targetUtcMs = Date.UTC(istDate.getUTCFullYear(), istDate.getUTCMonth(), targetDay, 8, 0, 0, 0) - istOffset;
+      const targetUtcMs =
+        Date.UTC(istDate.getUTCFullYear(), istDate.getUTCMonth(), targetDay, 8, 0, 0, 0) - istOffset;
       return new Date(targetUtcMs).toISOString();
     };
     const isPrepaidOrder = safePaymentMode === 'Prepaid';
@@ -3814,140 +3011,79 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
 
     const cartSnapshot = [...cart];
+    const authHeaders = getAdminSessionToken() ? buildAdminAuthHeaders(true) : getCustomerAuthHeaders(true);
 
-    // Deduct stock by size for each ordered product and specific color variant in local state
-    setProducts((prev) =>
-      prev.map((prod) => {
-        const matchingCartItems = cartSnapshot.filter((c) => c.productId === prod.id);
-        if (matchingCartItems.length === 0) return prod;
+    const response = await fetch('/api/orders', {
+      method: 'POST',
+      headers: authHeaders,
+      credentials: 'include',
+      body: JSON.stringify({
+        ...newOrder,
+        couponCode: appliedCoupon?.code || null,
+        intentId: paymentDetails?.intentId,
+        reservationId: paymentDetails?.reservationId,
+      }),
+    });
 
-        const updatedStockBySize = { ...prod.stockBySize };
-        const updatedColorOptions = prod.colorOptions ? [...prod.colorOptions] : undefined;
-        let salesAdded = 0;
+    const data = await response.json().catch(() => null);
+    if (!response.ok || !data?.success || !data?.order) {
+      throw new Error(data?.message || `Unable to place order (HTTP ${response.status}).`);
+    }
 
-        matchingCartItems.forEach((c) => {
-          const currentStock = updatedStockBySize[c.selectedSize] ?? 0;
-          updatedStockBySize[c.selectedSize] = Math.max(0, currentStock - c.quantity);
-          salesAdded += c.quantity;
+    const savedOrder: Order = data.order;
+    setOrders((prev) => [savedOrder, ...prev.filter((o) => o.id !== savedOrder.id)]);
 
-          if (updatedColorOptions && c.selectedColor) {
-            const vIdx = updatedColorOptions.findIndex(
-              (v) => v.name.toLowerCase() === c.selectedColor!.toLowerCase()
-            );
-            if (vIdx !== -1) {
-              const variant = updatedColorOptions[vIdx];
-              const varStock = { ...(variant.stockBySize || {}) };
-              varStock[c.selectedSize] = Math.max(0, (varStock[c.selectedSize] ?? 0) - c.quantity);
-              updatedColorOptions[vIdx] = { ...variant, stockBySize: varStock };
-            }
-          }
-        });
-
-        return {
-          ...prod,
-          stockBySize: updatedStockBySize,
-          colorOptions: updatedColorOptions,
-          salesCount: (prod.salesCount || 0) + salesAdded,
-        };
-      })
-    );
-
-    // DATABASE-FIRST ORDER CREATION:
-    // 1. Save immediately in local state and Cloud Firestore (never dependent on Meta WhatsApp API)
-    const orderDocId = newOrder.id.replace(/[^a-zA-Z0-9_-]/g, '') || `ord_${Date.now()}`;
-    setOrders((prev) => [newOrder, ...prev]);
-
-    const firestorePersistPromise = runTransaction(db, async (transaction) => {
-      const uniqueProdIds = Array.from(new Set(cartSnapshot.map((c) => c.productId)));
-      const prodSnaps = await Promise.all(
-        uniqueProdIds.map((pid) => transaction.get(doc(db, 'products', pid)))
+    if (Array.isArray(data.updatedProducts) && data.updatedProducts.length > 0) {
+      const updatedMap = new Map<string, Product>(
+        data.updatedProducts.map((p: Product) => [p.id, rehydrateProductFromFirestore(p) as Product])
       );
+      setProducts((prev) => prev.map((prod) => (updatedMap.has(prod.id) ? { ...prod, ...updatedMap.get(prod.id)! } : prod)));
+    } else {
+      setProducts((prev) =>
+        prev.map((prod) => {
+          const matchingCartItems = cartSnapshot.filter((c) => c.productId === prod.id);
+          if (matchingCartItems.length === 0) return prod;
 
-      prodSnaps.forEach((snap, idx) => {
-        if (!snap.exists()) return;
-        const pid = uniqueProdIds[idx];
-        const data = snap.data() as Product;
-        const matchingItems = cartSnapshot.filter((c) => c.productId === pid);
-        const updatedStockBySize = { ...(data.stockBySize || {}) };
-        const updatedColorOptions = Array.isArray(data.colorOptions) ? [...data.colorOptions] : undefined;
-        let salesAdded = 0;
+          const updatedStockBySize = { ...prod.stockBySize };
+          const updatedColorOptions = prod.colorOptions ? [...prod.colorOptions] : undefined;
+          let salesAdded = 0;
 
-        matchingItems.forEach((c) => {
-          const currentStock = updatedStockBySize[c.selectedSize] ?? 0;
-          if (currentStock < c.quantity) {
-            throw new Error(`Insufficient stock in Firestore for ${data.name} (${c.selectedSize}).`);
-          }
-          updatedStockBySize[c.selectedSize] = Math.max(0, currentStock - c.quantity);
-          salesAdded += c.quantity;
+          matchingCartItems.forEach((c) => {
+            const currentStock = updatedStockBySize[c.selectedSize] ?? 0;
+            updatedStockBySize[c.selectedSize] = Math.max(0, currentStock - c.quantity);
+            salesAdded += c.quantity;
 
-          if (updatedColorOptions && c.selectedColor) {
-            const vIdx = updatedColorOptions.findIndex(
-              (v) => v.name.toLowerCase() === c.selectedColor!.toLowerCase()
-            );
-            if (vIdx !== -1) {
-              const variant = updatedColorOptions[vIdx];
-              const varStock = { ...(variant.stockBySize || {}) };
-              const curVarStock = varStock[c.selectedSize] ?? currentStock;
-              if (curVarStock < c.quantity) {
-                throw new Error(`Insufficient variant stock for ${data.name} (${c.selectedColor} / ${c.selectedSize}).`);
+            if (updatedColorOptions && c.selectedColor) {
+              const vIdx = updatedColorOptions.findIndex(
+                (v) => v.name.toLowerCase() === c.selectedColor!.toLowerCase()
+              );
+              if (vIdx !== -1) {
+                const variant = updatedColorOptions[vIdx];
+                const varStock = { ...(variant.stockBySize || {}) };
+                varStock[c.selectedSize] = Math.max(0, (varStock[c.selectedSize] ?? 0) - c.quantity);
+                updatedColorOptions[vIdx] = { ...variant, stockBySize: varStock };
               }
-              varStock[c.selectedSize] = Math.max(0, curVarStock - c.quantity);
-              updatedColorOptions[vIdx] = { ...variant, stockBySize: varStock };
             }
-          }
-        });
+          });
 
-        transaction.set(
-          doc(db, 'products', pid),
-          cleanForFirestore({
+          return {
+            ...prod,
             stockBySize: updatedStockBySize,
-            ...(updatedColorOptions ? { colorOptions: updatedColorOptions } : {}),
-            salesCount: (data.salesCount || 0) + salesAdded,
-            updatedAt: new Date().toISOString(),
-          }),
-          { merge: true }
-        );
-      });
-
-      transaction.set(doc(db, 'orders', orderDocId), cleanForFirestore(newOrder), { merge: true });
-    }).catch(() => {
-      // Fallback order write if product docs were not yet seeded in Firestore
-      return setDoc(doc(db, 'orders', orderDocId), cleanForFirestore(newOrder), { merge: true }).catch(() => {});
-    });
-
-    // 2. Non-blocking backend persistence + optional WhatsApp confirmation task (Meta API outage never blocks checkout)
-    void firestorePersistPromise.finally(() => {
-      fetch('/api/orders', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(newOrder),
-      })
-        .then((r) => r.json())
-        .then((res) => {
-          if (res?.success && res.order) {
-            const enrichedOrder: Order = res.order;
-            setOrders((prev) => prev.map((o) => (o.id === enrichedOrder.id ? { ...o, ...enrichedOrder } : o)));
-            setDoc(doc(db, 'orders', orderDocId), cleanForFirestore(enrichedOrder), { merge: true }).catch(() => {});
-          }
+            colorOptions: updatedColorOptions,
+            salesCount: (prod.salesCount || 0) + salesAdded,
+          };
         })
-        .catch(() => {});
-    });
-    // Increment coupon usedCount if a coupon was applied
+      );
+    }
+
     if (appliedCoupon) {
       setCoupons((prev) =>
-        prev.map((c) => {
-          if (c.id !== appliedCoupon.id) return c;
-          const updatedCoupon = { ...c, usedCount: (c.usedCount || 0) + 1 };
-          setDoc(doc(db, 'coupons', updatedCoupon.id), cleanForFirestore(updatedCoupon), { merge: true }).catch(() => {});
-          return updatedCoupon;
-        })
+        prev.map((c) => (c.id === appliedCoupon.id ? { ...c, usedCount: (c.usedCount || 0) + 1 } : c))
       );
       setAppliedCouponCode(null);
     }
 
-    // Save customer address to userProfile & Firestore customers collection
     if (userProfile.isLoggedIn && customer.pincode && customer.house) {
-      const cleanPhone = normalizeMobile(customer.mobile || userProfile.mobileOrEmail) || userProfile.mobileOrEmail;
       const existingAddrs = userProfile.savedAddresses || [];
       const alreadySaved = existingAddrs.some(
         (a) => a.pincode === customer.pincode && (a.house || '').toLowerCase() === (customer.house || '').toLowerCase()
@@ -3956,50 +3092,64 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const nextProfile: UserProfile = {
         ...userProfile,
         name: customer.name || userProfile.name,
+        email: customer.email || userProfile.email,
         savedAddresses: nextAddresses,
       };
       setUserProfile(nextProfile);
-      const custDocId = nextProfile.customerId || `CUST-${cleanPhone.slice(-6)}`;
-      setDoc(
-        doc(db, 'customers', custDocId),
-        cleanForFirestore({
-          id: custDocId,
-          name: nextProfile.name || customer.name || 'Valued Customer',
-          phone: cleanPhone,
-          mobile: cleanPhone,
-          email: customer.email || '',
-          city: customer.city || '',
-          state: customer.state || '',
-          pincode: customer.pincode || '',
-          savedAddresses: nextAddresses,
-          updatedAt: new Date().toISOString(),
-        }),
-        { merge: true }
-      ).catch(() => {});
+      persistCustomerProfileToServer(nextProfile);
     }
 
-    // Save sanitized order for customer confirmation display
-    setLastConfirmedOrder(sanitizeOrderForCustomer(newOrder));
+    setLastConfirmedOrder(sanitizeOrderForCustomer(savedOrder));
     clearCart();
-    return newOrder;
+    return savedOrder;
   };
 
-  const trackOrder = (orderId: string): Order | undefined => {
-    const cleanId = orderId.trim().toLowerCase().replace('#', '');
-    const found = orders.find(
-      (o) =>
-        o.id.toLowerCase().replace('#', '') === cleanId ||
-        o.customer.mobile === cleanId ||
-        o.awb_number?.toLowerCase() === cleanId ||
-        o.shipmozo?.awb?.toLowerCase() === cleanId
-    );
-    return found ? sanitizeOrderForCustomer(found) : undefined;
+  const trackOrder = async (
+    orderId: string,
+    phoneOrPincode?: string
+  ): Promise<{ order?: Order; fullAccess?: boolean; requiresVerification?: boolean; message?: string }> => {
+    const cleanQuery = (orderId || '').trim();
+    if (!cleanQuery) {
+      return { message: 'Order ID or AWB number is required.' };
+    }
+    try {
+      const headers = getAdminSessionToken()
+        ? buildAdminAuthHeaders(true)
+        : getCustomerAuthHeaders(true);
+      const res = await fetch('/api/customer/orders/lookup', {
+        method: 'POST',
+        headers,
+        credentials: 'include',
+        body: JSON.stringify({
+          orderId: cleanQuery,
+          phoneOrPincode: phoneOrPincode?.trim() || undefined,
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.success && data?.order) {
+        return {
+          order: sanitizeOrderForCustomer(data.order),
+          fullAccess: Boolean(data.fullAccess),
+          requiresVerification: false,
+        };
+      }
+      return {
+        fullAccess: false,
+        requiresVerification: Boolean(data?.requiresVerification || res.status === 403),
+        message: data?.message || 'Order not found. Please verify your Order ID and mobile/PIN code.',
+      };
+    } catch {
+      return {
+        message: 'Unable to reach order tracking service right now. Please try again.',
+      };
+    }
   };
 
-  // Contact form submission (persisted to local state & Cloud Firestore inquiries collection)
+  // Contact form submission (persisted via /api/inquiries)
   const submitContactForm = (name: string, mobile: string, email: string, message: string) => {
+    const optimisticId = `msg-${Date.now()}`;
     const newMessage: ContactMessage = {
-      id: `msg-${Date.now()}`,
+      id: optimisticId,
       name,
       mobile,
       email,
@@ -4008,10 +3158,33 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       status: 'New',
     };
     setContactMessages((prev) => [newMessage, ...prev]);
-    setDoc(doc(db, 'inquiries', newMessage.id), cleanForFirestore(newMessage), { merge: true }).catch(() => {});
+    fetch('/api/inquiries', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, email, phone: mobile, message }),
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data?.success && data.inquiry) {
+          const srv = data.inquiry;
+          setContactMessages((prev) =>
+            prev.map((m) =>
+              m.id === optimisticId
+                ? {
+                    ...m,
+                    id: srv.id || optimisticId,
+                    mobile: srv.phone || m.mobile,
+                    createdAt: srv.createdAt || m.createdAt,
+                  }
+                : m
+            )
+          );
+        }
+      })
+      .catch(() => {});
   };
 
-  // Stock Notification ("Notify Me") submission persisted to localStorage & Cloud Firestore
+  // Stock Notification ("Notify Me") submission persisted via /api/stock-notifications
   const submitStockNotification = async (
     productId: string,
     productName: string,
@@ -4021,41 +3194,36 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   ): Promise<boolean> => {
     const cleanContact = (contact || userProfile.mobileOrEmail || '').trim();
     if (!productId || !cleanContact) return false;
-    const nowIso = new Date().toISOString();
-    const record = {
-      id: `notif-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-      productId,
-      productName: productName || 'Product',
-      size: size || 'ALL',
-      color: color || '',
-      contact: cleanContact,
-      mobile: cleanContact,
-      createdAt: nowIso,
-      status: 'pending',
-    };
+    const digits = cleanContact.replace(/\D/g, '');
     try {
-      const saved = localStorage.getItem('redmode_notify_me_list');
-      const list = saved ? JSON.parse(saved) : [];
-      const next = [record, ...(Array.isArray(list) ? list : [])];
-      localStorage.setItem('redmode_notify_me_list', JSON.stringify(next));
-    } catch {}
-    try {
-      await setDoc(doc(db, 'stock_notifications', record.id), cleanForFirestore(record), { merge: true });
-    } catch (err) {
-      console.debug('Firestore stock_notifications write notice:', err);
+      const res = await fetch('/api/stock-notifications', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          productId,
+          productName: productName || 'Product',
+          size: size || 'ALL',
+          color: color || '',
+          contact: cleanContact,
+          phone: digits.length >= 10 ? cleanContact : undefined,
+          email: cleanContact.includes('@') ? cleanContact : undefined,
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      return Boolean(res.ok && data?.success);
+    } catch {
+      return false;
     }
-    return true;
   };
 
   const resolveMessage = (id: string) => {
     setContactMessages((prev) =>
-      prev.map((m) => {
-        if (m.id !== id) return m;
-        const updated = { ...m, status: 'Resolved' as const };
-        setDoc(doc(db, 'inquiries', id), cleanForFirestore(updated), { merge: true }).catch(() => {});
-        return updated;
-      })
+      prev.map((m) => (m.id === id ? { ...m, status: 'Resolved' as const } : m))
     );
+    adminFetch(`/api/admin/inquiries/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status: 'Resolved' }),
+    }).catch(() => {});
   };
 
   // Customer Mobile OTP Authentication (No password, no username, no guest checkout)
@@ -4193,35 +3361,28 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       localStorage.removeItem('redmode_user');
     }
 
-    // Sync customer profile with Cloud Firestore `customers` collection
-    const custDocId = updatedProfile.customerId || `CUST-${mobile.slice(-6)}`;
-    getDoc(doc(db, 'customers', custDocId))
-      .then((snap) => {
-        if (snap.exists()) {
-          const data = snap.data();
-          const mergedAddresses = Array.isArray(data?.savedAddresses) && data.savedAddresses.length > 0
-            ? data.savedAddresses
-            : updatedProfile.savedAddresses;
-          const hydrated: UserProfile = {
-            ...updatedProfile,
-            name: data?.name && data.name !== 'Valued Customer' ? data.name : updatedProfile.name,
-            savedAddresses: mergedAddresses,
-          };
-          setUserProfile(hydrated);
+    // Sync customer profile from backend API
+    const custHeaders = getCustomerAuthHeaders(false);
+    fetch('/api/customer/profile', {
+      method: 'GET',
+      headers: custHeaders,
+      credentials: 'include',
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((res) => {
+        const srvProf = res?.success ? res.profile : null;
+        if (srvProf && (Array.isArray(srvProf.savedAddresses) && srvProf.savedAddresses.length > 0 || (srvProf.name && srvProf.name !== 'Valued Customer'))) {
+          setUserProfile((prev) => ({
+            ...prev,
+            name: srvProf.name && srvProf.name !== 'Valued Customer' ? srvProf.name : prev.name,
+            email: srvProf.email || prev.email,
+            savedAddresses:
+              Array.isArray(srvProf.savedAddresses) && srvProf.savedAddresses.length > 0
+                ? srvProf.savedAddresses
+                : prev.savedAddresses,
+          }));
         } else {
-          setDoc(
-            doc(db, 'customers', custDocId),
-            cleanForFirestore({
-              id: custDocId,
-              name: updatedProfile.name || 'Valued Customer',
-              phone: mobile,
-              mobile,
-              savedAddresses: updatedProfile.savedAddresses,
-              createdAt: updatedProfile.createdAt,
-              updatedAt: new Date().toISOString(),
-            }),
-            { merge: true }
-          ).catch(() => {});
+          persistCustomerProfileToServer(updatedProfile);
         }
       })
       .catch(() => {});
@@ -4265,7 +3426,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       sessionStorage.setItem('redmode_user_session', JSON.stringify(updatedProfile));
       localStorage.removeItem('redmode_user');
     }
-    persistCustomerProfileToFirestore(updatedProfile);
+    persistCustomerProfileToServer(updatedProfile);
   };
 
   const logoutUser = () => {
@@ -4301,23 +3462,20 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       .catch(() => {});
   }, []);
 
-  const persistCustomerProfileToFirestore = (profile: UserProfile) => {
+  const persistCustomerProfileToServer = (profile: UserProfile) => {
     if (!profile.isLoggedIn || !profile.mobileOrEmail) return;
-    const cleanPhone = normalizeMobile(profile.mobileOrEmail) || profile.mobileOrEmail;
-    const custDocId = profile.customerId || `CUST-${cleanPhone.slice(-6)}`;
-    setDoc(
-      doc(db, 'customers', custDocId),
-      cleanForFirestore({
-        id: custDocId,
+    const headers = getCustomerAuthHeaders(true);
+    if (!('Authorization' in headers)) return;
+    fetch('/api/customer/profile', {
+      method: 'PUT',
+      headers,
+      credentials: 'include',
+      body: JSON.stringify({
         name: profile.name || 'Valued Customer',
-        phone: cleanPhone,
-        mobile: cleanPhone,
-        mobileOrEmail: profile.mobileOrEmail,
+        email: profile.email || profile.savedAddresses?.[0]?.email || '',
         savedAddresses: profile.savedAddresses || [],
-        updatedAt: new Date().toISOString(),
       }),
-      { merge: true }
-    ).catch(() => {});
+    }).catch(() => {});
   };
 
   const updateUserProfile = (updates: { name?: string; email?: string; mobileOrEmail?: string }) => {
@@ -4325,14 +3483,15 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const next: UserProfile = {
         ...prev,
         ...(updates.name !== undefined ? { name: updates.name } : {}),
+        ...(updates.email !== undefined ? { email: updates.email } : {}),
         ...(updates.mobileOrEmail !== undefined ? { mobileOrEmail: updates.mobileOrEmail } : {}),
       };
-      if ( updates.email !== undefined && next.savedAddresses.length > 0 ) {
+      if (updates.email !== undefined && next.savedAddresses.length > 0) {
         next.savedAddresses = next.savedAddresses.map((a, idx) =>
           idx === 0 ? { ...a, email: updates.email } : a
         );
       }
-      persistCustomerProfileToFirestore(next);
+      persistCustomerProfileToServer(next);
       return next;
     });
   };
@@ -4350,7 +3509,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         name: prev.name === 'Valued Customer' && address.name ? address.name : prev.name,
         savedAddresses: list,
       };
-      persistCustomerProfileToFirestore(next);
+      persistCustomerProfileToServer(next);
       return next;
     });
   };
@@ -4362,46 +3521,59 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         ...prev,
         savedAddresses: list,
       };
-      persistCustomerProfileToFirestore(next);
+      persistCustomerProfileToServer(next);
       return next;
     });
   };
 
-  const cancelCustomerOrder = (
+  const cancelCustomerOrder = async (
     orderId: string,
     reason: string = 'Cancelled by customer'
-  ): { success: boolean; message: string } => {
+  ): Promise<{ success: boolean; message: string }> => {
     const target = orders.find((o) => o.id === orderId);
-    if (!target) {
-      return { success: false, message: 'Order not found.' };
+    if (target) {
+      const nonCancellableStatuses = ['Shipped', 'SHIPPED', 'Out for Delivery', 'Delivered', 'DELIVERED', 'Cancelled', 'CANCELLED'];
+      if (nonCancellableStatuses.includes(target.orderStatus)) {
+        return {
+          success: false,
+          message: `Order ${orderId} cannot be cancelled because its status is "${target.orderStatus}".`,
+        };
+      }
     }
-    const nonCancellableStatuses = ['Shipped', 'SHIPPED', 'Out for Delivery', 'Delivered', 'DELIVERED', 'Cancelled', 'CANCELLED'];
-    if (nonCancellableStatuses.includes(target.orderStatus)) {
+    try {
+      const headers = getAdminSessionToken()
+        ? buildAdminAuthHeaders(true)
+        : getCustomerAuthHeaders(true);
+      const res = await fetch(`/api/customer/orders/${encodeURIComponent(orderId)}/cancel`, {
+        method: 'POST',
+        headers,
+        credentials: 'include',
+        body: JSON.stringify({ reason }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.success) {
+        return {
+          success: false,
+          message: data?.message || `Unable to cancel order ${orderId}.`,
+        };
+      }
+      if (target && !target.inventoryRestored) {
+        restoreOrderInventory(target);
+      }
+      if (data.order) {
+        const cancelled: Order = data.order;
+        setOrders((prev) => prev.map((o) => (o.id === cancelled.id ? { ...o, ...cancelled } : o)));
+      }
+      return {
+        success: true,
+        message: data.message || `Order ${orderId} has been cancelled and stock has been restored.`,
+      };
+    } catch {
       return {
         success: false,
-        message: `Order ${orderId} cannot be cancelled because its status is "${target.orderStatus}".`,
+        message: 'Network error while cancelling order. Please try again.',
       };
     }
-    restoreOrderInventory(target);
-    const nowIso = new Date().toISOString();
-    const updatedOrder: Order = {
-      ...target,
-      orderStatus: 'Cancelled',
-      activityLog: [
-        {
-          id: `act-${Date.now()}`,
-          timestamp: nowIso,
-          title: 'Order Cancelled by Customer',
-          description: reason,
-          source: 'customer',
-        },
-        ...(target.activityLog || []),
-      ],
-      ...( { inventoryRestored: true } as any ),
-    };
-    setOrders((prev) => prev.map((o) => (o.id === orderId ? updatedOrder : o)));
-    persistOrderUpdate(updatedOrder);
-    return { success: true, message: `Order ${orderId} has been cancelled and stock has been restored.` };
   };
 
   const updateCustomerOrderBeforeDispatch = async (
@@ -4443,7 +3615,6 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       quantity: number;
     }> = [];
 
-    // 1. Validate & prepare item size/color updates
     const nextItems = target.items.map((it) => ({ ...it }));
     if (Array.isArray(updates.items) && updates.items.length > 0) {
       for (const patch of updates.items) {
@@ -4459,7 +3630,6 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
         if (!sizeChanged && !colorChanged) continue;
 
-        // Verify live stock for newly selected variant/size
         const prod = products.find((p) => p.id === orig.productId);
         let resolvedImage = patch.image || orig.image;
         if (prod) {
@@ -4505,7 +3675,6 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
     }
 
-    // 2. Validate & prepare address update
     let nextCustomer = { ...target.customer };
     if (updates.customer) {
       const mergedAddr: CustomerAddress = {
@@ -4531,8 +3700,6 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return { success: false, message: 'No changes detected to save.' };
     }
 
-    // 3. Call authoritative server endpoint first (checks live pre-dispatch status on server)
-    let serverUpdatedOrder: Order | null = null;
     try {
       const res = await fetch(`/api/orders/${encodeURIComponent(orderId)}/customer-update`, {
         method: 'PATCH',
@@ -4544,163 +3711,86 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         }),
       });
       const data = await res.json().catch(() => null);
-      if (res.status === 409 || res.status === 403 || res.status === 401 || res.status === 400) {
+      if (!res.ok || !data?.success || !data?.order) {
         return {
           success: false,
           message: data?.message || 'Unable to update this order.',
         };
       }
-      if (res.ok && data?.success && data?.order) {
-        serverUpdatedOrder = data.order as Order;
+
+      const finalOrder = data.order as Order;
+      if (Array.isArray(data.updatedProducts) && data.updatedProducts.length > 0) {
+        const updatedMap = new Map<string, Product>(
+          data.updatedProducts.map((p: Product) => [p.id, rehydrateProductFromFirestore(p) as Product])
+        );
+        setProducts((prev) =>
+          prev.map((prod) => (updatedMap.has(prod.id) ? { ...prod, ...updatedMap.get(prod.id)! } : prod))
+        );
+      } else if (stockAdjustments.length > 0) {
+        setProducts((prev) =>
+          prev.map((prod) => {
+            const relevant = stockAdjustments.filter((adj) => adj.productId === prod.id);
+            if (relevant.length === 0) return prod;
+
+            const updatedStockBySize = { ...(prod.stockBySize || {}) };
+            const updatedColorOptions = Array.isArray(prod.colorOptions)
+              ? prod.colorOptions.map((c) => ({ ...c, stockBySize: c.stockBySize ? { ...c.stockBySize } : undefined }))
+              : undefined;
+
+            relevant.forEach((adj) => {
+              if (updatedStockBySize[adj.oldSize] !== undefined) {
+                updatedStockBySize[adj.oldSize] = Number(updatedStockBySize[adj.oldSize] || 0) + adj.quantity;
+              }
+              if (updatedStockBySize[adj.newSize] !== undefined) {
+                updatedStockBySize[adj.newSize] = Math.max(0, Number(updatedStockBySize[adj.newSize] || 0) - adj.quantity);
+              }
+              if (updatedColorOptions) {
+                if (adj.oldColor) {
+                  const oldIdx = updatedColorOptions.findIndex(
+                    (v) => v.name.toLowerCase() === adj.oldColor!.toLowerCase()
+                  );
+                  if (oldIdx !== -1 && updatedColorOptions[oldIdx].stockBySize) {
+                    const s = updatedColorOptions[oldIdx].stockBySize!;
+                    s[adj.oldSize] = Number(s[adj.oldSize] || 0) + adj.quantity;
+                  }
+                }
+                if (adj.newColor) {
+                  const newIdx = updatedColorOptions.findIndex(
+                    (v) => v.name.toLowerCase() === adj.newColor!.toLowerCase()
+                  );
+                  if (newIdx !== -1 && updatedColorOptions[newIdx].stockBySize) {
+                    const s = updatedColorOptions[newIdx].stockBySize!;
+                    s[adj.newSize] = Math.max(0, Number(s[adj.newSize] || 0) - adj.quantity);
+                  }
+                }
+              }
+            });
+
+            return {
+              ...prod,
+              stockBySize: updatedStockBySize,
+              colorOptions: updatedColorOptions,
+            };
+          })
+        );
       }
+
+      setOrders((prev) => prev.map((o) => (o.id === orderId ? finalOrder : o)));
+      const summary = changes.join(' | ');
+      return {
+        success: true,
+        order: finalOrder,
+        message: data.message || `Order ${orderId} updated successfully (${summary}).`,
+      };
     } catch {
-      // Allow local/Firestore fallback if backend cache doesn't have this order yet
+      return {
+        success: false,
+        message: 'Network error while updating order. Please try again.',
+      };
     }
-
-    const nowIso = new Date().toISOString();
-    const summary = changes.join(' | ');
-    const finalOrder: Order = serverUpdatedOrder || {
-      ...target,
-      accountMobile: target.accountMobile || ownerPhone || actorPhone,
-      customer: nextCustomer,
-      items: nextItems,
-      customerModifiedBeforeDispatch: true,
-      lastCustomerEditAt: nowIso,
-      lastCustomerEditSummary: summary,
-      updatedAt: nowIso,
-      syncVersion: Number(target.syncVersion || 0) + 1,
-      activityLog: [
-        {
-          id: `act-${Date.now()}`,
-          timestamp: nowIso,
-          title: 'Order Updated by Customer (Pre-Dispatch)',
-          description: summary,
-          source: 'customer',
-        },
-        ...(target.activityLog || []),
-      ],
-    };
-
-    // 4. Adjust inventory for any changed size/color (restore old, deduct new) in state + Cloud Firestore
-    if (stockAdjustments.length > 0) {
-      setProducts((prev) =>
-        prev.map((prod) => {
-          const relevant = stockAdjustments.filter((adj) => adj.productId === prod.id);
-          if (relevant.length === 0) return prod;
-
-          const updatedStockBySize = { ...(prod.stockBySize || {}) };
-          const updatedColorOptions = Array.isArray(prod.colorOptions)
-            ? prod.colorOptions.map((c) => ({ ...c, stockBySize: c.stockBySize ? { ...c.stockBySize } : undefined }))
-            : undefined;
-
-          relevant.forEach((adj) => {
-            if (updatedStockBySize[adj.oldSize] !== undefined) {
-              updatedStockBySize[adj.oldSize] = Number(updatedStockBySize[adj.oldSize] || 0) + adj.quantity;
-            }
-            if (updatedStockBySize[adj.newSize] !== undefined) {
-              updatedStockBySize[adj.newSize] = Math.max(0, Number(updatedStockBySize[adj.newSize] || 0) - adj.quantity);
-            }
-            if (updatedColorOptions) {
-              if (adj.oldColor) {
-                const oldIdx = updatedColorOptions.findIndex(
-                  (v) => v.name.toLowerCase() === adj.oldColor!.toLowerCase()
-                );
-                if (oldIdx !== -1 && updatedColorOptions[oldIdx].stockBySize) {
-                  const s = updatedColorOptions[oldIdx].stockBySize!;
-                  s[adj.oldSize] = Number(s[adj.oldSize] || 0) + adj.quantity;
-                }
-              }
-              if (adj.newColor) {
-                const newIdx = updatedColorOptions.findIndex(
-                  (v) => v.name.toLowerCase() === adj.newColor!.toLowerCase()
-                );
-                if (newIdx !== -1 && updatedColorOptions[newIdx].stockBySize) {
-                  const s = updatedColorOptions[newIdx].stockBySize!;
-                  s[adj.newSize] = Math.max(0, Number(s[adj.newSize] || 0) - adj.quantity);
-                }
-              }
-            }
-          });
-
-          return {
-            ...prod,
-            stockBySize: updatedStockBySize,
-            colorOptions: updatedColorOptions,
-          };
-        })
-      );
-
-      // Mirror stock swap atomically in Cloud Firestore
-      runTransaction(db, async (transaction) => {
-        const uniquePids = Array.from(new Set(stockAdjustments.map((a) => a.productId)));
-        const snaps = await Promise.all(uniquePids.map((pid) => transaction.get(doc(db, 'products', pid))));
-        snaps.forEach((snap, idx) => {
-          if (!snap.exists()) return;
-          const pid = uniquePids[idx];
-          const data = snap.data() as Product;
-          const relevant = stockAdjustments.filter((a) => a.productId === pid);
-          const updatedStockBySize = { ...(data.stockBySize || {}) };
-          const updatedColorOptions = Array.isArray(data.colorOptions)
-            ? data.colorOptions.map((c) => ({ ...c, stockBySize: c.stockBySize ? { ...c.stockBySize } : undefined }))
-            : undefined;
-
-          relevant.forEach((adj) => {
-            if (updatedStockBySize[adj.oldSize] !== undefined) {
-              updatedStockBySize[adj.oldSize] = Number(updatedStockBySize[adj.oldSize] || 0) + adj.quantity;
-            }
-            if (updatedStockBySize[adj.newSize] !== undefined) {
-              updatedStockBySize[adj.newSize] = Math.max(0, Number(updatedStockBySize[adj.newSize] || 0) - adj.quantity);
-            }
-            if (updatedColorOptions) {
-              if (adj.oldColor) {
-                const oldIdx = updatedColorOptions.findIndex(
-                  (v) => v.name.toLowerCase() === adj.oldColor!.toLowerCase()
-                );
-                if (oldIdx !== -1 && updatedColorOptions[oldIdx].stockBySize) {
-                  const s = updatedColorOptions[oldIdx].stockBySize!;
-                  s[adj.oldSize] = Number(s[adj.oldSize] || 0) + adj.quantity;
-                }
-              }
-              if (adj.newColor) {
-                const newIdx = updatedColorOptions.findIndex(
-                  (v) => v.name.toLowerCase() === adj.newColor!.toLowerCase()
-                );
-                if (newIdx !== -1 && updatedColorOptions[newIdx].stockBySize) {
-                  const s = updatedColorOptions[newIdx].stockBySize!;
-                  s[adj.newSize] = Math.max(0, Number(s[adj.newSize] || 0) - adj.quantity);
-                }
-              }
-            }
-          });
-
-          const patchPayload: any = { stockBySize: updatedStockBySize };
-          if (updatedColorOptions) patchPayload.colorOptions = updatedColorOptions;
-          transaction.update(doc(db, 'products', pid), patchPayload);
-        });
-      }).catch((err) => {
-        console.debug('Firestore variant stock swap skipped/offline:', err);
-      });
-    }
-
-    // 5. Update state & persist to Cloud Firestore + server cache
-    setOrders((prev) => prev.map((o) => (o.id === orderId ? finalOrder : o)));
-    if (serverUpdatedOrder) {
-      try {
-        const orderDocId = finalOrder.id.replace(/[^a-zA-Z0-9_-]/g, '') || `ord_${Date.now()}`;
-        setDoc(doc(db, 'orders', orderDocId), cleanForFirestore(finalOrder), { merge: true }).catch(() => {});
-      } catch {}
-    } else {
-      persistOrderUpdate(finalOrder);
-    }
-
-    return {
-      success: true,
-      order: finalOrder,
-      message: `Order ${orderId} updated successfully (${summary}).`,
-    };
   };
 
-  const submitCustomerReturnRequest = (data: {
+  const submitCustomerReturnRequest = async (data: {
     orderId: string;
     productName: string;
     productImage?: string;
@@ -4708,71 +3798,72 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     quantity: number;
     reason: string;
     refundAmount: number;
-  }): { success: boolean; message: string; returnRequest?: ReturnRequest } => {
-    const targetOrder = orders.find((o) => o.id === data.orderId);
-    if (!targetOrder) {
-      return { success: false, message: 'Order not found.' };
+  }): Promise<{ success: boolean; message: string; returnRequest?: ReturnRequest }> => {
+    try {
+      const headers = getCustomerAuthHeaders(true);
+      const res = await fetch('/api/customer/returns', {
+        method: 'POST',
+        headers,
+        credentials: 'include',
+        body: JSON.stringify(data),
+      });
+      const resJson = await res.json().catch(() => null);
+      if (!res.ok || !resJson?.success || !resJson?.returnRequest) {
+        return {
+          success: false,
+          message: resJson?.message || 'Unable to submit return request right now.',
+        };
+      }
+      const createdReturn: ReturnRequest = resJson.returnRequest;
+      setReturnsList((prev) => [createdReturn, ...prev.filter((r) => r.id !== createdReturn.id)]);
+      if (resJson.order) {
+        const updatedOrd: Order = resJson.order;
+        setOrders((prev) => prev.map((o) => (o.id === updatedOrd.id ? { ...o, ...updatedOrd } : o)));
+      }
+      return {
+        success: true,
+        message: `Return/Exchange request (${createdReturn.id}) submitted successfully.`,
+        returnRequest: createdReturn,
+      };
+    } catch {
+      return {
+        success: false,
+        message: 'Network error while submitting return request. Please try again.',
+      };
     }
-    const nowIso = new Date().toISOString();
-    const newReturn: ReturnRequest = {
-      id: `ret-${Date.now()}`,
-      orderId: data.orderId,
-      customerName: targetOrder.customer?.name || userProfile.name || 'Customer',
-      customerPhone: targetOrder.customer?.mobile || targetOrder.customer?.phone || userProfile.mobileOrEmail,
-      customerEmail: targetOrder.customer?.email || '',
-      productName: data.productName,
-      productImage: data.productImage,
-      size: data.size,
-      quantity: data.quantity,
-      reason: data.reason,
-      requestDate: nowIso,
-      status: 'Requested',
-      refundAmount: data.refundAmount,
-      history: [
-        {
-          status: 'Requested',
-          timestamp: nowIso,
-          note: `Customer requested return/exchange: ${data.reason}`,
-        },
-      ],
-    };
-
-    setReturnsList((prev) => {
-      const updated = [newReturn, ...prev];
-      try {
-        localStorage.setItem('redmode_returns_list', JSON.stringify(updated));
-      } catch {}
-      return updated;
-    });
-    setDoc(doc(db, 'returns', newReturn.id), cleanForFirestore(newReturn), { merge: true }).catch(() => {});
-
-    // Also mark order status as Return Requested
-    const updatedOrder: Order = {
-      ...targetOrder,
-      orderStatus: 'Return Requested',
-    };
-    setOrders((prev) => prev.map((o) => (o.id === data.orderId ? updatedOrder : o)));
-    persistOrderUpdate(updatedOrder);
-
-    return {
-      success: true,
-      message: `Return/Exchange request (${newReturn.id}) submitted successfully.`,
-      returnRequest: newReturn,
-    };
   };
 
   const markReviewHelpful = (productId: string, reviewId: string) => {
+    let visitorId = safeLocalGet('redmode_visitor_id');
+    if (!visitorId) {
+      visitorId = `vis_${Math.random().toString(36).slice(2, 10)}`;
+      safeLocalSet('redmode_visitor_id', visitorId);
+    }
+    const userKey = userProfile.mobileOrEmail || visitorId;
+
     setProducts((prev) =>
       prev.map((p) => {
         if (p.id !== productId) return p;
         const updatedReviews = (p.reviews || []).map((r) =>
           r.id === reviewId ? { ...r, helpfulCount: (r.helpfulCount || 0) + 1 } : r
         );
-        const updatedProd = { ...p, reviews: updatedReviews };
-        setDoc(doc(db, 'products', productId), cleanForFirestore({ reviews: updatedReviews }), { merge: true }).catch(() => {});
-        return updatedProd;
+        return { ...p, reviews: updatedReviews };
       })
     );
+
+    fetch(`/api/products/${encodeURIComponent(productId)}/helpful`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reviewId, userKey }),
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((res) => {
+        if (res?.success && res.product) {
+          const updatedProd = res.product as Product;
+          setProducts((prev) => prev.map((p) => (p.id === productId ? { ...p, reviews: updatedProd.reviews } : p)));
+        }
+      })
+      .catch(() => {});
   };
 
   const sanitizeProductStockClient = <T extends Partial<Product>>(prod: T): T => {
@@ -4867,26 +3958,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       apiError = err?.message || 'Network error while saving product to server.';
     }
 
-    // 3. Also sync the deduplicated, self-contained product record to Cloud Firestore
-    ensureCompactProductForFirestore(persistedProduct)
-      .then((compactProd) => {
-        const firestorePayload = prepareProductForFirestore(compactProd);
-        return setDoc(doc(db, 'products', persistedProduct.id), firestorePayload, {
-          merge: true,
-        });
-      })
-      .catch((err) => {
-        console.error('Firestore product create sync error:', err);
-      });
-    setDoc(
-      doc(db, 'settings', 'system_deletions'),
-      {
-        deletedProductIds: arrayRemove(persistedProduct.id),
-        updatedAt: new Date().toISOString(),
-      },
-      { merge: true }
-    ).catch(() => {});
-
+    // 3. Backend /api/products is the authoritative persistent store
     if (apiError) {
       return { success: false, product: persistedProduct, error: apiError };
     }
@@ -4969,16 +4041,6 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       apiError = err?.message || 'Network error while updating product on server.';
     }
 
-    // Immediately overwrite the full product document in Cloud Firestore across all devices so deleted photos never linger
-    ensureCompactProductForFirestore(persistedProduct)
-      .then((compactProd) => {
-        const firestorePayload = prepareProductForFirestore(compactProd);
-        return setDoc(doc(db, 'products', id), firestorePayload);
-      })
-      .catch((err) => {
-        console.error('Firestore product update sync error:', err);
-      });
-
     if (apiError) {
       return { success: false, product: persistedProduct, error: apiError };
     }
@@ -5034,27 +4096,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       };
     });
 
-    // 3. Delete from backend API and Firestore & append to system_deletions blacklist in cloud
-    fetch(`/api/products/${encodeURIComponent(id)}`, {
+    // 3. Delete authoritatively from backend API (handles Firestore sync & deletions blacklist on server)
+    adminFetch(`/api/products/${encodeURIComponent(id)}`, {
       method: 'DELETE',
-      headers: getAdminAuthHeaders(),
-      credentials: 'include',
     }).catch(() => {});
-    try {
-      deleteDoc(doc(db, 'products', id)).catch((err) => {
-        console.debug('Firestore product delete doc skipped/offline:', err);
-      });
-      setDoc(
-        doc(db, 'settings', 'system_deletions'),
-        {
-          deletedProductIds: arrayUnion(id),
-          updatedAt: new Date().toISOString(),
-        },
-        { merge: true }
-      ).catch((err) => {
-        console.debug('Firestore system_deletions update skipped/offline:', err);
-      });
-    } catch {}
 
     addAuditLog(`Deleted product ID: ${id}`, 'Product', id);
   };
@@ -5063,10 +4108,12 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const target = products.find((p) => p.id === id);
     if (!target) return;
     const nextPublished = !target.published;
-    setProducts((prev) => prev.map((p) => (p.id === id ? { ...p, published: nextPublished } : p)));
-    try {
-      setDoc(doc(db, 'products', id), { published: nextPublished }, { merge: true }).catch(() => {});
-    } catch {}
+    const updatedProd = { ...target, published: nextPublished, updatedAt: new Date().toISOString() };
+    setProducts((prev) => prev.map((p) => (p.id === id ? updatedProd : p)));
+    adminFetch(`/api/products/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(updatedProd),
+    }).catch(() => {});
   };
 
   const addCategory = async (nameOrCat: string | Partial<Category>, categoryData?: Partial<Category>): Promise<boolean> => {
@@ -5115,18 +4162,14 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     });
 
     try {
-      await setDoc(doc(db, 'categories', newCat.id), cleanForFirestore(newCat), { merge: true });
-      setDoc(
-        doc(db, 'settings', 'system_deletions'),
-        {
-          deletedCategoryIds: arrayRemove(newCat.id),
-          updatedAt: new Date().toISOString(),
-        },
-        { merge: true }
-      ).catch(() => {});
-      return true;
+      const res = await adminFetch('/api/categories', {
+        method: 'POST',
+        body: JSON.stringify(newCat),
+      });
+      const data = await res.json().catch(() => null);
+      return Boolean(res.ok && data?.success !== false);
     } catch (e) {
-      console.error('Failed to write new category to Firestore:', e);
+      console.error('Failed to save new category to server:', e);
       return false;
     }
   };
@@ -5172,30 +4215,29 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return next;
     });
 
-    // Write definitively to Cloud Firestore
     try {
-      await setDoc(doc(db, 'categories', targetId), cleanForFirestore(merged), { merge: true });
-      console.log(`[Firestore] Category ${targetId} successfully synced to cloud.`);
-      return true;
+      const res = await adminFetch(`/api/categories/${encodeURIComponent(targetId)}`, {
+        method: 'PUT',
+        body: JSON.stringify(merged),
+      });
+      const data = await res.json().catch(() => null);
+      return Boolean(res.ok && data?.success !== false);
     } catch (err) {
-      console.error('Firestore category update error:', err);
+      console.error('Category update error:', err);
       return false;
     }
   };
 
   const deleteCategory = (id: string) => {
-    setCategories((prev) => prev.filter((c) => c.id !== id));
-    try {
-      deleteDoc(doc(db, 'categories', id)).catch(() => {});
-      setDoc(
-        doc(db, 'settings', 'system_deletions'),
-        {
-          deletedCategoryIds: arrayUnion(id),
-          updatedAt: new Date().toISOString(),
-        },
-        { merge: true }
-      ).catch(() => {});
-    } catch {}
+    setCategories((prev) => {
+      const next = prev.filter((c) => c.id !== id);
+      try {
+        localStorage.setItem('redmode_categories', JSON.stringify(next));
+      } catch {}
+      idbSet('redmode_categories_v2', next).catch(() => {});
+      return next;
+    });
+    adminFetch(`/api/categories/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {});
   };
 
   const reorderCategories = async (newOrderedCategories: Category[]): Promise<boolean> => {
@@ -5212,15 +4254,14 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     idbSet('redmode_categories_v2', updated).catch(() => {});
 
     try {
-      await Promise.all(
-        updated.map((cat) =>
-          setDoc(doc(db, 'categories', cat.id), cleanForFirestore(cat), { merge: true })
-        )
-      );
-      console.log('[Firestore] Reordered categories synced to cloud.');
-      return true;
+      const res = await adminFetch('/api/categories/reorder', {
+        method: 'POST',
+        body: JSON.stringify({ categories: updated }),
+      });
+      const data = await res.json().catch(() => null);
+      return Boolean(res.ok && data?.success !== false);
     } catch (err) {
-      console.error('Firestore reorder categories sync error:', err);
+      console.error('Reorder categories sync error:', err);
       return false;
     }
   };
@@ -5248,7 +4289,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
       const updatedCat = next.find((c) => c.id === categoryId);
       if (updatedCat) {
-        setDoc(doc(db, 'categories', categoryId), cleanForFirestore(updatedCat)).catch(() => {});
+        adminFetch(`/api/categories/${encodeURIComponent(categoryId)}`, {
+          method: 'PUT',
+          body: JSON.stringify(updatedCat),
+        }).catch(() => {});
       }
 
       return next;
@@ -5270,7 +4314,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
       const updatedCat = next.find((c) => c.id === categoryId);
       if (updatedCat) {
-        setDoc(doc(db, 'categories', categoryId), cleanForFirestore(updatedCat)).catch(() => {});
+        adminFetch(`/api/categories/${encodeURIComponent(categoryId)}`, {
+          method: 'PUT',
+          body: JSON.stringify(updatedCat),
+        }).catch(() => {});
       }
 
       return next;
@@ -5333,7 +4380,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
       const updatedCat = next.find((c) => c.id === categoryId);
       if (updatedCat) {
-        setDoc(doc(db, 'categories', categoryId), cleanForFirestore(updatedCat)).catch(() => {});
+        adminFetch(`/api/categories/${encodeURIComponent(categoryId)}`, {
+          method: 'PUT',
+          body: JSON.stringify(updatedCat),
+        }).catch(() => {});
       }
 
       return next;
@@ -5366,7 +4416,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
       const updatedCat = next.find((c) => c.id === categoryId);
       if (updatedCat) {
-        setDoc(doc(db, 'categories', categoryId), cleanForFirestore(updatedCat)).catch(() => {});
+        adminFetch(`/api/categories/${encodeURIComponent(categoryId)}`, {
+          method: 'PUT',
+          body: JSON.stringify(updatedCat),
+        }).catch(() => {});
       }
 
       return next;
@@ -5379,36 +4432,25 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       id: `banner-${Date.now()}`,
     };
     setBanners((prev) => [...prev, newBanner]);
-    try {
-      setDoc(doc(db, 'banners', newBanner.id), cleanForFirestore(newBanner), { merge: true }).catch(() => {});
-      setDoc(
-        doc(db, 'settings', 'system_deletions'),
-        { deletedBannerIds: arrayRemove(newBanner.id) },
-        { merge: true }
-      ).catch(() => {});
-    } catch {}
+    adminFetch('/api/banners', {
+      method: 'POST',
+      body: JSON.stringify(newBanner),
+    }).catch(() => {});
   };
 
   const updateBanner = (banner: HeroBanner) => {
     setBanners((prev) => prev.map((b) => (b.id === banner.id ? banner : b)));
-    try {
-      setDoc(doc(db, 'banners', banner.id), cleanForFirestore(banner), { merge: true }).catch(() => {});
-    } catch {}
+    adminFetch(`/api/banners/${encodeURIComponent(banner.id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(banner),
+    }).catch(() => {});
   };
 
   const deleteBanner = (id: string) => {
     setBanners((prev) => prev.filter((b) => b.id !== id));
-    try {
-      deleteDoc(doc(db, 'banners', id)).catch(() => {});
-      setDoc(
-        doc(db, 'settings', 'system_deletions'),
-        {
-          deletedBannerIds: arrayUnion(id),
-          updatedAt: new Date().toISOString(),
-        },
-        { merge: true }
-      ).catch(() => {});
-    } catch {}
+    adminFetch(`/api/banners/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }).catch(() => {});
   };
 
   const addBlog = (blogData: Omit<Blog, 'id' | 'createdAt'>) => {
@@ -5424,14 +4466,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       } catch {}
       return next;
     });
-    try {
-      setDoc(doc(db, 'blogs', newBlog.id), cleanForFirestore(newBlog), { merge: true }).catch(() => {});
-      setDoc(
-        doc(db, 'settings', 'system_deletions'),
-        { deletedBlogIds: arrayRemove(newBlog.id), updatedAt: new Date().toISOString() },
-        { merge: true }
-      ).catch(() => {});
-    } catch {}
+    adminFetch('/api/blogs', {
+      method: 'POST',
+      body: JSON.stringify(newBlog),
+    }).catch(() => {});
   };
 
   const updateBlog = (blog: Blog) => {
@@ -5442,9 +4480,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       } catch {}
       return next;
     });
-    try {
-      setDoc(doc(db, 'blogs', blog.id), cleanForFirestore(blog), { merge: true }).catch(() => {});
-    } catch {}
+    adminFetch(`/api/blogs/${encodeURIComponent(blog.id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(blog),
+    }).catch(() => {});
   };
 
   const deleteBlog = (id: string) => {
@@ -5455,17 +4494,12 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       } catch {}
       return next;
     });
-    try {
-      deleteDoc(doc(db, 'blogs', id)).catch(() => {});
-      setDoc(
-        doc(db, 'settings', 'system_deletions'),
-        { deletedBlogIds: arrayUnion(id), updatedAt: new Date().toISOString() },
-        { merge: true }
-      ).catch(() => {});
-    } catch {}
+    adminFetch(`/api/blogs/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }).catch(() => {});
   };
 
-  // Coupon Actions (Synced with Cloud Firestore)
+  // Coupon Actions (Persisted via authenticated Admin API)
   const addCoupon = (couponData: Omit<Coupon, 'id' | 'usedCount'>) => {
     const newCoupon: Coupon = {
       ...couponData,
@@ -5474,14 +4508,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       usedCount: 0,
     };
     setCoupons((prev) => [newCoupon, ...prev]);
-    try {
-      setDoc(doc(db, 'coupons', newCoupon.id), cleanForFirestore(newCoupon), { merge: true }).catch(() => {});
-      setDoc(
-        doc(db, 'settings', 'system_deletions'),
-        { deletedCouponIds: arrayRemove(newCoupon.id), updatedAt: new Date().toISOString() },
-        { merge: true }
-      ).catch(() => {});
-    } catch {}
+    adminFetch('/api/coupons', {
+      method: 'POST',
+      body: JSON.stringify(newCoupon),
+    }).catch(() => {});
   };
 
   const updateCoupon = (id: string, updated: Partial<Coupon>) => {
@@ -5493,9 +4523,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           ...updated,
           code: updated.code ? updated.code.toUpperCase().trim() : c.code,
         };
-        try {
-          setDoc(doc(db, 'coupons', id), cleanForFirestore(mergedCoupon), { merge: true }).catch(() => {});
-        } catch {}
+        adminFetch(`/api/coupons/${encodeURIComponent(id)}`, {
+          method: 'PUT',
+          body: JSON.stringify(mergedCoupon),
+        }).catch(() => {});
         return mergedCoupon;
       })
     );
@@ -5503,14 +4534,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const deleteCoupon = (id: string) => {
     setCoupons((prev) => prev.filter((c) => c.id !== id));
-    try {
-      deleteDoc(doc(db, 'coupons', id)).catch(() => {});
-      setDoc(
-        doc(db, 'settings', 'system_deletions'),
-        { deletedCouponIds: arrayUnion(id), updatedAt: new Date().toISOString() },
-        { merge: true }
-      ).catch(() => {});
-    } catch {}
+    adminFetch(`/api/coupons/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }).catch(() => {});
   };
 
   const toggleCouponActive = (id: string) => {
@@ -5518,9 +4544,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       prev.map((c) => {
         if (c.id !== id) return c;
         const toggled = { ...c, active: !c.active };
-        try {
-          setDoc(doc(db, 'coupons', id), cleanForFirestore(toggled), { merge: true }).catch(() => {});
-        } catch {}
+        adminFetch(`/api/coupons/${encodeURIComponent(id)}`, {
+          method: 'PUT',
+          body: JSON.stringify(toggled),
+        }).catch(() => {});
         return toggled;
       })
     );
@@ -5544,15 +4571,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       newValue,
       timestamp: new Date().toISOString(),
     };
-    setAuditLogs((prev) => {
-      const updated = [newEntry, ...prev.slice(0, 199)];
-      try {
-        localStorage.setItem('redmode_audit_logs', JSON.stringify(updated));
-      } catch (e) {}
-      return updated;
-    });
+    setAuditLogs((prev) => [newEntry, ...prev.slice(0, 199)]);
 
-    // Cloud Firestore Sync: Record immutable security audit log
+    // Record immutable security audit log on backend
     recordFirestoreAuditLog(action, entity, entityId, {
       adminId: currentAdminUser.id,
       adminName: currentAdminUser.name,
@@ -5560,7 +4581,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       oldValue,
       newValue,
     }).catch((err) => {
-      console.debug('Firestore AuditLog recording skipped/offline:', err);
+      console.debug('AuditLog recording skipped/offline:', err);
     });
   };
 
@@ -5571,10 +4592,6 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       credentials: 'include',
       body: JSON.stringify(updatedOrder),
     }).catch(() => {});
-    try {
-      const orderDocId = updatedOrder.id.replace(/[^a-zA-Z0-9_-]/g, '') || `ord_${Date.now()}`;
-      setDoc(doc(db, 'orders', orderDocId), cleanForFirestore(updatedOrder), { merge: true }).catch(() => {});
-    } catch {}
   };
 
   const updateOrderStatus = (orderId: string, status: Order['orderStatus']) => {
@@ -6003,8 +5020,6 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             if (!exists) return [updatedOrder, ...prev];
             return prev.map((o) => (o.id === updatedOrder.id ? { ...o, ...updatedOrder } : o));
           });
-          const orderDocId = updatedOrder.id.replace(/[^a-zA-Z0-9_-]/g, '') || `ord_${Date.now()}`;
-          setDoc(doc(db, 'orders', orderDocId), cleanForFirestore(updatedOrder), { merge: true }).catch(() => {});
         }
         addAuditLog(
           data.alreadyConfirmed
@@ -6130,10 +5145,6 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         if (returnedOrders.length > 0) {
           const mapById = new Map(returnedOrders.map((o) => [o.id, o]));
           setOrders((prev) => prev.map((o) => (mapById.has(o.id) ? { ...o, ...mapById.get(o.id)! } : o)));
-          returnedOrders.forEach((ord) => {
-            const docId = ord.id.replace(/[^a-zA-Z0-9_-]/g, '') || `ord_${Date.now()}`;
-            setDoc(doc(db, 'orders', docId), cleanForFirestore(ord), { merge: true }).catch(() => {});
-          });
         }
         return {
           success: Boolean(data.success),
@@ -6189,8 +5200,6 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         const updated: Order | undefined = data.order;
         if (updated) {
           setOrders((prev) => prev.map((o) => (o.id === updated.id ? { ...o, ...updated } : o)));
-          const docId = updated.id.replace(/[^a-zA-Z0-9_-]/g, '') || `ord_${Date.now()}`;
-          setDoc(doc(db, 'orders', docId), cleanForFirestore(updated), { merge: true }).catch(() => {});
         }
         return {
           success: true,
@@ -6243,10 +5252,6 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         if (returnedOrders.length > 0) {
           const mapById = new Map(returnedOrders.map((o) => [o.id, o]));
           setOrders((prev) => prev.map((o) => (mapById.has(o.id) ? { ...o, ...mapById.get(o.id)! } : o)));
-          returnedOrders.forEach((ord) => {
-            const docId = ord.id.replace(/[^a-zA-Z0-9_-]/g, '') || `ord_${Date.now()}`;
-            setDoc(doc(db, 'orders', docId), cleanForFirestore(ord), { merge: true }).catch(() => {});
-          });
         }
         return {
           success: Boolean(data.success),
@@ -6335,8 +5340,6 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       if (res.ok && data?.success && data.order) {
         const updated: Order = data.order;
         setOrders((prev) => prev.map((o) => (o.id === updated.id ? { ...o, ...updated } : o)));
-        const docId = updated.id.replace(/[^a-zA-Z0-9_-]/g, '') || `ord_${Date.now()}`;
-        setDoc(doc(db, 'orders', docId), cleanForFirestore(updated), { merge: true }).catch(() => {});
         return { success: true, order: updated, message: data.message || 'RTD status updated.' };
       }
       return { success: false, message: data?.message || 'Failed to update RTD status.' };
@@ -6428,26 +5431,17 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       if (res.ok && data?.success) {
         const updatedOrder: Order | undefined = data.order;
         if (updatedOrder) {
-          const shouldRestoreFsStock =
+          const shouldRestoreLocalStock =
             updatedOrder.inventoryRestored === true &&
             !updatedOrder.firestoreInventoryRestored &&
             !target?.firestoreInventoryRestored;
-          if (shouldRestoreFsStock) {
+          if (shouldRestoreLocalStock) {
             restoreOrderInventory({ ...updatedOrder, inventoryRestored: false });
           }
-          const syncedOrder: Order = shouldRestoreFsStock
+          const syncedOrder: Order = shouldRestoreLocalStock
             ? { ...updatedOrder, firestoreInventoryRestored: true }
             : updatedOrder;
           setOrders((prev) => prev.map((o) => (o.id === syncedOrder.id ? { ...o, ...syncedOrder } : o)));
-          const orderDocId = syncedOrder.id.replace(/[^a-zA-Z0-9_-]/g, '') || `ord_${Date.now()}`;
-          setDoc(doc(db, 'orders', orderDocId), cleanForFirestore(syncedOrder), { merge: true }).catch(() => {});
-          if (shouldRestoreFsStock) {
-            fetch('/api/orders', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(syncedOrder),
-            }).catch(() => {});
-          }
         }
         addAuditLog(
           data.alreadyCancelled
@@ -6520,8 +5514,6 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       if (data?.order) {
         const updatedOrder: Order = data.order;
         setOrders((prev) => prev.map((o) => (o.id === updatedOrder.id ? { ...o, ...updatedOrder } : o)));
-        const orderDocId = updatedOrder.id.replace(/[^a-zA-Z0-9_-]/g, '') || `ord_${Date.now()}`;
-        setDoc(doc(db, 'orders', orderDocId), cleanForFirestore(updatedOrder), { merge: true }).catch(() => {});
       }
       return {
         success: Boolean(res.ok && data?.success),
@@ -6562,8 +5554,6 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       if (res.ok && data?.success && data.order) {
         const updatedOrder: Order = data.order;
         setOrders((prev) => prev.map((o) => (o.id === updatedOrder.id ? { ...o, ...updatedOrder } : o)));
-        const orderDocId = updatedOrder.id.replace(/[^a-zA-Z0-9_-]/g, '') || `ord_${Date.now()}`;
-        setDoc(doc(db, 'orders', orderDocId), cleanForFirestore(updatedOrder), { merge: true }).catch(() => {});
         return {
           success: true,
           order: updatedOrder,
@@ -7007,34 +5997,22 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const updateProductStock = (productId: string, sizeOrKey: string, newCount: number) => {
-    let updatedTotal = 0;
-    let updatedStockBySize: Record<string, number> = {};
-    setProducts((prev) =>
-      prev.map((p) => {
-        if (p.id !== productId) return p;
-        const currentStockBySize = { ...(p.stockBySize || {}) };
-        currentStockBySize[sizeOrKey] = Math.max(0, newCount);
-        const total = Object.values(currentStockBySize).reduce<number>((sum, v) => sum + (Number(v) || 0), 0);
-        updatedTotal = total;
-        updatedStockBySize = currentStockBySize;
-        return {
-          ...p,
-          stockBySize: currentStockBySize,
-          stock: total,
-        };
-      })
-    );
-    try {
-      setDoc(
-        doc(db, 'products', productId),
-        {
-          stockBySize: updatedStockBySize,
-          stock: updatedTotal,
-          updatedAt: new Date().toISOString(),
-        },
-        { merge: true }
-      ).catch(() => {});
-    } catch {}
+    const target = products.find((p) => p.id === productId);
+    if (!target) return;
+    const currentStockBySize = { ...(target.stockBySize || {}) };
+    currentStockBySize[sizeOrKey] = Math.max(0, newCount);
+    const total = Object.values(currentStockBySize).reduce<number>((sum, v) => sum + (Number(v) || 0), 0);
+    const updatedProd: Product = {
+      ...target,
+      stockBySize: currentStockBySize,
+      stock: total,
+      updatedAt: new Date().toISOString(),
+    };
+    setProducts((prev) => prev.map((p) => (p.id === productId ? updatedProd : p)));
+    adminFetch(`/api/products/${encodeURIComponent(productId)}`, {
+      method: 'PUT',
+      body: JSON.stringify(updatedProd),
+    }).catch(() => {});
   };
 
   const adjustProductStockWithReason = (
@@ -7051,9 +6029,15 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const nextStock = Math.max(0, prevStock + adjustment);
     currentStockBySize[sizeOrKey] = nextStock;
     const total = Object.values(currentStockBySize).reduce<number>((sum, v) => sum + (Number(v) || 0), 0);
+    const updatedProd: Product = {
+      ...product,
+      stockBySize: currentStockBySize,
+      stock: total,
+      updatedAt: new Date().toISOString(),
+    };
 
     setProducts((prev) => {
-      const updated = prev.map((p) => (p.id === productId ? { ...p, stockBySize: currentStockBySize, stock: total } : p));
+      const updated = prev.map((p) => (p.id === productId ? updatedProd : p));
       idbSet('redmode_products_v2', updated).catch(() => {});
       try {
         localStorage.setItem('redmode_products', JSON.stringify(updated));
@@ -7061,17 +6045,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return updated;
     });
 
-    try {
-      setDoc(
-        doc(db, 'products', productId),
-        {
-          stockBySize: currentStockBySize,
-          stock: total,
-          updatedAt: new Date().toISOString(),
-        },
-        { merge: true }
-      ).catch(() => {});
-    } catch {}
+    adminFetch(`/api/products/${encodeURIComponent(productId)}`, {
+      method: 'PUT',
+      body: JSON.stringify(updatedProd),
+    }).catch(() => {});
 
     const logItem: InventoryLogEntry = {
       id: `inv-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
@@ -7120,8 +6097,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     resolutionNotes?: string
   ) => {
     let targetOrderId = '';
-    setReturnsList((prev) => {
-      const updated = prev.map((r) => {
+    let updatedReturnPayload: ReturnRequest | null = null;
+    setReturnsList((prev) =>
+      prev.map((r) => {
         if (r.id !== returnId) return r;
         targetOrderId = r.orderId;
         const history = [
@@ -7138,16 +6116,16 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           resolutionNotes: resolutionNotes || r.resolutionNotes,
           history,
         };
-        try {
-          setDoc(doc(db, 'returns', returnId), cleanForFirestore(nextReturn), { merge: true }).catch(() => {});
-        } catch {}
+        updatedReturnPayload = nextReturn;
         return nextReturn;
-      });
-      try {
-        localStorage.setItem('redmode_returns_list', JSON.stringify(updated));
-      } catch (e) {}
-      return updated;
-    });
+      })
+    );
+    if (updatedReturnPayload) {
+      adminFetch(`/api/admin/returns/${encodeURIComponent(returnId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify(updatedReturnPayload),
+      }).catch(() => {});
+    }
 
     if (targetOrderId) {
       setOrders((prev) =>
@@ -7467,13 +6445,11 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const updateCustomerNote = (phoneOrId: string, note: string) => {
-    setCustomerNotes((prev) => {
-      const updated = { ...prev, [phoneOrId]: note };
-      try {
-        localStorage.setItem('redmode_customer_notes', JSON.stringify(updated));
-      } catch (e) {}
-      return updated;
-    });
+    setCustomerNotes((prev) => ({ ...prev, [phoneOrId]: note }));
+    adminFetch(`/api/admin/customers/${encodeURIComponent(phoneOrId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ internalNote: note }),
+    }).catch(() => {});
     addAuditLog(`Updated internal note for customer ${phoneOrId}`, 'Customer', phoneOrId);
   };
 
@@ -7591,6 +6567,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       ...prev,
       [clean]: allowed,
     }));
+    adminFetch(`/api/admin/customers/${encodeURIComponent(clean)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ codOverride: allowed }),
+    }).catch(() => {});
     addAuditLog(`Admin updated COD override for customer ${clean} to ${allowed ? 'ALLOWED' : 'RESTRICTED'}`, 'Customer', clean);
   };
 
@@ -7897,13 +6877,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         shippingChannels: updatedChannels,
       };
       try {
-        localStorage.setItem('redmode_settings', JSON.stringify(updated));
+        localStorage.setItem('redmode_settings', JSON.stringify(sanitizeSettingsForLocalCache(updated)));
       } catch (e) {
         console.warn('Failed to save settings:', e);
       }
-      try {
-        setDoc(doc(db, 'settings', 'store_settings'), sanitizeSettingsForPublicFirestore(updated), { merge: true }).catch(() => {});
-      } catch {}
       syncIntegrationsToServer(updated);
       return updated;
     });
@@ -7974,13 +6951,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           delhiverySettings: updatedDelhivery,
         };
         try {
-          localStorage.setItem('redmode_settings', JSON.stringify(updated));
+          localStorage.setItem('redmode_settings', JSON.stringify(sanitizeSettingsForLocalCache(updated)));
         } catch (e) {
           console.warn('Failed to save settings:', e);
         }
-        try {
-          setDoc(doc(db, 'settings', 'store_settings'), sanitizeSettingsForPublicFirestore(updated), { merge: true }).catch(() => {});
-        } catch {}
         if (!syncTriggered) {
           syncTriggered = true;
           syncIntegrationsToServer(updated).then(resolve);
@@ -8058,13 +7032,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         };
 
         try {
-          localStorage.setItem('redmode_settings', JSON.stringify(updated));
+          localStorage.setItem('redmode_settings', JSON.stringify(sanitizeSettingsForLocalCache(updated)));
         } catch (e) {
           console.warn('Failed to save payment gateway settings:', e);
         }
-        try {
-          setDoc(doc(db, 'settings', 'store_settings'), sanitizeSettingsForPublicFirestore(updated), { merge: true }).catch(() => {});
-        } catch {}
         if (!syncTriggered) {
           syncTriggered = true;
           syncIntegrationsToServer(updated).then(resolve);
@@ -8145,13 +7116,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           },
         };
         try {
-          localStorage.setItem('redmode_settings', JSON.stringify(updated));
+          localStorage.setItem('redmode_settings', JSON.stringify(sanitizeSettingsForLocalCache(updated)));
         } catch (e) {
           console.warn('Failed to save settings:', e);
         }
-        try {
-          setDoc(doc(db, 'settings', 'store_settings'), sanitizeSettingsForPublicFirestore(updated), { merge: true }).catch(() => {});
-        } catch {}
         if (!syncTriggered) {
           syncTriggered = true;
           syncIntegrationsToServer(updated).then(resolve);
@@ -8210,13 +7178,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           whatsappSettings: syncedWa,
         };
         try {
-          localStorage.setItem('redmode_settings', JSON.stringify(updated));
+          localStorage.setItem('redmode_settings', JSON.stringify(sanitizeSettingsForLocalCache(updated)));
         } catch (e) {
           console.warn('Failed to save settings:', e);
         }
-        try {
-          setDoc(doc(db, 'settings', 'store_settings'), sanitizeSettingsForPublicFirestore(updated), { merge: true }).catch(() => {});
-        } catch {}
 
         if (!syncTriggered) {
           syncTriggered = true;
@@ -8587,15 +7552,14 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     setSettings(finalSettings);
     try {
-      localStorage.setItem('redmode_settings', JSON.stringify(finalSettings));
+      localStorage.setItem('redmode_settings', JSON.stringify(sanitizeSettingsForLocalCache(finalSettings)));
     } catch (e) {
       console.warn('Failed to save settings to localStorage:', e);
     }
-    try {
-      setDoc(doc(db, 'settings', 'store_settings'), sanitizeSettingsForPublicFirestore(finalSettings), { merge: true }).catch((err) => {
-        console.debug('Firestore store_settings sync warning:', err);
-      });
-    } catch {}
+    adminFetch('/api/admin/settings', {
+      method: 'PUT',
+      body: JSON.stringify(finalSettings),
+    }).catch(() => {});
     syncIntegrationsToServer(finalSettings);
 
     if (newSettings.adminProfile) {
@@ -8752,9 +7716,80 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           if (data?.success && data.config) {
             setSettings((prev) => {
               const merged = mergeIntegrationSettingsPreservingSecrets(prev, data.config);
-              safeLocalSet('redmode_settings', JSON.stringify(merged));
+              safeLocalSet('redmode_settings', JSON.stringify(sanitizeSettingsForLocalCache(merged)));
               return merged;
             });
+          }
+        })
+        .catch(() => {});
+
+      adminFetch('/api/admin/returns', { method: 'GET' })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((rData) => {
+          if (rData?.success && Array.isArray(rData.returns)) {
+            setReturnsList(rData.returns);
+          }
+        })
+        .catch(() => {});
+
+      adminFetch('/api/admin/inquiries', { method: 'GET' })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((iData) => {
+          if (iData?.success && Array.isArray(iData.inquiries)) {
+            setContactMessages(
+              iData.inquiries.map((m: any) => ({
+                ...m,
+                mobile: m.mobile || m.phone || '',
+                status: m.status === 'Resolved' ? 'Resolved' : 'New',
+              }))
+            );
+          }
+        })
+        .catch(() => {});
+
+      adminFetch('/api/admin/audit-logs', { method: 'GET' })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((aData) => {
+          if (aData?.success && Array.isArray(aData.auditLogs)) {
+            setAuditLogs(
+              aData.auditLogs.map((l: any) => ({
+                ...l,
+                who: l.who || l.adminName || 'Admin',
+              }))
+            );
+          }
+        })
+        .catch(() => {});
+
+      adminFetch('/api/coupons', { method: 'GET' })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((cData) => {
+          if (cData?.success && Array.isArray(cData.coupons)) {
+            setCoupons(cData.coupons);
+          }
+        })
+        .catch(() => {});
+
+      adminFetch('/api/admin/customers', { method: 'GET' })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((custData) => {
+          if (custData?.success && Array.isArray(custData.customers)) {
+            const nextOverrides: Record<string, boolean> = {};
+            const nextNotes: Record<string, string> = {};
+            custData.customers.forEach((c: any) => {
+              const key = normalizeMobile(c.phone || c.mobile || c.id || '');
+              const rawKey = String(c.id || key || '').trim();
+              if (key && typeof c.codOverride === 'boolean') {
+                nextOverrides[key] = c.codOverride;
+              }
+              const noteVal = c.internalNote ?? c.note;
+              if (typeof noteVal === 'string') {
+                if (key) nextNotes[key] = noteVal;
+                if (rawKey) nextNotes[rawKey] = noteVal;
+              }
+            });
+            setCodOverrides((prev) => ({ ...prev, ...nextOverrides }));
+            setCustomerNotes((prev) => ({ ...prev, ...nextNotes }));
           }
         })
         .catch(() => {});
@@ -9368,6 +8403,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         setAdminSessionWarningSeconds(null);
         setIsAdminAuthChecking(false);
         setIsAdminAuthenticated(true);
+        hydrateAdminStaffAndIntegrations(data.user?.role);
       }
     } catch (err) {
       console.error('Admin Google session exchange failed:', err);
@@ -9400,7 +8436,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     setSettings((prev) => {
       const updated = { ...prev };
       delete (updated as any).adminPassword;
-      safeLocalSet('redmode_settings', JSON.stringify(updated));
+      safeLocalSet('redmode_settings', JSON.stringify(sanitizeSettingsForLocalCache(updated)));
       return updated;
     });
   };

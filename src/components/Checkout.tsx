@@ -314,6 +314,29 @@ export const Checkout: React.FC = () => {
     }
   };
 
+  // Helper to release server-side stock reservation if buyer aborts or payment fails
+  const releaseCheckoutReservation = async (intentId?: string, reservationId?: string) => {
+    if (!intentId && !reservationId) return;
+    try {
+      await fetch('/api/checkout/release-reservation', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        keepalive: true,
+        body: JSON.stringify({ intentId, reservationId }),
+      });
+    } catch {}
+  };
+
+  // Build server-authoritative cart payload (productId, size, color, quantity only; server computes prices/GST/totals)
+  const buildCheckoutItemsPayload = () =>
+    cart.map((item) => ({
+      productId: item.productId,
+      size: item.selectedSize,
+      color: item.selectedColor,
+      quantity: item.quantity,
+    }));
+
   // Handle return from PayPal buyer approval redirect (?token=<paypalOrderId>&PayerID=<payerId>)
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -322,7 +345,18 @@ export const Checkout: React.FC = () => {
     const payerId = params.get('PayerID');
     const isCancel = params.get('paypal_cancel') === '1';
 
+    let savedIntent: { intentId?: string; reservationId?: string } = {};
+    try {
+      const rawIntent = sessionStorage.getItem('redmode_pending_paypal_intent');
+      if (rawIntent) savedIntent = JSON.parse(rawIntent);
+    } catch {}
+
     if (isCancel) {
+      void releaseCheckoutReservation(savedIntent.intentId, savedIntent.reservationId);
+      try {
+        sessionStorage.removeItem('redmode_pending_paypal_intent');
+        sessionStorage.removeItem('redmode_pending_paypal_address');
+      } catch {}
       setFormError('PayPal payment was cancelled. Your order has not been placed.');
       window.history.replaceState({}, '', '/checkout');
       return;
@@ -335,42 +369,42 @@ export const Checkout: React.FC = () => {
         if (rawSaved) savedAddress = JSON.parse(rawSaved);
       } catch {}
 
-      const activePaypal =
-        settings.paymentGateways?.find((g) => g.id === settings.activeInternationalGatewayId) ||
-        settings.paymentGateways?.find((g) => g.provider === 'paypal');
-
       setIsProcessingPayment(true);
       setFormError(null);
 
       fetch('/api/payment/paypal/capture-order', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
         body: JSON.stringify({
           orderId: paypalOrderId,
           expectedAmountUsd: approxUsdAmount,
-          clientIdOverride: activePaypal?.apiKey || '',
-          clientSecretOverride: activePaypal?.apiSecret || '',
-          mode: activePaypal?.mode || 'live',
+          intentId: savedIntent.intentId,
         }),
       })
         .then((res) => parseSafeJson(res).then((data) => ({ ok: res.ok, data })))
         .then(async ({ ok, data }) => {
           window.history.replaceState({}, '', '/checkout');
           sessionStorage.removeItem('redmode_pending_paypal_address');
+          sessionStorage.removeItem('redmode_pending_paypal_intent');
           if (ok && data?.success && data?.verified === true) {
             const newOrder = await Promise.resolve(
               placeOrder(savedAddress, 'Prepaid', 'Paid', {
                 razorpayPaymentId: data.captureId || data.orderId,
                 razorpayOrderId: data.orderId,
                 razorpaySignature: 'VERIFIED_PAYPAL_CAPTURE',
+                intentId: savedIntent.intentId,
+                reservationId: savedIntent.reservationId,
               })
             );
             setConfirmedOrder(newOrder);
           } else {
+            void releaseCheckoutReservation(savedIntent.intentId, savedIntent.reservationId);
             setFormError(data?.message || 'PayPal payment capture could not be verified.');
           }
         })
         .catch((err) => {
+          void releaseCheckoutReservation(savedIntent.intentId, savedIntent.reservationId);
           setFormError(`PayPal capture error: ${err?.message || 'Unable to verify payment.'}`);
         })
         .finally(() => {
@@ -398,12 +432,12 @@ export const Checkout: React.FC = () => {
       const res = await fetch('/api/payment/paypal/create-order', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
         body: JSON.stringify({
-          amountInr: cartTotalAmount,
+          items: buildCheckoutItemsPayload(),
+          couponCode: appliedCoupon?.code || null,
+          country: address.country || 'India',
           currency: 'USD',
-          clientIdOverride: activePaypal?.apiKey || '',
-          clientSecretOverride: activePaypal?.apiSecret || '',
-          mode: activePaypal?.mode || 'live',
           returnUrl: `${origin}/checkout?paypal_return=1`,
           cancelUrl: `${origin}/checkout?paypal_cancel=1`,
         }),
@@ -420,11 +454,19 @@ export const Checkout: React.FC = () => {
       if (orderData.approveUrl) {
         try {
           sessionStorage.setItem('redmode_pending_paypal_address', JSON.stringify(address));
+          sessionStorage.setItem(
+            'redmode_pending_paypal_intent',
+            JSON.stringify({
+              intentId: orderData.intentId,
+              reservationId: orderData.reservationId,
+            })
+          );
         } catch {}
         window.location.href = orderData.approveUrl;
         return;
       }
 
+      void releaseCheckoutReservation(orderData.intentId, orderData.reservationId);
       throw new Error('PayPal approval link could not be generated. Please verify PayPal gateway configuration.');
     } catch (err: any) {
       setFormError(err.message || 'Failed to initiate PayPal international transaction.');
@@ -447,7 +489,7 @@ export const Checkout: React.FC = () => {
     });
   };
 
-  // Prepaid Order Flow with Razorpay (Strict — No Sandbox Simulation Bypass)
+  // Prepaid Order Flow with Razorpay (Strict — Server-Computed Amount & Verification)
   const handleInitiatePrepaid = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!validateAddress()) return;
@@ -462,29 +504,33 @@ export const Checkout: React.FC = () => {
     setFormError(null);
 
     const rzpSettings = settings.razorpaySettings;
-    const keyId = ((activeDomesticGw.provider === 'razorpay' ? activeDomesticGw.apiKey : '') || rzpSettings?.keyId || '').trim();
-    const keySecret = ((activeDomesticGw.provider === 'razorpay' ? activeDomesticGw.apiSecret : '') || rzpSettings?.keySecret || '').trim();
     const merchantDisplayName = activeDomesticGw.merchantName || rzpSettings?.merchantName || 'REDMODE';
     const themeHex = activeDomesticGw.themeColor || rzpSettings?.themeColor || '#111827';
+
+    let createdIntentId: string | undefined;
+    let createdReservationId: string | undefined;
 
     try {
       const res = await fetch('/api/payment/razorpay/create-order', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
         body: JSON.stringify({
-          amount: payableTotal,
+          items: buildCheckoutItemsPayload(),
+          couponCode: appliedCoupon?.code || null,
+          country: address.country || 'India',
           receipt: `rcpt_${Date.now()}`,
           notes: {
             customerMobile: address.mobile,
             customerName: address.name,
             pincode: address.pincode,
           },
-          keyIdOverride: keyId,
-          keySecretOverride: keySecret,
         }),
       });
 
       const orderData = await parseSafeJson(res);
+      createdIntentId = orderData?.intentId;
+      createdReservationId = orderData?.reservationId;
 
       if (!res.ok || !orderData?.success || !orderData?.orderId) {
         throw new Error(
@@ -494,9 +540,10 @@ export const Checkout: React.FC = () => {
       }
 
       const isScriptLoaded = await loadRazorpayScript();
-      const effectiveKeyId = (orderData.keyId || keyId || '').trim();
+      const effectiveKeyId = (orderData.keyId || (activeDomesticGw.provider === 'razorpay' ? activeDomesticGw.apiKey : '') || rzpSettings?.keyId || '').trim();
 
       if (!isScriptLoaded || !effectiveKeyId) {
+        void releaseCheckoutReservation(createdIntentId, createdReservationId);
         throw new Error('Unable to load Razorpay secure checkout SDK. Please check your internet connection or use COD.');
       }
 
@@ -530,6 +577,7 @@ export const Checkout: React.FC = () => {
           handleback: true,
           confirm_close: true,
           ondismiss: () => {
+            void releaseCheckoutReservation(createdIntentId, createdReservationId);
             setIsProcessingPayment(false);
           },
         },
@@ -538,13 +586,13 @@ export const Checkout: React.FC = () => {
             const verifyRes = await fetch('/api/payment/razorpay/verify', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
+              credentials: 'include',
               body: JSON.stringify({
                 razorpay_order_id: response.razorpay_order_id,
                 razorpay_payment_id: response.razorpay_payment_id,
                 razorpay_signature: response.razorpay_signature,
-                expectedAmountInr: payableTotal,
-                keyIdOverride: effectiveKeyId,
-                keySecretOverride: keySecret,
+                expectedAmountInr: orderData.amountInr ?? payableTotal,
+                intentId: createdIntentId,
               }),
             });
 
@@ -555,10 +603,13 @@ export const Checkout: React.FC = () => {
                   razorpayPaymentId: response.razorpay_payment_id,
                   razorpayOrderId: response.razorpay_order_id,
                   razorpaySignature: response.razorpay_signature,
+                  intentId: createdIntentId,
+                  reservationId: createdReservationId,
                 })
               );
               setConfirmedOrder(newOrder);
             } else {
+              void releaseCheckoutReservation(createdIntentId, createdReservationId);
               setFormError(
                 verifyData?.message ||
                   'Payment signature verification failed. If money was debited, it will be auto-refunded.'
@@ -574,19 +625,21 @@ export const Checkout: React.FC = () => {
 
       const rzp = new (window as any).Razorpay(options);
       rzp.on('payment.failed', function (resp: any) {
+        void releaseCheckoutReservation(createdIntentId, createdReservationId);
         setIsProcessingPayment(false);
         setFormError(`Payment failed: ${resp.error?.description || 'Transaction cancelled or declined by bank.'}`);
       });
       rzp.open();
     } catch (err: any) {
+      void releaseCheckoutReservation(createdIntentId, createdReservationId);
       setIsProcessingPayment(false);
       setFormError(err?.message || 'Unable to initiate online payment.');
     }
   };
 
-  const handleApplyCoupon = (e: React.FormEvent) => {
+  const handleApplyCoupon = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = applyCoupon(couponCode);
+    const res = await applyCoupon(couponCode);
     setCouponMessage(res.message);
     if (res.success) {
       setCouponCode('');

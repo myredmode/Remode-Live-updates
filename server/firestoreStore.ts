@@ -1,8 +1,9 @@
 import fs from 'fs';
 import path from 'path';
+import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { initializeApp, getApps, getApp } from 'firebase-admin/app';
-import { getFirestore, type Firestore } from 'firebase-admin/firestore';
+import { FieldValue, getFirestore, type Firestore } from 'firebase-admin/firestore';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -44,12 +45,17 @@ export function isServerFirestoreEnabled(): boolean {
   return true;
 }
 
+export function toFirestoreDocId(rawId: string, fallbackPrefix = 'doc'): string {
+  const cleaned = String(rawId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+  return cleaned.slice(0, 128) || `${fallbackPrefix}_${Date.now()}`;
+}
+
 export function toFirestoreOrderDocId(orderId: string): string {
-  return String(orderId || '').replace(/[^a-zA-Z0-9_-]/g, '') || `ord_${Date.now()}`;
+  return toFirestoreDocId(orderId, 'ord');
 }
 
 export function toFirestoreProductDocId(productId: string): string {
-  return String(productId || '').replace(/[^a-zA-Z0-9_-]/g, '') || `prod_${Date.now()}`;
+  return toFirestoreDocId(productId, 'prod');
 }
 
 /**
@@ -130,10 +136,23 @@ export function getFirestoreStoreStatus() {
   };
 }
 
-export async function hydrateAllFromFirestore(): Promise<{
+export interface HydratedFirestoreState {
   connected: boolean;
   orders: any[] | null;
   products: any[] | null;
+  categories: any[] | null;
+  banners: any[] | null;
+  blogs: any[] | null;
+  coupons: any[] | null;
+  customers: any[] | null;
+  returns: any[] | null;
+  inquiries: any[] | null;
+  stockNotifications: any[] | null;
+  auditLogs: any[] | null;
+  storeSettings: Record<string, any> | null;
+  systemDeletions: Record<string, any> | null;
+  verifiedPayments: any[] | null;
+  inventoryReservations: any[] | null;
   integrations: Record<string, any> | null;
   whatsappLogs: any[] | null;
   whatsappProcessed: Record<string, any> | null;
@@ -141,13 +160,28 @@ export async function hydrateAllFromFirestore(): Promise<{
   webhookLogs: any[] | null;
   adminAuth: Record<string, any> | null;
   adminSessions: any[] | null;
-}> {
+}
+
+export async function hydrateAllFromFirestore(): Promise<HydratedFirestoreState> {
   const db = getAdminFirestore();
   if (!db) {
     return {
       connected: false,
       orders: null,
       products: null,
+      categories: null,
+      banners: null,
+      blogs: null,
+      coupons: null,
+      customers: null,
+      returns: null,
+      inquiries: null,
+      stockNotifications: null,
+      auditLogs: null,
+      storeSettings: null,
+      systemDeletions: null,
+      verifiedPayments: null,
+      inventoryReservations: null,
       integrations: null,
       whatsappLogs: null,
       whatsappProcessed: null,
@@ -162,16 +196,42 @@ export async function hydrateAllFromFirestore(): Promise<{
     const [
       ordersSnap,
       productsSnap,
+      categoriesSnap,
+      bannersSnap,
+      blogsSnap,
+      couponsSnap,
+      customersSnap,
+      returnsSnap,
+      inquiriesSnap,
+      stockNotificationsSnap,
+      auditLogsSnap,
+      storeSettingsDoc,
+      systemDeletionsDoc,
+      verifiedPaymentsSnap,
+      reservationsSnap,
       integrationsDoc,
       waLogsDoc,
       waProcessedDoc,
-      auditLogsDoc,
+      confirmationAuditLogsDoc,
       webhookLogsDoc,
       adminAuthDoc,
       adminSessionsDoc,
     ] = await Promise.all([
       db.collection('orders').get(),
       db.collection('products').get(),
+      db.collection('categories').get(),
+      db.collection('banners').get(),
+      db.collection('blogs').get(),
+      db.collection('coupons').get(),
+      db.collection('customers').get(),
+      db.collection('returns').get(),
+      db.collection('inquiries').get(),
+      db.collection('stock_notifications').get(),
+      db.collection('AuditLog').orderBy('timestamp', 'desc').limit(300).get().catch(() => db.collection('AuditLog').get()),
+      db.collection('settings').doc('store_settings').get(),
+      db.collection('settings').doc('system_deletions').get(),
+      db.collection('verified_payments').get(),
+      db.collection('inventory_reservations').get(),
       db.collection('settings_private').doc('integrations_config').get(),
       db.collection('settings_private').doc('whatsapp_logs').get(),
       db.collection('settings_private').doc('whatsapp_processed').get(),
@@ -193,11 +253,96 @@ export async function hydrateAllFromFirestore(): Promise<{
       .map((d) => d.data())
       .filter((p) => p && typeof p === 'object' && p.id);
 
+    const categories = categoriesSnap.docs
+      .map((d): Record<string, any> => {
+        const data = d.data() as Record<string, any>;
+        return { ...data, id: data?.id || d.id };
+      })
+      .filter((c) => c && typeof c === 'object' && c.id);
+
+    const banners = bannersSnap.docs
+      .map((d): Record<string, any> => {
+        const data = d.data() as Record<string, any>;
+        return { ...data, id: data?.id || d.id };
+      })
+      .filter((b) => b && typeof b === 'object' && b.id);
+
+    const blogs = blogsSnap.docs
+      .map((d): Record<string, any> => {
+        const data = d.data() as Record<string, any>;
+        return { ...data, id: data?.id || d.id };
+      })
+      .filter((b) => b && typeof b === 'object' && b.id);
+
+    const coupons = couponsSnap.docs
+      .map((d): Record<string, any> => {
+        const data = d.data() as Record<string, any>;
+        return { ...data, id: data?.id || d.id };
+      })
+      .filter((c) => c && typeof c === 'object' && c.id);
+
+    const customers = customersSnap.docs
+      .map((d): Record<string, any> => {
+        const data = d.data() as Record<string, any>;
+        return { ...data, id: data?.id || d.id };
+      })
+      .filter((c) => c && typeof c === 'object');
+
+    const returns = returnsSnap.docs
+      .map((d): Record<string, any> => {
+        const data = d.data() as Record<string, any>;
+        return { ...data, id: data?.id || d.id };
+      })
+      .filter((r) => r && typeof r === 'object' && r.id)
+      .sort((a, b) => Date.parse(b.createdAt || b.requestedAt || '') - Date.parse(a.createdAt || a.requestedAt || ''));
+
+    const inquiries = inquiriesSnap.docs
+      .map((d): Record<string, any> => {
+        const data = d.data() as Record<string, any>;
+        return { ...data, id: data?.id || d.id };
+      })
+      .filter((m) => m && typeof m === 'object' && m.id)
+      .sort((a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''));
+
+    const stockNotifications = stockNotificationsSnap.docs
+      .map((d): Record<string, any> => {
+        const data = d.data() as Record<string, any>;
+        return { ...data, id: data?.id || d.id };
+      })
+      .filter((s) => s && typeof s === 'object' && s.id);
+
+    const auditLogs = auditLogsSnap.docs
+      .map((d): Record<string, any> => {
+        const data = d.data() as Record<string, any>;
+        return { ...data, id: data?.id || d.id };
+      })
+      .filter((a) => a && typeof a === 'object' && a.id)
+      .sort((a, b) => Date.parse(b.timestamp || b.createdAt || '') - Date.parse(a.timestamp || a.createdAt || ''));
+
+    const storeSettings = storeSettingsDoc.exists ? (storeSettingsDoc.data() as Record<string, any>) : null;
+    const systemDeletions = systemDeletionsDoc.exists ? (systemDeletionsDoc.data() as Record<string, any>) : null;
+
+    const verifiedPayments = verifiedPaymentsSnap.docs
+      .map((d): Record<string, any> => {
+        const data = d.data() as Record<string, any>;
+        return { ...data, referenceId: data?.referenceId || d.id };
+      })
+      .filter((v) => v && typeof v === 'object');
+
+    const inventoryReservations = reservationsSnap.docs
+      .map((d): Record<string, any> => {
+        const data = d.data() as Record<string, any>;
+        return { ...data, id: data?.id || d.id };
+      })
+      .filter((r) => r && typeof r === 'object' && r.id);
+
     const integrations = integrationsDoc.exists ? (integrationsDoc.data() as Record<string, any>) : null;
     const whatsappLogs = waLogsDoc.exists && Array.isArray(waLogsDoc.data()?.items) ? waLogsDoc.data()!.items : null;
     const whatsappProcessed = waProcessedDoc.exists ? (waProcessedDoc.data() as Record<string, any>) : null;
     const confirmationAuditLogs =
-      auditLogsDoc.exists && Array.isArray(auditLogsDoc.data()?.items) ? auditLogsDoc.data()!.items : null;
+      confirmationAuditLogsDoc.exists && Array.isArray(confirmationAuditLogsDoc.data()?.items)
+        ? confirmationAuditLogsDoc.data()!.items
+        : null;
     const webhookLogs =
       webhookLogsDoc.exists && Array.isArray(webhookLogsDoc.data()?.items) ? webhookLogsDoc.data()!.items : null;
     const adminAuth = adminAuthDoc.exists ? (adminAuthDoc.data() as Record<string, any>) : null;
@@ -207,13 +352,26 @@ export async function hydrateAllFromFirestore(): Promise<{
         : null;
 
     console.log(
-      `[Firestore Admin] Connected to ${loadedConfig.projectId}/${loadedConfig.firestoreDatabaseId || '(default)'} — hydrated ${orders.length} order(s), ${products.length} product(s).`
+      `[Firestore Admin] Connected to ${loadedConfig.projectId}/${loadedConfig.firestoreDatabaseId || '(default)'} — hydrated ${orders.length} order(s), ${products.length} product(s), ${categories.length} category(s), ${customers.length} customer(s).`
     );
 
     return {
       connected: true,
       orders,
       products,
+      categories,
+      banners,
+      blogs,
+      coupons,
+      customers,
+      returns,
+      inquiries,
+      stockNotifications,
+      auditLogs,
+      storeSettings,
+      systemDeletions,
+      verifiedPayments,
+      inventoryReservations,
       integrations,
       whatsappLogs,
       whatsappProcessed,
@@ -229,6 +387,19 @@ export async function hydrateAllFromFirestore(): Promise<{
       connected: false,
       orders: null,
       products: null,
+      categories: null,
+      banners: null,
+      blogs: null,
+      coupons: null,
+      customers: null,
+      returns: null,
+      inquiries: null,
+      stockNotifications: null,
+      auditLogs: null,
+      storeSettings: null,
+      systemDeletions: null,
+      verifiedPayments: null,
+      inventoryReservations: null,
       integrations: null,
       whatsappLogs: null,
       whatsappProcessed: null,
@@ -250,7 +421,6 @@ export async function fetchOrderFromFirestore(orderId: string): Promise<any | nu
     if (snap.exists) {
       return snap.data() || null;
     }
-    // Fallback query by exact `id` field in case docId differed
     const q = await db.collection('orders').where('id', '==', orderId).limit(1).get();
     if (!q.empty) return q.docs[0].data() || null;
     return null;
@@ -317,6 +487,268 @@ export async function deleteProductFromFirestore(productId: string): Promise<boo
   } catch (err: any) {
     noteFirestoreError('deleteProductFromFirestore', err);
     return false;
+  }
+}
+
+// Generic doc collection helpers
+async function persistDocToCollection(collectionName: string, docId: string, data: any): Promise<boolean> {
+  const db = getAdminFirestore();
+  if (!db || !docId || !data || typeof data !== 'object') return false;
+  try {
+    const safeId = toFirestoreDocId(docId, collectionName.slice(0, 4));
+    const clean = stripUndefinedDeep(data);
+    await db.collection(collectionName).doc(safeId).set(clean, { merge: true });
+    firestoreConnected = true;
+    return true;
+  } catch (err: any) {
+    noteFirestoreError(`persist:${collectionName}`, err);
+    return false;
+  }
+}
+
+async function deleteDocFromCollection(collectionName: string, docId: string): Promise<boolean> {
+  const db = getAdminFirestore();
+  if (!db || !docId) return false;
+  try {
+    const safeId = toFirestoreDocId(docId, collectionName.slice(0, 4));
+    await db.collection(collectionName).doc(safeId).delete();
+    firestoreConnected = true;
+    return true;
+  } catch (err: any) {
+    noteFirestoreError(`delete:${collectionName}`, err);
+    return false;
+  }
+}
+
+export const persistCategoryToFirestore = (cat: any) => persistDocToCollection('categories', cat?.id, cat);
+export const deleteCategoryFromFirestore = (id: string) => deleteDocFromCollection('categories', id);
+
+export const persistBannerToFirestore = (banner: any) => persistDocToCollection('banners', banner?.id, banner);
+export const deleteBannerFromFirestore = (id: string) => deleteDocFromCollection('banners', id);
+
+export const persistBlogToFirestore = (blog: any) => persistDocToCollection('blogs', blog?.id, blog);
+export const deleteBlogFromFirestore = (id: string) => deleteDocFromCollection('blogs', id);
+
+export const persistCouponToFirestore = (coupon: any) => persistDocToCollection('coupons', coupon?.id, coupon);
+export const deleteCouponFromFirestore = (id: string) => deleteDocFromCollection('coupons', id);
+
+export const persistReturnToFirestore = (ret: any) => persistDocToCollection('returns', ret?.id, ret);
+export const persistInquiryToFirestore = (inq: any) => persistDocToCollection('inquiries', inq?.id, inq);
+export const persistStockNotificationToFirestore = (note: any) =>
+  persistDocToCollection('stock_notifications', note?.id, note);
+export const persistAuditLogToFirestore = (entry: any) =>
+  persistDocToCollection('AuditLog', entry?.id, entry);
+
+export async function persistCustomerToFirestore(customer: any): Promise<boolean> {
+  const docId = String(customer?.id || customer?.phone || customer?.mobile || '').trim();
+  if (!docId) return false;
+  return persistDocToCollection('customers', docId, customer);
+}
+
+export async function fetchCustomerFromFirestore(customerIdOrPhone: string): Promise<any | null> {
+  const db = getAdminFirestore();
+  if (!db || !customerIdOrPhone) return null;
+  try {
+    const safeId = toFirestoreDocId(customerIdOrPhone, 'cust');
+    const snap = await db.collection('customers').doc(safeId).get();
+    firestoreConnected = true;
+    if (snap.exists) return snap.data() || null;
+    const digits = String(customerIdOrPhone).replace(/\D/g, '').slice(-10);
+    if (digits.length === 10) {
+      const q = await db.collection('customers').where('phone', '==', digits).limit(1).get();
+      if (!q.empty) return q.docs[0].data() || null;
+      const q2 = await db.collection('customers').doc(digits).get();
+      if (q2.exists) return q2.data() || null;
+    }
+    return null;
+  } catch (err: any) {
+    noteFirestoreError('fetchCustomerFromFirestore', err);
+    return null;
+  }
+}
+
+export async function persistPublicStoreSettingsToFirestore(settings: Record<string, any>): Promise<boolean> {
+  const db = getAdminFirestore();
+  if (!db || !settings || typeof settings !== 'object') return false;
+  try {
+    const clean = stripUndefinedDeep({
+      ...settings,
+      _updatedAt: new Date().toISOString(),
+    });
+    await db.collection('settings').doc('store_settings').set(clean, { merge: true });
+    firestoreConnected = true;
+    return true;
+  } catch (err: any) {
+    noteFirestoreError('persistPublicStoreSettingsToFirestore', err);
+    return false;
+  }
+}
+
+export async function persistSystemDeletionsToFirestore(
+  fieldPath: 'deletedProductIds' | 'deletedCategoryIds' | 'deletedBannerIds' | 'deletedBlogIds' | 'deletedCouponIds',
+  id: string
+): Promise<boolean> {
+  const db = getAdminFirestore();
+  if (!db || !id) return false;
+  try {
+    await db.collection('settings').doc('system_deletions').set(
+      {
+        [fieldPath]: FieldValue.arrayUnion(String(id)),
+        updatedAt: new Date().toISOString(),
+      },
+      { merge: true }
+    );
+    firestoreConnected = true;
+    return true;
+  } catch (err: any) {
+    noteFirestoreError('persistSystemDeletionsToFirestore', err);
+    return false;
+  }
+}
+
+export async function persistCheckoutIntentToFirestore(intent: any): Promise<boolean> {
+  if (!intent?.intentId) return false;
+  return persistDocToCollection('checkout_intents', intent.intentId, intent);
+}
+
+export async function persistReservationToFirestore(reservation: any): Promise<boolean> {
+  if (!reservation?.id) return false;
+  return persistDocToCollection('inventory_reservations', reservation.id, reservation);
+}
+
+export async function persistVerifiedPaymentToFirestore(refId: string, record: any): Promise<boolean> {
+  if (!refId || !record) return false;
+  return persistDocToCollection('verified_payments', refId, { ...record, referenceId: refId });
+}
+
+/**
+ * Atomically binds a verified gateway payment reference ID to a single order ID in Firestore
+ * so a single Razorpay/PayPal payment cannot be replayed across multiple orders.
+ */
+export async function claimVerifiedPaymentAtomicallyFirestore(
+  refId: string,
+  orderId: string,
+  fallbackRecord?: Record<string, any>
+): Promise<{ ok: boolean; reason?: string; record?: any }> {
+  const db = getAdminFirestore();
+  if (!db) {
+    return { ok: true, record: fallbackRecord };
+  }
+  const docId = toFirestoreDocId(refId, 'pay');
+  const ref = db.collection('verified_payments').doc(docId);
+  try {
+    const result = await db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      const existing = snap.exists ? (snap.data() as Record<string, any>) : null;
+      const base = existing || fallbackRecord || null;
+      if (!base) {
+        return { ok: false, reason: 'Payment has not been verified by gateway.' };
+      }
+      if (base.claimedOrderId && String(base.claimedOrderId) !== String(orderId)) {
+        return {
+          ok: false,
+          reason: `Payment reference ${refId} is already bound to order ${base.claimedOrderId}.`,
+        };
+      }
+      const next = stripUndefinedDeep({
+        ...base,
+        referenceId: refId,
+        claimedOrderId: orderId,
+        claimedAt: base.claimedAt || new Date().toISOString(),
+      });
+      tx.set(ref, next, { merge: true });
+      return { ok: true, record: next };
+    });
+    firestoreConnected = true;
+    return result;
+  } catch (err: any) {
+    noteFirestoreError('claimVerifiedPaymentAtomicallyFirestore', err);
+    return { ok: true, record: fallbackRecord };
+  }
+}
+
+export async function recordAnalyticsEventInFirestore(event: Record<string, any>): Promise<boolean> {
+  const db = getAdminFirestore();
+  if (!db || !event?.id) return false;
+  try {
+    const safeEventId = toFirestoreDocId(event.id, 'evt');
+    await db.collection('analytics_events').doc(safeEventId).set(
+      stripUndefinedDeep({
+        ...event,
+        id: safeEventId,
+        createdAt: FieldValue.serverTimestamp(),
+      })
+    );
+    if (event.categorySlug) {
+      const catId = toFirestoreDocId(event.categorySlug, 'cat');
+      await db.collection('analytics_categories').doc(catId).set(
+        {
+          categorySlug: catId,
+          categoryName: String(event.categoryName || catId).slice(0, 200),
+          views: FieldValue.increment(1),
+          lastViewedAt: String(event.timestamp || new Date().toISOString()),
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+    }
+    if (event.productId) {
+      const prodId = toFirestoreProductDocId(event.productId);
+      await db.collection('analytics_products').doc(prodId).set(
+        {
+          productId: prodId,
+          productName: String(event.productName || prodId).slice(0, 300),
+          categorySlug: event.categorySlug ? toFirestoreDocId(event.categorySlug, 'cat') : null,
+          views: FieldValue.increment(1),
+          lastViewedAt: String(event.timestamp || new Date().toISOString()),
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+      await db
+        .collection('products')
+        .doc(prodId)
+        .update({ views: FieldValue.increment(1) })
+        .catch(() => {});
+    }
+    firestoreConnected = true;
+    return true;
+  } catch (err: any) {
+    noteFirestoreError('recordAnalyticsEventInFirestore', err);
+    return false;
+  }
+}
+
+export async function checkDistributedRateLimitInFirestore(
+  bucketKey: string,
+  maxRequests: number,
+  windowMs: number
+): Promise<{ allowed: boolean; remaining: number; resetAt: number } | null> {
+  const db = getAdminFirestore();
+  if (!db) return null;
+  const hash = crypto.createHash('sha256').update(String(bucketKey)).digest('hex').slice(0, 40);
+  const ref = db.collection('rate_limits').doc(`rl_${hash}`);
+  const now = Date.now();
+  try {
+    const out = await db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      const data = snap.exists ? (snap.data() as any) : null;
+      if (!data || typeof data.resetAt !== 'number' || data.resetAt <= now) {
+        const nextReset = now + windowMs;
+        tx.set(ref, { count: 1, resetAt: nextReset, updatedAt: now });
+        return { allowed: true, remaining: Math.max(0, maxRequests - 1), resetAt: nextReset };
+      }
+      const nextCount = Number(data.count || 0) + 1;
+      if (nextCount > maxRequests) {
+        return { allowed: false, remaining: 0, resetAt: data.resetAt };
+      }
+      tx.set(ref, { count: nextCount, resetAt: data.resetAt, updatedAt: now }, { merge: true });
+      return { allowed: true, remaining: Math.max(0, maxRequests - nextCount), resetAt: data.resetAt };
+    });
+    firestoreConnected = true;
+    return out;
+  } catch {
+    return null;
   }
 }
 
@@ -466,4 +898,3 @@ export async function persistAdminSessionsToFirestore(sessions: any[]): Promise<
     return false;
   }
 }
-

@@ -1,17 +1,4 @@
-import { db } from '../firebase';
-import {
-  collection,
-  doc,
-  setDoc,
-  updateDoc,
-  getDoc,
-  getDocs,
-  query,
-  orderBy,
-  limit,
-  increment,
-  serverTimestamp,
-} from 'firebase/firestore';
+// Client-side analytics service forwarding events to server ingestion endpoint
 
 export interface DeviceInfo {
   userAgent: string;
@@ -381,76 +368,14 @@ export class AnalyticsService {
 
   private static async pushToFirestore(event: NavigationEvent): Promise<void> {
     try {
-      const safeStr = (val: string | null | undefined, max: number): string | null =>
-        typeof val === 'string' && val.length > 0 ? val.slice(0, max) : null;
-
-      // 1. Write the individual event doc into analytics_events collection
-      const safeEventId = event.id.slice(0, 128);
-      const eventDocRef = doc(db, 'analytics_events', safeEventId);
-      await setDoc(eventDocRef, {
-        id: safeEventId,
-        eventType: event.eventType,
-        fromView: safeStr(event.fromView, 100),
-        toView: (event.toView || 'home').slice(0, 100),
-        categorySlug: safeStr(event.categorySlug, 128),
-        categoryName: safeStr(event.categoryName, 200),
-        subcategorySlug: safeStr(event.subcategorySlug, 128),
-        productId: safeStr(event.productId, 128),
-        productName: safeStr(event.productName, 300),
-        productPrice: typeof event.productPrice === 'number' && event.productPrice >= 0 ? event.productPrice : null,
-        searchQuery: safeStr(event.searchQuery, 200),
-        urlPath: (event.urlPath || '/').slice(0, 500),
-        timestamp: (event.timestamp || new Date().toISOString()).slice(0, 64),
-        sessionId: (event.sessionId || 'session').slice(0, 128),
-        referrer: (event.referrer || 'direct').slice(0, 500),
-        device: event.device || null,
-        createdAt: serverTimestamp(),
+      await fetch('/api/analytics/event', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(event),
+        keepalive: true,
       });
-
-      // 2. If it is a category view, update category analytics counter doc in Firestore
-      const safeCategorySlug = safeStr(event.categorySlug, 128);
-      if (safeCategorySlug) {
-        const catStatRef = doc(db, 'analytics_categories', safeCategorySlug);
-        await setDoc(
-          catStatRef,
-          {
-            categorySlug: safeCategorySlug,
-            categoryName: (event.categoryName || safeCategorySlug).slice(0, 200),
-            views: increment(1),
-            lastViewedAt: (event.timestamp || new Date().toISOString()).slice(0, 64),
-            updatedAt: serverTimestamp(),
-          },
-          { merge: true }
-        );
-      }
-
-      // 3. If it is a product view, update product analytics doc and increment product views
-      const safeProductId = safeStr(event.productId, 128);
-      if (safeProductId) {
-        const prodStatRef = doc(db, 'analytics_products', safeProductId);
-        await setDoc(
-          prodStatRef,
-          {
-            productId: safeProductId,
-            productName: (event.productName || safeProductId).slice(0, 300),
-            categorySlug: safeCategorySlug,
-            views: increment(1),
-            lastViewedAt: (event.timestamp || new Date().toISOString()).slice(0, 64),
-            updatedAt: serverTimestamp(),
-          },
-          { merge: true }
-        );
-
-        // Also increment `views` on the product catalog document if it already exists
-        const catalogProdRef = doc(db, 'products', safeProductId);
-        await updateDoc(catalogProdRef, {
-          views: increment(1),
-        }).catch(() => {
-          // Ignore if product doc does not exist yet
-        });
-      }
     } catch (err: any) {
-      console.warn('[Analytics Service] Push to Firestore warning:', err?.message || err);
+      console.warn('[Analytics Service] Server sync warning:', err?.message || err);
     }
   }
 }

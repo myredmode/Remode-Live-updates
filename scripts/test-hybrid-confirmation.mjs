@@ -25,6 +25,9 @@ const VERIFY_TOKEN = 'test_verify_token_hybrid_2026';
 const META_APP_SECRET = 'test_meta_app_secret_hybrid_987';
 const RELAY_SECRET = 'test_relay_secret_hybrid_abcdef';
 const TEST_META_TOKEN = 'EAA_SECRET_TEST_TOKEN_DO_NOT_LEAK_998877';
+const TEST_ADMIN_PASSWORD = crypto.randomBytes(12).toString('hex');
+const TEST_SHIPPING_SECRET = 'test_shipping_wh_hybrid_2026';
+let sharedAdminHeaders = { 'Content-Type': 'application/json' };
 
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'redmode-hybrid-test-'));
 const backendDataDir = path.join(tempRoot, 'backend-data');
@@ -400,12 +403,13 @@ function makeOrderPayload(id, overrides = {}) {
         price: 1499,
       },
     ],
+    _syntheticWhatsappFixture: true,
     ...overrides,
   };
 }
 
 async function getOrderById(orderId) {
-  const res = await fetch(`http://127.0.0.1:${BACKEND_PORT}/api/orders`);
+  const res = await fetch(`http://127.0.0.1:${BACKEND_PORT}/api/orders`, { headers: sharedAdminHeaders });
   const data = await res.json();
   return (data.orders || []).find((o) => o.id === orderId);
 }
@@ -455,6 +459,8 @@ async function runTests() {
       HOST: '127.0.0.1',
       REDMODE_DATA_DIR: backendDataDir,
       ALLOW_LOCAL_TEST_ENDPOINTS: 'true',
+      ADMIN_MASTER_PASSWORD: TEST_ADMIN_PASSWORD,
+      DELHIVERY_WEBHOOK_SECRET: TEST_SHIPPING_SECRET,
       WHATSAPP_TEST_API_ENDPOINT: `http://127.0.0.1:${MOCK_UPSTREAM_PORT}/v21.0`,
       DELHIVERY_TEST_BASE_URL: `http://127.0.0.1:${MOCK_UPSTREAM_PORT}`,
       WHATSAPP_APP_SECRET: META_APP_SECRET,
@@ -479,7 +485,7 @@ async function runTests() {
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
-  await waitForHttp(`http://127.0.0.1:${BACKEND_PORT}/api/orders`);
+  await waitForHttp(`http://127.0.0.1:${BACKEND_PORT}/api/settings/public`);
   await waitForHttp(`http://127.0.0.1:${RENDER_PORT}/health`);
 
   const loginRes = await fetch(`http://127.0.0.1:${BACKEND_PORT}/api/admin/login`, {
@@ -487,7 +493,7 @@ async function runTests() {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       username: 'myredmode@gmail.com',
-      password: process.env.ADMIN_MASTER_PASSWORD || 'RedMode@100',
+      password: TEST_ADMIN_PASSWORD,
     }),
   });
   const loginJson = await loginRes.json();
@@ -496,6 +502,7 @@ async function runTests() {
     'Content-Type': 'application/json',
     Authorization: `Bearer ${loginJson.token}`,
   };
+  sharedAdminHeaders = adminHeaders;
 
   let passed = 0;
   const runScenario = async (num, title, fn) => {
@@ -944,7 +951,7 @@ async function runTests() {
     const nowIso = new Date().toISOString();
     const dlRes = await fetch(`http://127.0.0.1:${BACKEND_PORT}/api/orders`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: adminHeaders,
       body: JSON.stringify({
         ...beforeDl,
         orderStatus: 'RTD',
@@ -965,7 +972,7 @@ async function runTests() {
     // Repeat persistence preserves original rtdAt / RTD state idempotently
     await fetch(`http://127.0.0.1:${BACKEND_PORT}/api/orders`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: adminHeaders,
       body: JSON.stringify({
         ...ordRtd,
         orderStatus: 'RTD',
@@ -983,7 +990,7 @@ async function runTests() {
   await runScenario(17, 'Verified Delhivery pickup scan moves RTD → In Transit', async () => {
     const scanRes = await fetch(`http://127.0.0.1:${BACKEND_PORT}/api/shipping/webhook`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-webhook-secret': TEST_SHIPPING_SECRET },
       body: JSON.stringify({
         awb: ordOk1Awb,
         status: 'In Transit',
@@ -1006,7 +1013,7 @@ async function runTests() {
   await runScenario(18, 'Verified Delhivery delivery scan moves In Transit → Completed (Delivered)', async () => {
     const delivRes = await fetch(`http://127.0.0.1:${BACKEND_PORT}/api/shipping/webhook`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-webhook-secret': TEST_SHIPPING_SECRET },
       body: JSON.stringify({
         awb: ordOk1Awb,
         status: 'Delivered',
@@ -1163,7 +1170,7 @@ async function runTests() {
 
     await fetch(`http://127.0.0.1:${BACKEND_PORT}/api/orders`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: adminHeaders,
       body: JSON.stringify({
         ...manJson.order,
         orderStatus: 'RTD',

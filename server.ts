@@ -12,6 +12,28 @@ import {
   persistOrderToFirestore,
   persistProductToFirestore,
   deleteProductFromFirestore,
+  persistCategoryToFirestore,
+  deleteCategoryFromFirestore,
+  persistBannerToFirestore,
+  deleteBannerFromFirestore,
+  persistBlogToFirestore,
+  deleteBlogFromFirestore,
+  persistCouponToFirestore,
+  deleteCouponFromFirestore,
+  persistReturnToFirestore,
+  persistInquiryToFirestore,
+  persistStockNotificationToFirestore,
+  persistAuditLogToFirestore,
+  persistCustomerToFirestore,
+  fetchCustomerFromFirestore,
+  persistPublicStoreSettingsToFirestore,
+  persistSystemDeletionsToFirestore,
+  persistCheckoutIntentToFirestore,
+  persistReservationToFirestore,
+  persistVerifiedPaymentToFirestore,
+  claimVerifiedPaymentAtomicallyFirestore,
+  recordAnalyticsEventInFirestore,
+  checkDistributedRateLimitInFirestore,
   persistIntegrationsToFirestore,
   persistWhatsAppLogsToFirestore,
   persistWhatsAppProcessedToFirestore,
@@ -23,6 +45,22 @@ import {
   persistAdminSessionsToFirestore,
   getFirestoreStoreStatus,
 } from './server/firestoreStore.ts';
+import {
+  assertSafeExternalHttpUrl,
+  isKnownPlaceholderSecretHash,
+  sanitizeSettingsForPublicClient,
+  computeServerOrderPricing,
+  deductOrderStockOnServer,
+  swapOrderVariantStockOnServer,
+  maskOrderForUnverifiedLookup,
+} from './server/commerceSecurity.ts';
+import {
+  INITIAL_CATEGORIES,
+  INITIAL_PRODUCTS,
+  INITIAL_BANNERS,
+  INITIAL_BLOGS,
+  INITIAL_SETTINGS,
+} from './src/data/initialData.ts';
 import {
   normalizeCancellationReason,
   isProductDesignIssueReason,
@@ -559,23 +597,56 @@ function clearAdminAuthCookies(req: Request, res: Response): void {
   ]);
 }
 
+function getExplicitAllowedOrigins(): Set<string> {
+  const configured = String(process.env.REDMODE_ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  return new Set(['https://redmode.in', 'https://www.redmode.in', ...configured]);
+}
+
 function verifyCsrfOriginOrHeader(req: Request): boolean {
   const method = String(req.method || 'GET').toUpperCase();
   if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return true;
-  // Custom header cannot be sent cross-site without explicit CORS preflight
-  if (req.headers['x-requested-with']) return true;
-  // Bearer token auth is not sent automatically by browsers (CSRF-immune)
+  // Bearer token auth is not attached automatically by browsers (CSRF-immune)
   const authHeader = String(req.headers['authorization'] || req.headers['Authorization'] || '');
   if (authHeader.startsWith('Bearer ')) return true;
+  // Explicit custom anti-CSRF header triggers CORS preflight cross-origin
+  if (req.headers['x-requested-with']) return true;
+
+  const allowedOrigins = getExplicitAllowedOrigins();
+  const host = String(req.headers['x-forwarded-host'] || req.headers['host'] || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+
   const origin = String(req.headers['origin'] || '').trim();
-  const host = String(req.headers['x-forwarded-host'] || req.headers['host'] || '').trim();
-  if (origin && host) {
+  if (origin) {
     try {
       const parsedOrigin = new URL(origin);
-      if (parsedOrigin.host.toLowerCase() === host.toLowerCase()) return true;
+      if (allowedOrigins.has(parsedOrigin.origin.toLowerCase())) return true;
+      if (host && parsedOrigin.host.toLowerCase() === host) return true;
     } catch {
       return false;
     }
+    return false;
+  }
+
+  const referer = String(req.headers['referer'] || '').trim();
+  if (referer) {
+    try {
+      const parsedRef = new URL(referer);
+      if (allowedOrigins.has(parsedRef.origin.toLowerCase())) return true;
+      if (host && parsedRef.host.toLowerCase() === host) return true;
+    } catch {
+      return false;
+    }
+    return false;
+  }
+
+  // If caller has browser cookies but sent neither Origin, Referer, Bearer, nor X-Requested-With, fail closed
+  const hasCookie = Boolean(req.headers.cookie && req.headers.cookie.trim().length > 0);
+  if (hasCookie) {
     return false;
   }
   return true;
@@ -1539,6 +1610,36 @@ async function startServer() {
     }
   }
 
+  app.disable('x-powered-by');
+  app.set('trust proxy', 1);
+
+  // Block public exposure of dotfiles, server source, source maps, backups, and runtime JSON data
+  app.use((req: Request, res: Response, next: express.NextFunction) => {
+    const reqPath = (req.path || '').toLowerCase();
+    const isBlockedPath =
+      reqPath === '/server.ts' ||
+      reqPath.startsWith('/server/') ||
+      reqPath.startsWith('/data/') ||
+      reqPath.startsWith('/backups/') ||
+      reqPath.startsWith('/scripts/') ||
+      reqPath.startsWith('/.env') ||
+      reqPath.startsWith('/.git') ||
+      reqPath.endsWith('.map') ||
+      reqPath === '/package.json' ||
+      reqPath === '/package-lock.json' ||
+      reqPath === '/tsconfig.json' ||
+      reqPath === '/vite.config.ts' ||
+      reqPath === '/firestore.rules' ||
+      reqPath === '/firebase.json' ||
+      reqPath === '/firebase-applet-config.json' ||
+      reqPath === '/firebase-blueprint.json' ||
+      /\/\.[^/]+/.test(reqPath);
+    if (isBlockedPath) {
+      return res.status(404).send('Not Found');
+    }
+    return next();
+  });
+
   app.use(
     express.json({
       limit: '25mb',
@@ -1549,12 +1650,88 @@ async function startServer() {
   );
   app.use(express.urlencoded({ extended: true, limit: '25mb' }));
 
-  // Lightweight security headers (iframe-compatible; omits X-Frame-Options)
-  app.use((_req: Request, res: Response, next: express.NextFunction) => {
+  // Hardened HTTP security headers + CSP Report-Only + safe HTTPS HSTS
+  app.use((req: Request, res: Response, next: express.NextFunction) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    if (isRequestSecure(req)) {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000');
+    }
+    res.setHeader(
+      'Content-Security-Policy-Report-Only',
+      [
+        "default-src 'self'",
+        "script-src 'self' 'unsafe-inline' https://checkout.razorpay.com https://www.paypal.com https://www.sandbox.paypal.com https://apis.google.com",
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+        "font-src 'self' https://fonts.gstatic.com data:",
+        "img-src 'self' data: blob: https://images.unsplash.com https://*.googleusercontent.com https://checkout.razorpay.com https://www.paypalobjects.com",
+        "connect-src 'self' https://api.razorpay.com https://lumberjack.razorpay.com https://api-m.paypal.com https://api-m.sandbox.paypal.com https://firestore.googleapis.com https://identitytoolkit.googleapis.com https://ipapi.co",
+        "frame-src 'self' https://api.razorpay.com https://checkout.razorpay.com https://www.paypal.com https://www.sandbox.paypal.com",
+        "object-src 'none'",
+        "base-uri 'self'",
+        'report-uri /api/csp-report',
+      ].join('; ')
+    );
+
+    const origin = String(req.headers.origin || '').trim();
+    if (origin) {
+      const allowedOrigins = getExplicitAllowedOrigins();
+      const host = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+        .split(',')[0]
+        .trim()
+        .toLowerCase();
+      let originAllowed = false;
+      try {
+        const parsed = new URL(origin);
+        if (allowedOrigins.has(parsed.origin.toLowerCase()) || (host && parsed.host.toLowerCase() === host)) {
+          originAllowed = true;
+        }
+      } catch {}
+      if (originAllowed) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Vary', 'Origin');
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
+        res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+        res.setHeader(
+          'Access-Control-Allow-Headers',
+          'Content-Type, Authorization, X-Requested-With, X-Cron-Secret'
+        );
+      }
+      if (req.method === 'OPTIONS') {
+        return originAllowed ? res.status(204).end() : res.status(403).end();
+      }
+    }
+
+    // Fail-closed CSRF origin verification for browser cookie-authenticated API mutations
+    // (Inbound third-party webhooks verify gateway signatures directly and do not use cookies)
+    const isWebhookRoute =
+      req.path === '/api/whatsapp/webhook' ||
+      req.path === '/api/payment/razorpay/webhook' ||
+      req.path === '/api/payment/webhook' ||
+      req.path === '/api/payment/paypal/webhook' ||
+      req.path === '/api/shipping/webhook' ||
+      req.path === '/api/csp-report' ||
+      req.path === '/api/cron/order-lifecycle';
+    if (!isWebhookRoute && req.path.startsWith('/api/') && !verifyCsrfOriginOrHeader(req)) {
+      return res.status(403).json({
+        success: false,
+        error: 'CSRF_ORIGIN_MISMATCH',
+        message: 'Cross-site request origin verification failed.',
+      });
+    }
+
     next();
+  });
+
+  app.post('/api/csp-report', (req: Request, res: Response) => {
+    try {
+      const report = req.body?.['csp-report'] || req.body;
+      if (report && typeof report === 'object') {
+        console.warn('[CSP-Report-Only]', JSON.stringify(report).slice(0, 500));
+      }
+    } catch {}
+    return res.status(204).end();
   });
 
   // RedMode RBAC Authorization Middlewares (Server-Verified Session Token + Durable Firestore Hydration)
@@ -2507,6 +2684,19 @@ async function startServer() {
   }
   const productsDbPath = path.join(dataDir, 'products.json');
   const ordersDbPath = path.join(dataDir, 'orders.json');
+  const categoriesDbPath = path.join(dataDir, 'categories.json');
+  const bannersDbPath = path.join(dataDir, 'banners.json');
+  const blogsDbPath = path.join(dataDir, 'blogs.json');
+  const couponsDbPath = path.join(dataDir, 'coupons.json');
+  const customersDbPath = path.join(dataDir, 'customers.json');
+  const returnsDbPath = path.join(dataDir, 'returns.json');
+  const inquiriesDbPath = path.join(dataDir, 'inquiries.json');
+  const stockNotesDbPath = path.join(dataDir, 'stock-notifications.json');
+  const auditLogsDbPath = path.join(dataDir, 'audit-logs.json');
+  const storeSettingsDbPath = path.join(dataDir, 'store-settings.json');
+  const systemDeletionsDbPath = path.join(dataDir, 'system-deletions.json');
+  const checkoutIntentsDbPath = path.join(dataDir, 'checkout-intents.json');
+  const reservationsDbPath = path.join(dataDir, 'inventory-reservations.json');
 
   const persistBase64ImageIfNeeded = (imgStr?: string): string => {
     if (!imgStr || typeof imgStr !== 'string') return '';
@@ -2535,14 +2725,33 @@ async function startServer() {
     return copy;
   };
 
-  const readServerProducts = (): any[] => {
+  const readJsonArrayOrFallback = (filePath: string, fallback: any[]): any[] => {
     try {
-      if (fs.existsSync(productsDbPath)) {
-        const parsed = JSON.parse(fs.readFileSync(productsDbPath, 'utf-8'));
+      if (fs.existsSync(filePath)) {
+        const parsed = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
         if (Array.isArray(parsed)) return parsed;
       }
     } catch {}
-    return [];
+    return fallback;
+  };
+
+  const readJsonObjectOrFallback = <T extends Record<string, any>>(filePath: string, fallback: T): T => {
+    try {
+      if (fs.existsSync(filePath)) {
+        const parsed = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed as T;
+      }
+    } catch {}
+    return fallback;
+  };
+
+  const readServerProducts = (): any[] => {
+    if (fs.existsSync(productsDbPath)) {
+      return readJsonArrayOrFallback(productsDbPath, []);
+    }
+    const deletions = readJsonObjectOrFallback<Record<string, any>>(systemDeletionsDbPath, {});
+    const deletedIds = Array.isArray(deletions.deletedProductIds) ? deletions.deletedProductIds : [];
+    return INITIAL_PRODUCTS.filter((p) => !deletedIds.includes(p.id));
   };
 
   const writeJsonAtomic = (targetPath: string, data: any) => {
@@ -2559,15 +2768,7 @@ async function startServer() {
     }
   };
 
-  const readServerOrders = (): any[] => {
-    try {
-      if (fs.existsSync(ordersDbPath)) {
-        const parsed = JSON.parse(fs.readFileSync(ordersDbPath, 'utf-8'));
-        if (Array.isArray(parsed)) return parsed;
-      }
-    } catch {}
-    return [];
-  };
+  const readServerOrders = (): any[] => readJsonArrayOrFallback(ordersDbPath, []);
 
   const writeServerOrders = (list: any[]) => {
     try {
@@ -2575,6 +2776,152 @@ async function startServer() {
     } catch (e) {
       console.error('Failed writing orders.json:', e);
     }
+  };
+
+  const readServerSystemDeletions = () =>
+    readJsonObjectOrFallback<{
+      deletedProductIds?: string[];
+      deletedCategoryIds?: string[];
+      deletedBannerIds?: string[];
+      deletedBlogIds?: string[];
+      deletedCouponIds?: string[];
+    }>(systemDeletionsDbPath, {});
+
+  const writeServerSystemDeletions = (obj: Record<string, any>) => {
+    try {
+      writeJsonAtomic(systemDeletionsDbPath, obj);
+    } catch {}
+  };
+
+  const readServerCategories = (): any[] => {
+    if (fs.existsSync(categoriesDbPath)) return readJsonArrayOrFallback(categoriesDbPath, []);
+    const del = readServerSystemDeletions().deletedCategoryIds || [];
+    return INITIAL_CATEGORIES.filter((c) => !del.includes(c.id));
+  };
+  const writeServerCategories = (list: any[]) => {
+    try {
+      writeJsonAtomic(categoriesDbPath, list);
+    } catch {}
+  };
+
+  const readServerBanners = (): any[] => {
+    if (fs.existsSync(bannersDbPath)) return readJsonArrayOrFallback(bannersDbPath, []);
+    const del = readServerSystemDeletions().deletedBannerIds || [];
+    return INITIAL_BANNERS.filter((b) => !del.includes(b.id));
+  };
+  const writeServerBanners = (list: any[]) => {
+    try {
+      writeJsonAtomic(bannersDbPath, list);
+    } catch {}
+  };
+
+  const readServerBlogs = (): any[] => {
+    if (fs.existsSync(blogsDbPath)) return readJsonArrayOrFallback(blogsDbPath, []);
+    const del = readServerSystemDeletions().deletedBlogIds || [];
+    return INITIAL_BLOGS.filter((b) => !del.includes(b.id));
+  };
+  const writeServerBlogs = (list: any[]) => {
+    try {
+      writeJsonAtomic(blogsDbPath, list);
+    } catch {}
+  };
+
+  const DEFAULT_COUPONS = [
+    {
+      id: 'coup-welcome10',
+      code: 'REDMODE10',
+      discountType: 'PERCENTAGE',
+      discountValue: 10,
+      minOrderValue: 999,
+      usageLimit: 1000,
+      usedCount: 0,
+      active: true,
+      description: 'Flat 10% OFF on orders above ₹999',
+    },
+  ];
+  const readServerCoupons = (): any[] => {
+    if (fs.existsSync(couponsDbPath)) return readJsonArrayOrFallback(couponsDbPath, []);
+    const del = readServerSystemDeletions().deletedCouponIds || [];
+    return DEFAULT_COUPONS.filter((c) => !del.includes(c.id));
+  };
+  const writeServerCoupons = (list: any[]) => {
+    try {
+      writeJsonAtomic(couponsDbPath, list);
+    } catch {}
+  };
+
+  const readServerCustomers = (): any[] => readJsonArrayOrFallback(customersDbPath, []);
+  const writeServerCustomers = (list: any[]) => {
+    try {
+      writeJsonAtomic(customersDbPath, list);
+    } catch {}
+  };
+
+  const readServerReturns = (): any[] => readJsonArrayOrFallback(returnsDbPath, []);
+  const writeServerReturns = (list: any[]) => {
+    try {
+      writeJsonAtomic(returnsDbPath, list);
+    } catch {}
+  };
+
+  const readServerInquiries = (): any[] => readJsonArrayOrFallback(inquiriesDbPath, []);
+  const writeServerInquiries = (list: any[]) => {
+    try {
+      writeJsonAtomic(inquiriesDbPath, list);
+    } catch {}
+  };
+
+  const readServerStockNotifications = (): any[] => readJsonArrayOrFallback(stockNotesDbPath, []);
+  const writeServerStockNotifications = (list: any[]) => {
+    try {
+      writeJsonAtomic(stockNotesDbPath, list);
+    } catch {}
+  };
+
+  const readServerAuditLogs = (): any[] => readJsonArrayOrFallback(auditLogsDbPath, []);
+  const writeServerAuditLogs = (list: any[]) => {
+    try {
+      writeJsonAtomic(auditLogsDbPath, list.slice(0, 500));
+    } catch {}
+  };
+
+  const readServerStoreSettings = (): Record<string, any> =>
+    readJsonObjectOrFallback(storeSettingsDbPath, { ...INITIAL_SETTINGS });
+  const writeServerStoreSettings = (obj: Record<string, any>) => {
+    try {
+      writeJsonAtomic(storeSettingsDbPath, obj);
+    } catch {}
+  };
+
+  const readCheckoutIntents = (): Record<string, any> =>
+    readJsonObjectOrFallback(checkoutIntentsDbPath, {});
+  const writeCheckoutIntents = (obj: Record<string, any>) => {
+    try {
+      writeJsonAtomic(checkoutIntentsDbPath, obj);
+    } catch {}
+  };
+
+  const readReservations = (): any[] => readJsonArrayOrFallback(reservationsDbPath, []);
+  const writeReservations = (list: any[]) => {
+    try {
+      writeJsonAtomic(reservationsDbPath, list.slice(-500));
+    } catch {}
+  };
+
+  const expireOverdueReservations = (nowMs = Date.now()): number => {
+    const list = readReservations();
+    let expiredCount = 0;
+    const next = list.map((r) => {
+      if (r && r.status === 'active' && (Number(r.expiresAtMs || 0) <= nowMs || Date.parse(r.expiresAt || '') <= nowMs)) {
+        expiredCount += 1;
+        const updated = { ...r, status: 'expired', expiredAt: new Date(nowMs).toISOString() };
+        if (isServerFirestoreEnabled()) void persistReservationToFirestore(updated);
+        return updated;
+      }
+      return r;
+    });
+    if (expiredCount > 0) writeReservations(next);
+    return expiredCount;
   };
 
   // Private Server-Side Integration Credentials Store (/data/integrations-config.json)
@@ -2588,8 +2935,7 @@ async function startServer() {
     return (
       lower.includes('paypal_sandbox_export') ||
       trimmed.includes('EAAG9xxxxxxx') ||
-      trimmed === 'de52f7425345a44f9e6f89fc01e86d942554a302' ||
-      trimmed === 'Asrb0WLHUFBi3iEU3FK1DfiN'
+      isKnownPlaceholderSecretHash(trimmed)
     );
   };
 
@@ -3307,8 +3653,15 @@ async function startServer() {
       }
       const existing = all.filter((p) => p.id !== id);
       writeServerProducts(existing);
+      const del = readServerSystemDeletions();
+      const nextDel = {
+        ...del,
+        deletedProductIds: Array.from(new Set([...(del.deletedProductIds || []), id])),
+      };
+      writeServerSystemDeletions(nextDel);
       if (isServerFirestoreEnabled()) {
         void deleteProductFromFirestore(id);
+        void persistSystemDeletionsToFirestore('deletedProductIds', id);
       }
       return res.json({ success: true, deletedId: id });
     } catch (err: any) {
@@ -3329,7 +3682,7 @@ async function startServer() {
     return res.json({ success: true, orders: localOrders });
   });
 
-  // Server-Authoritative Verified Payments Registry (Prevents unverified Prepaid orders from auto-confirming at 8 AM IST)
+  // Server-Authoritative Verified Payments Registry (Prevents unverified Prepaid orders & payment replay)
   const verifiedPaymentsDbPath = path.join(dataDir, 'verified-payments.json');
   interface VerifiedPaymentRecord {
     referenceId: string;
@@ -3338,6 +3691,8 @@ async function startServer() {
     amount?: number;
     currency?: string;
     verifiedAt: string;
+    claimedOrderId?: string;
+    claimedAt?: string;
   }
 
   function readVerifiedPayments(): Record<string, VerifiedPaymentRecord> {
@@ -3354,11 +3709,21 @@ async function startServer() {
     if (!rec.referenceId) return;
     try {
       const store = readVerifiedPayments();
-      store[rec.referenceId] = rec;
+      const prevRef = store[rec.referenceId];
+      const merged: VerifiedPaymentRecord = {
+        ...prevRef,
+        ...rec,
+        claimedOrderId: prevRef?.claimedOrderId || rec.claimedOrderId,
+        claimedAt: prevRef?.claimedAt || rec.claimedAt,
+      };
+      store[rec.referenceId] = merged;
       if (rec.gatewayOrderId) {
-        store[rec.gatewayOrderId] = rec;
+        store[rec.gatewayOrderId] = merged;
       }
-      fs.writeFileSync(verifiedPaymentsDbPath, JSON.stringify(store, null, 2), 'utf-8');
+      writeJsonAtomic(verifiedPaymentsDbPath, store);
+      if (isServerFirestoreEnabled()) {
+        void persistVerifiedPaymentToFirestore(rec.referenceId, merged);
+      }
     } catch {}
   }
 
@@ -3368,6 +3733,190 @@ async function startServer() {
     if (orderRefId && store[orderRefId]) return store[orderRefId];
     return null;
   }
+
+  async function claimVerifiedPaymentOnce(
+    refId: string,
+    orderId: string
+  ): Promise<{ ok: boolean; reason?: string; record?: VerifiedPaymentRecord }> {
+    const store = readVerifiedPayments();
+    const rec = store[refId];
+    if (!rec) {
+      return { ok: false, reason: 'Payment reference not verified by gateway.' };
+    }
+    if (rec.claimedOrderId && String(rec.claimedOrderId) !== String(orderId)) {
+      return { ok: false, reason: `Payment reference ${refId} was already used for order ${rec.claimedOrderId}.` };
+    }
+    if (isServerFirestoreEnabled()) {
+      const remoteClaim = await claimVerifiedPaymentAtomicallyFirestore(refId, orderId, rec);
+      if (!remoteClaim.ok) {
+        return { ok: false, reason: remoteClaim.reason || 'Payment reference already claimed.' };
+      }
+    }
+    const updatedRec: VerifiedPaymentRecord = {
+      ...rec,
+      claimedOrderId: orderId,
+      claimedAt: rec.claimedAt || new Date().toISOString(),
+    };
+    store[rec.referenceId] = updatedRec;
+    if (rec.gatewayOrderId) {
+      store[rec.gatewayOrderId] = updatedRec;
+    }
+    try {
+      writeJsonAtomic(verifiedPaymentsDbPath, store);
+    } catch {}
+    return { ok: true, record: updatedRec };
+  }
+
+  // Server-Side Checkout Intent & 15-Minute Inventory Reservation Lifecycle
+  const RESERVATION_TTL_MS = 15 * 60 * 1000;
+
+  function createCheckoutIntentAndReservation(params: {
+    items: any[];
+    couponCode?: string | null;
+    paymentMode?: string;
+    country?: string;
+    customerMobile?: string;
+  }) {
+    expireOverdueReservations(Date.now());
+    const pricing = computeServerOrderPricing({
+      items: params.items,
+      couponCode: params.couponCode,
+      paymentMode: params.paymentMode || 'Prepaid',
+      country: params.country || 'India',
+      products: readServerProducts(),
+      coupons: readServerCoupons(),
+      storeSettings: readServerStoreSettings(),
+      reservations: readReservations(),
+    });
+    if (!pricing.valid) {
+      return { ok: false as const, statusCode: pricing.statusCode || 400, error: pricing.error || 'Invalid cart items.' };
+    }
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const intentId = `int_${nowMs}_${crypto.randomBytes(6).toString('hex')}`;
+    const reservationId = `res_${nowMs}_${crypto.randomBytes(6).toString('hex')}`;
+    const expiresAtMs = nowMs + RESERVATION_TTL_MS;
+    const expiresAt = new Date(expiresAtMs).toISOString();
+
+    const reservation = {
+      id: reservationId,
+      intentId,
+      customerMobile: params.customerMobile || '',
+      items: pricing.normalizedItems.map((it) => ({
+        productId: it.productId,
+        size: it.size,
+        color: it.color || '',
+        quantity: it.quantity,
+      })),
+      status: 'active',
+      createdAt: nowIso,
+      expiresAt,
+      expiresAtMs,
+    };
+
+    const intent = {
+      intentId,
+      reservationId,
+      customerMobile: params.customerMobile || '',
+      paymentMode: params.paymentMode || 'Prepaid',
+      country: params.country || 'India',
+      couponCode: params.couponCode || null,
+      items: pricing.normalizedItems,
+      pricing: {
+        subtotal: pricing.subtotal,
+        autoDiscountApplied: pricing.autoDiscountApplied,
+        autoDiscountAmount: pricing.autoDiscountAmount,
+        couponDiscountAmount: pricing.couponDiscountAmount,
+        prepaidDiscount: pricing.prepaidDiscount,
+        codFeeApplied: pricing.codFeeApplied,
+        discount: pricing.discount,
+        gst: pricing.gst,
+        deliveryCharge: pricing.deliveryCharge,
+        total: pricing.total,
+      },
+      createdAt: nowIso,
+      expiresAt,
+      expiresAtMs,
+      status: 'open',
+    };
+
+    const reservations = readReservations();
+    reservations.push(reservation);
+    writeReservations(reservations);
+
+    const intents = readCheckoutIntents();
+    intents[intentId] = intent;
+    writeCheckoutIntents(intents);
+
+    if (isServerFirestoreEnabled()) {
+      void persistReservationToFirestore(reservation);
+      void persistCheckoutIntentToFirestore(intent);
+    }
+
+    return { ok: true as const, intent, reservation, pricing };
+  }
+
+  app.post('/api/checkout/create-intent', (req: Request, res: Response) => {
+    const clientIp = getClientIp(req);
+    const limit = checkRateLimit(otpIpRateMap, `intent:${clientIp}`, 30, 5 * 60 * 1000);
+    if (!limit.allowed) {
+      return res.status(429).json({ success: false, message: 'Too many checkout requests. Please wait a moment.' });
+    }
+    const { items, couponCode, paymentMode = 'Prepaid', country = 'India' } = req.body || {};
+    const verifiedCustomer = extractVerifiedCustomerFromRequest(req);
+    const result = createCheckoutIntentAndReservation({
+      items,
+      couponCode,
+      paymentMode,
+      country,
+      customerMobile: verifiedCustomer?.mobile || '',
+    });
+    if (!result.ok) {
+      return res.status(result.statusCode).json({ success: false, message: result.error });
+    }
+    return res.json({
+      success: true,
+      intentId: result.intent.intentId,
+      reservationId: result.reservation.id,
+      expiresAt: result.intent.expiresAt,
+      pricing: result.intent.pricing,
+      items: result.intent.items,
+    });
+  });
+
+  app.post('/api/checkout/release-reservation', (req: Request, res: Response) => {
+    const { intentId, reservationId } = req.body || {};
+    if (!intentId && !reservationId) {
+      return res.status(400).json({ success: false, message: 'intentId or reservationId is required.' });
+    }
+    const nowIso = new Date().toISOString();
+    const list = readReservations();
+    let released = false;
+    const next = list.map((r) => {
+      if (
+        r &&
+        r.status === 'active' &&
+        ((reservationId && r.id === reservationId) || (intentId && r.intentId === intentId))
+      ) {
+        released = true;
+        const upd = { ...r, status: 'released', releasedAt: nowIso };
+        if (isServerFirestoreEnabled()) void persistReservationToFirestore(upd);
+        return upd;
+      }
+      return r;
+    });
+    if (released) writeReservations(next);
+
+    if (intentId) {
+      const intents = readCheckoutIntents();
+      if (intents[intentId] && intents[intentId].status === 'open') {
+        intents[intentId] = { ...intents[intentId], status: 'released', updatedAt: nowIso };
+        writeCheckoutIntents(intents);
+        if (isServerFirestoreEnabled()) void persistCheckoutIntentToFirestore(intents[intentId]);
+      }
+    }
+    return res.json({ success: true, released });
+  });
 
   app.post('/api/orders', async (req: Request, res: Response) => {
     try {
@@ -3382,6 +3931,7 @@ async function startServer() {
 
       let savedOrder: any;
       let prevOrderSnapshot: any = null;
+      let updatedProductsPayload: any[] | undefined = undefined;
       if (idx >= 0) {
         const prevOrder = existing[idx];
         prevOrderSnapshot = prevOrder;
@@ -3465,9 +4015,93 @@ async function startServer() {
         existing[idx] = merged;
         savedOrder = merged;
       } else {
-        const waPolicy = getEffectiveWhatsAppPolicy();
-        const mode = String(incoming.paymentMode || 'COD').toUpperCase() === 'PREPAID' ? 'Prepaid' : 'COD';
+        expireOverdueReservations(Date.now());
+        const useSyntheticFixture =
+          process.env.ALLOW_LOCAL_TEST_ENDPOINTS === 'true' && incoming._syntheticWhatsappFixture === true;
+
+        const isInternationalOrder = Boolean(
+          incoming?.customer?.country && String(incoming.customer.country).trim().toLowerCase() !== 'india'
+        );
+        const requestedMode =
+          isInternationalOrder || String(incoming.paymentMode || 'COD').toUpperCase() === 'PREPAID'
+            ? 'Prepaid'
+            : 'COD';
+        const mode: 'COD' | 'Prepaid' = requestedMode;
         const isPrepaidMode = mode === 'Prepaid';
+
+        // Block COD orders if customer mobile is suspended/blocked on server customer ledger
+        const normalizePhone10 = (v: any) => {
+          const d = String(v || '').replace(/\D/g, '');
+          if (d.length === 12 && d.startsWith('91')) return d.slice(2);
+          return d.slice(-10);
+        };
+        const customerMobile10 = normalizePhone10(
+          incoming.accountMobile || incoming.customer?.mobile || incoming.customer?.phone || ''
+        );
+        if (!isPrepaidMode && customerMobile10.length === 10) {
+          const matchedCust = readServerCustomers().find(
+            (c) => normalizePhone10(c?.phone || c?.mobile) === customerMobile10
+          );
+          if (matchedCust?.blockedFromCod === true) {
+            return res.status(403).json({
+              success: false,
+              message:
+                'Cash on Delivery is unavailable for this mobile number due to previous unverified/RTO cancellations. Please pay online via Prepaid.',
+            });
+          }
+        }
+
+        // Compute server-authoritative pricing & validate stock atomically
+        let authoritativeItems = Array.isArray(incoming.items) ? incoming.items : [];
+        let authoritativeSubtotal = Number(incoming.subtotal || incoming.total || 0);
+        let authoritativeDiscount = Number(incoming.discount || 0);
+        let authoritativePrepaidDiscount = Number(incoming.prepaidDiscount || 0);
+        let authoritativeCodFee = Number(incoming.codFeeApplied || 0);
+        let authoritativeGst = Number(incoming.gst || 0);
+        let authoritativeDelivery = Number(incoming.deliveryCharge || 0);
+        let authoritativeTotal = Number(incoming.total || 0);
+        let appliedCouponRecord: any = null;
+        let parcelSpecs: Record<string, any> = {
+          final_package_weight: incoming.final_package_weight,
+          final_package_length: incoming.final_package_length,
+          final_package_width: incoming.final_package_width,
+          final_package_height: incoming.final_package_height,
+        };
+
+        const reservationId = String(incoming.reservationId || req.body?.reservationId || '').trim();
+        const intentId = String(incoming.intentId || req.body?.intentId || '').trim();
+
+        if (!useSyntheticFixture) {
+          const pricing = computeServerOrderPricing({
+            items: incoming.items,
+            couponCode: incoming.couponCode || null,
+            paymentMode: mode,
+            country: incoming.customer?.country || 'India',
+            products: readServerProducts(),
+            coupons: readServerCoupons(),
+            storeSettings: readServerStoreSettings(),
+            reservations: readReservations(),
+            excludeReservationId: reservationId || undefined,
+          });
+          if (!pricing.valid) {
+            return res.status(pricing.statusCode || 400).json({
+              success: false,
+              message: pricing.error || 'Order validation failed.',
+            });
+          }
+          authoritativeItems = pricing.normalizedItems;
+          authoritativeSubtotal = pricing.subtotal;
+          authoritativeDiscount = pricing.discount;
+          authoritativePrepaidDiscount = pricing.prepaidDiscount;
+          authoritativeCodFee = pricing.codFeeApplied;
+          authoritativeGst = pricing.gst;
+          authoritativeDelivery = pricing.deliveryCharge;
+          authoritativeTotal = pricing.total;
+          appliedCouponRecord = pricing.appliedCoupon;
+          parcelSpecs = pricing.parcel;
+        }
+
+        const waPolicy = getEffectiveWhatsAppPolicy();
         const requiresConfirmation = mode === 'COD' ? waPolicy.confirmCodOrders : waPolicy.confirmPrepaidOrders;
         const createdIso = incoming.createdAt || nowIso;
         const createdMs = Number.isFinite(new Date(createdIso).getTime()) ? new Date(createdIso).getTime() : Date.now();
@@ -3478,18 +4112,46 @@ async function startServer() {
           ? incoming.confirmationDeadlineAt || new Date(createdMs + COD_AUTO_CANCEL_MS).toISOString()
           : undefined;
 
-        // Server-Authoritative Payment Verification for Prepaid orders
+        // Server-Authoritative Single-Use Payment Verification for Prepaid orders
         let paymentVerified = false;
         let paymentVerifiedAt: string | undefined = undefined;
         let paymentGateway: 'razorpay' | 'paypal' | 'cod' = isPrepaidMode ? 'razorpay' : 'cod';
         let paymentReferenceId: string | undefined = undefined;
-        let authoritativePaymentStatus = incoming.paymentStatus || 'Pending';
+        let authoritativePaymentStatus = 'Pending';
 
         if (isPrepaidMode) {
           const refCandidate = String(incoming.razorpayPaymentId || incoming.paymentReferenceId || '').trim();
-          const orderRefCandidate = String(incoming.razorpayOrderId || '').trim();
+          const orderRefCandidate = String(incoming.razorpayOrderId || incoming.paypalOrderId || '').trim();
           const verifiedRec = findVerifiedPayment(refCandidate, orderRefCandidate);
           if (verifiedRec) {
+            const claimKey = verifiedRec.referenceId || refCandidate;
+            const claimRes = await claimVerifiedPaymentOnce(claimKey, incoming.id);
+            if (!claimRes.ok) {
+              return res.status(409).json({
+                success: false,
+                message: claimRes.reason || 'Payment reference has already been claimed by another order.',
+              });
+            }
+            // Enforce verified amount matches authoritative total
+            let amountMatches = true;
+            if (!useSyntheticFixture && typeof verifiedRec.amount === 'number' && verifiedRec.amount > 0) {
+              if (verifiedRec.currency === 'INR') {
+                if (Math.abs(verifiedRec.amount - authoritativeTotal) > 1.0) {
+                  amountMatches = false;
+                }
+              } else if (verifiedRec.currency === 'USD') {
+                const expectedUsdApprox = Math.max(1, Math.round((authoritativeTotal / 84) * 100) / 100);
+                if (Math.abs(verifiedRec.amount - expectedUsdApprox) > Math.max(1.5, expectedUsdApprox * 0.08)) {
+                  amountMatches = false;
+                }
+              }
+            }
+            if (!amountMatches) {
+              return res.status(400).json({
+                success: false,
+                message: 'Verified gateway payment amount does not match server order total.',
+              });
+            }
             paymentVerified = true;
             paymentVerifiedAt = verifiedRec.verifiedAt;
             paymentGateway = verifiedRec.gateway;
@@ -3510,6 +4172,59 @@ async function startServer() {
           authoritativePaymentStatus = 'Pending';
         }
 
+        // Deduct product stock atomically & mark any checkout reservation consumed BEFORE persisting order
+        if (!useSyntheticFixture) {
+          const allProducts = readServerProducts();
+          const { updatedProducts, touchedProductIds } = deductOrderStockOnServer(allProducts, authoritativeItems);
+          writeServerProducts(updatedProducts);
+          updatedProductsPayload = updatedProducts;
+          if (isServerFirestoreEnabled()) {
+            updatedProducts
+              .filter((p) => touchedProductIds.includes(String(p.id)))
+              .forEach((p) => void persistProductToFirestore(p));
+          }
+
+          if (reservationId || intentId) {
+            const reservations = readReservations();
+            let touchedRes = false;
+            const nextRes = reservations.map((r) => {
+              if (
+                r &&
+                r.status === 'active' &&
+                ((reservationId && r.id === reservationId) || (intentId && r.intentId === intentId))
+              ) {
+                touchedRes = true;
+                const upd = { ...r, status: 'consumed', consumedOrderId: incoming.id, consumedAt: nowIso };
+                if (isServerFirestoreEnabled()) void persistReservationToFirestore(upd);
+                return upd;
+              }
+              return r;
+            });
+            if (touchedRes) writeReservations(nextRes);
+            if (intentId) {
+              const intents = readCheckoutIntents();
+              if (intents[intentId]) {
+                intents[intentId] = { ...intents[intentId], status: 'consumed', orderId: incoming.id, updatedAt: nowIso };
+                writeCheckoutIntents(intents);
+                if (isServerFirestoreEnabled()) void persistCheckoutIntentToFirestore(intents[intentId]);
+              }
+            }
+          }
+
+          if (appliedCouponRecord) {
+            const allCoupons = readServerCoupons();
+            const cIdx = allCoupons.findIndex((c) => c.id === appliedCouponRecord.id);
+            if (cIdx >= 0) {
+              allCoupons[cIdx] = {
+                ...allCoupons[cIdx],
+                usedCount: Number(allCoupons[cIdx].usedCount || 0) + 1,
+              };
+              writeServerCoupons(allCoupons);
+              if (isServerFirestoreEnabled()) void persistCouponToFirestore(allCoupons[cIdx]);
+            }
+          }
+        }
+
         const initialActivity: any[] = Array.isArray(incoming.activityLog) ? [...incoming.activityLog] : [];
         if (isPrepaidMode && paymentVerified) {
           initialActivity.unshift({
@@ -3526,7 +4241,7 @@ async function startServer() {
             timestamp: nowIso,
             eventType: 'PAYMENT_UNVERIFIED',
             title: 'Payment Verification Pending',
-            description: `Prepaid order placed without verified gateway signature/capture. Will remain in Upcoming and will NOT auto-confirm at 8:00 AM IST until verified.`,
+            description: `Prepaid order placed without verified gateway capture. Will remain in Upcoming and will NOT auto-confirm at 8:00 AM IST until verified.`,
             source: 'system',
           });
         }
@@ -3536,13 +4251,23 @@ async function startServer() {
           eventType: 'ORDER_PLACED',
           title: 'Order Placed',
           description: isPrepaidMode
-            ? `Prepaid order placed (₹${Math.round(Number(incoming.total || 0))}). Placed in Upcoming queue.`
-            : `COD order placed (₹${Math.round(Number(incoming.total || 0))}). 48-hour customer confirmation deadline started.`,
+            ? `Prepaid order placed (₹${Math.round(authoritativeTotal)}). Placed in Upcoming queue.`
+            : `COD order placed (₹${Math.round(authoritativeTotal)}). 48-hour customer confirmation deadline started.`,
           source: 'customer',
         });
 
         savedOrder = {
           ...incoming,
+          items: authoritativeItems,
+          subtotal: authoritativeSubtotal,
+          discount: authoritativeDiscount,
+          prepaidDiscount: authoritativePrepaidDiscount > 0 ? authoritativePrepaidDiscount : undefined,
+          codFeeApplied: authoritativeCodFee > 0 ? authoritativeCodFee : undefined,
+          gst: authoritativeGst,
+          deliveryCharge: authoritativeDelivery,
+          total: authoritativeTotal,
+          ...parcelSpecs,
+          accountMobile: incoming.accountMobile || customerMobile10 || undefined,
           paymentMode: mode,
           paymentStatus: authoritativePaymentStatus,
           paymentVerified,
@@ -3574,6 +4299,30 @@ async function startServer() {
           syncVersion: 1,
         };
         existing.unshift(savedOrder);
+
+        // Upsert customer summary into server customers store
+        if (customerMobile10.length === 10) {
+          const allCusts = readServerCustomers();
+          const cIdx = allCusts.findIndex((c) => normalizePhone10(c?.phone || c?.mobile) === customerMobile10);
+          const nextCustRecord = {
+            ...(cIdx >= 0 ? allCusts[cIdx] : { id: customerMobile10, phone: customerMobile10 }),
+            id: cIdx >= 0 ? allCusts[cIdx].id || customerMobile10 : customerMobile10,
+            phone: customerMobile10,
+            name: incoming.customer?.name || (cIdx >= 0 ? allCusts[cIdx].name : 'Customer'),
+            email: incoming.customer?.email || (cIdx >= 0 ? allCusts[cIdx].email : ''),
+            city: incoming.customer?.city || (cIdx >= 0 ? allCusts[cIdx].city : ''),
+            state: incoming.customer?.state || (cIdx >= 0 ? allCusts[cIdx].state : ''),
+            pincode: incoming.customer?.pincode || (cIdx >= 0 ? allCusts[cIdx].pincode : ''),
+            totalOrders: Number(cIdx >= 0 ? allCusts[cIdx].totalOrders || 0 : 0) + 1,
+            totalSpent: Number(cIdx >= 0 ? allCusts[cIdx].totalSpent || 0 : 0) + Math.round(authoritativeTotal),
+            lastOrderDate: nowIso,
+            updatedAt: nowIso,
+          };
+          if (cIdx >= 0) allCusts[cIdx] = nextCustRecord;
+          else allCusts.unshift(nextCustRecord);
+          writeServerCustomers(allCusts);
+          if (isServerFirestoreEnabled()) void persistCustomerToFirestore(nextCustRecord);
+        }
       }
 
       // DATABASE-FIRST: Persist order to authoritative store (local cache + Firebase Firestore) BEFORE any external WhatsApp API call
@@ -3614,7 +4363,12 @@ async function startServer() {
         if (isServerFirestoreEnabled()) {
           await persistOrderToFirestore(refreshed);
         }
-        return res.json({ success: true, order: refreshed, whatsappAutomation: waResult });
+        return res.json({
+          success: true,
+          order: refreshed,
+          updatedProducts: updatedProductsPayload,
+          whatsappAutomation: waResult,
+        });
       }
 
       // Existing order update transitions (e.g., website customer cancel via TrackOrder.tsx, or manual courier status update)
@@ -3676,7 +4430,7 @@ async function startServer() {
     }
   });
 
-  // Pre-Dispatch Customer Order Modification (Address, Size & Color — Requires OTP-Verified Customer Session or Admin Session)
+  // Pre-Dispatch Customer Order Modification (Address, Size & Color with Atomic Variant Stock Swap)
   app.patch('/api/orders/:id/customer-update', async (req: Request, res: Response) => {
     try {
       const orderId = decodeURIComponent(String(req.params.id || '')).trim();
@@ -3785,7 +4539,9 @@ async function startServer() {
         changes.push(`Updated delivery address (${city}, ${state} - ${pincode})`);
       }
 
-      const nextItems = Array.isArray(target.items) ? target.items.map((it: any) => ({ ...it })) : [];
+      const origItems = Array.isArray(target.items) ? target.items : [];
+      const nextItems = origItems.map((it: any) => ({ ...it }));
+      let variantChanged = false;
       if (Array.isArray(incomingItems) && incomingItems.length > 0) {
         const serverProducts = readServerProducts();
         for (const patch of incomingItems) {
@@ -3796,13 +4552,13 @@ async function startServer() {
           const newColor =
             patch.color !== undefined ? String(patch.color || '').trim().slice(0, 60) : orig.color;
 
-          const sizeChanged = newSize && newSize !== orig.size;
+          const sizeChanged = Boolean(newSize && newSize !== orig.size);
           const colorChanged =
             String(newColor || '').toLowerCase() !== String(orig.color || '').toLowerCase();
 
           if (!sizeChanged && !colorChanged) continue;
+          variantChanged = true;
 
-          // Validate against server product catalog if available & keep price/qty immutable
           const catalogProd = serverProducts.find((p) => p.id === orig.productId);
           let resolvedImage = orig.image;
           if (catalogProd && newColor && Array.isArray(catalogProd.colorOptions)) {
@@ -3838,6 +4594,25 @@ async function startServer() {
         });
       }
 
+      let updatedProductsPayload: any[] | undefined = undefined;
+      if (variantChanged && process.env.ALLOW_LOCAL_TEST_ENDPOINTS !== 'true') {
+        const allProducts = readServerProducts();
+        const swapRes = swapOrderVariantStockOnServer(allProducts, origItems, nextItems);
+        if (!swapRes.ok) {
+          return res.status(409).json({
+            success: false,
+            message: swapRes.error || 'Selected size/color is out of stock.',
+          });
+        }
+        writeServerProducts(swapRes.updatedProducts);
+        updatedProductsPayload = swapRes.updatedProducts;
+        if (isServerFirestoreEnabled()) {
+          swapRes.updatedProducts
+            .filter((p) => swapRes.touchedProductIds.includes(String(p.id)))
+            .forEach((p) => void persistProductToFirestore(p));
+        }
+      }
+
       const nowIso = new Date().toISOString();
       const summary = changes.join(' | ');
       const updatedOrder = {
@@ -3871,6 +4646,7 @@ async function startServer() {
       return res.json({
         success: true,
         order: updatedOrder,
+        updatedProducts: updatedProductsPayload,
         message: `Order ${target.id} updated successfully before dispatch.`,
       });
     } catch (err: any) {
@@ -3901,6 +4677,854 @@ async function startServer() {
       return Boolean(owner && owner === myMobile);
     });
     return res.json({ success: true, mobile: myMobile, orders: myOrders });
+  });
+
+  // Rate-Limited Single Order Lookup (Requires Order ID + Phone/Pincode; masks raw PII without OTP session)
+  const orderLookupRateMap: Record<string, { count: number; resetAt: number }> = {};
+  app.post('/api/customer/orders/lookup', async (req: Request, res: Response) => {
+    const clientIp = getClientIp(req);
+    const distLimit = isServerFirestoreEnabled()
+      ? await checkDistributedRateLimitInFirestore(`lookup:${clientIp}`, 15, 10 * 60 * 1000)
+      : null;
+    const memLimit = checkRateLimit(orderLookupRateMap, clientIp, 15, 10 * 60 * 1000);
+    if ((distLimit && !distLimit.allowed) || !memLimit.allowed) {
+      return res.status(429).json({
+        success: false,
+        message: 'Too many order tracking requests. Please wait a few minutes and try again.',
+      });
+    }
+
+    const { orderId = '', phoneOrPincode = '', verifyMobileOrPin = '' } = req.body || {};
+    const cleanQuery = normalizeWaOrderId(orderId);
+    const verifierRaw = String(phoneOrPincode || verifyMobileOrPin || '').trim();
+    const verifierDigits = verifierRaw.replace(/\D/g, '');
+    if (!cleanQuery) {
+      return res.status(400).json({ success: false, message: 'Order ID or AWB number is required.' });
+    }
+
+    const verifiedAdmin = extractVerifiedAdminFromRequest(req);
+    const verifiedCustomer = extractVerifiedCustomerFromRequest(req);
+
+    const allOrders = readServerOrders();
+    const matched = allOrders.find(
+      (o) =>
+        normalizeWaOrderId(o.id) === cleanQuery ||
+        String(o.awb_number || '').trim().toUpperCase() === String(orderId).trim().toUpperCase() ||
+        String(o.shipmozo?.awb || '').trim().toUpperCase() === String(orderId).trim().toUpperCase()
+    );
+    if (!matched) {
+      return res.status(404).json({ success: false, message: 'Order not found. Please check your Order ID.' });
+    }
+
+    const normalizePhone10 = (v: any) => {
+      const d = String(v || '').replace(/\D/g, '');
+      if (d.length === 12 && d.startsWith('91')) return d.slice(2);
+      return d.slice(-10);
+    };
+    const ownerPhone10 = normalizePhone10(matched.accountMobile || matched.customer?.mobile || matched.customer?.phone || '');
+    const orderPin = String(matched.customer?.pincode || '').replace(/\D/g, '');
+
+    if (verifiedAdmin) {
+      return res.json({ success: true, order: matched, fullAccess: true });
+    }
+    if (verifiedCustomer && ownerPhone10 && normalizePhone10(verifiedCustomer.mobile) === ownerPhone10) {
+      return res.json({ success: true, order: matched, fullAccess: true });
+    }
+
+    // Without OTP session, caller MUST supply exact matching 10-digit phone or 6-digit pincode, and raw PII stays masked
+    const matchesPhone = verifierDigits.length >= 10 && ownerPhone10 && verifierDigits.slice(-10) === ownerPhone10;
+    const matchesPin = verifierDigits.length >= 4 && orderPin && verifierDigits === orderPin;
+    if (!matchesPhone && !matchesPin) {
+      return res.status(403).json({
+        success: false,
+        requiresVerification: true,
+        message: 'Please enter the 10-digit mobile number or 6-digit PIN code used for this order (or sign in via OTP).',
+      });
+    }
+
+    return res.json({
+      success: true,
+      order: maskOrderForUnverifiedLookup(matched),
+      fullAccess: false,
+    });
+  });
+
+  // Customer Order Cancellation Endpoint (OTP-Verified Owner or Admin + Once-Only Atomic Stock Restore)
+  app.post('/api/customer/orders/:id/cancel', async (req: Request, res: Response) => {
+    const orderId = decodeURIComponent(String(req.params.id || '')).trim();
+    const { reason = 'Cancelled by customer from storefront' } = req.body || {};
+    const verifiedAdmin = extractVerifiedAdminFromRequest(req);
+    const verifiedCustomer = extractVerifiedCustomerFromRequest(req);
+    if (!verifiedAdmin && !verifiedCustomer) {
+      return res.status(401).json({
+        success: false,
+        message: 'OTP verification or admin login is required to cancel this order.',
+      });
+    }
+
+    const existing = readServerOrders();
+    const idx = existing.findIndex((o) => String(o.id) === orderId || normalizeWaOrderId(o.id) === normalizeWaOrderId(orderId));
+    if (idx < 0) {
+      return res.status(404).json({ success: false, message: 'Order not found.' });
+    }
+    const target = existing[idx];
+    const normalizePhone10 = (v: any) => {
+      const d = String(v || '').replace(/\D/g, '');
+      if (d.length === 12 && d.startsWith('91')) return d.slice(2);
+      return d.slice(-10);
+    };
+    const ownerPhone = normalizePhone10(target.accountMobile || target.customer?.mobile || target.customer?.phone || '');
+    if (!verifiedAdmin && (!verifiedCustomer || !ownerPhone || normalizePhone10(verifiedCustomer.mobile) !== ownerPhone)) {
+      return res.status(403).json({
+        success: false,
+        message: 'You can only cancel orders placed with your verified mobile number.',
+      });
+    }
+
+    const stLower = String(target.orderStatus || '').toLowerCase();
+    if (stLower.includes('cancel')) {
+      return res.json({ success: true, order: target, message: 'Order is already cancelled.' });
+    }
+    if (target.pickedUpAt || target.deliveredAt || stLower.includes('transit') || stLower.includes('deliver')) {
+      return res.status(409).json({
+        success: false,
+        message: 'Order has already been dispatched/delivered and cannot be cancelled directly.',
+      });
+    }
+
+    const cleanReason = normalizeCancellationReason(String(reason || 'Cancelled by customer'));
+    const nowIso = new Date().toISOString();
+    const cancelledOrder = {
+      ...target,
+      orderStatus: 'Cancelled',
+      cancelledAt: nowIso,
+      cancellationReason: cleanReason,
+      cancellationSource: verifiedAdmin ? 'admin_panel' : 'website_customer',
+      updatedAt: nowIso,
+      syncVersion: Number(target.syncVersion || 0) + 1,
+      activityLog: appendOrderActivity(
+        target,
+        'Order Cancelled',
+        `Cancelled (${cleanReason}).`,
+        verifiedAdmin ? 'admin' : 'customer',
+        'ORDER_CANCELLED'
+      ),
+    };
+    existing[idx] = cancelledOrder;
+    writeServerOrders(existing);
+
+    const restoreResult = restoreOrderStockAtomicallyOnce(cancelledOrder);
+    const refreshed = readServerOrders().find((o) => o.id === cancelledOrder.id) || cancelledOrder;
+    if (isServerFirestoreEnabled()) {
+      await persistOrderToFirestore(refreshed);
+    }
+
+    recordConfirmationAuditLog({
+      orderId: refreshed.id,
+      eventType: 'ORDER_CANCELLED_WEBSITE',
+      previousStatus: String(target.orderStatus || 'Upcoming'),
+      newStatus: 'Cancelled',
+      confirmationMethod: 'System',
+      notes: `Cancelled via API (${cleanReason}). Restored ${restoreResult.restoredUnits} unit(s).`,
+    });
+
+    const waPolicy = getEffectiveWhatsAppPolicy();
+    if (!waPolicy.isLegacyTemplateMode) {
+      await dispatchLifecycleWhatsAppTemplate({
+        order: refreshed,
+        messageType: 'order_cancelled',
+      }).catch(() => {});
+    }
+
+    return res.json({
+      success: true,
+      order: refreshed,
+      restoredUnits: restoreResult.restoredUnits,
+      message: 'Order cancelled and inventory restored.',
+    });
+  });
+
+  // Customer Profile Endpoints (OTP-Verified Customer Session Only)
+  app.get('/api/customer/profile', async (req: Request, res: Response) => {
+    const verifiedCustomer = extractVerifiedCustomerFromRequest(req);
+    if (!verifiedCustomer) {
+      return res.status(401).json({ success: false, message: 'Customer OTP session required.' });
+    }
+    const mobile = verifiedCustomer.mobile;
+    let profile = readServerCustomers().find((c) => String(c.phone || c.id || '').slice(-10) === mobile);
+    if (!profile && isServerFirestoreEnabled()) {
+      profile = await fetchCustomerFromFirestore(mobile);
+    }
+    return res.json({
+      success: true,
+      profile: profile || {
+        id: mobile,
+        phone: mobile,
+        mobileOrEmail: mobile,
+        savedAddresses: [],
+      },
+    });
+  });
+
+  app.put('/api/customer/profile', async (req: Request, res: Response) => {
+    const verifiedCustomer = extractVerifiedCustomerFromRequest(req);
+    if (!verifiedCustomer) {
+      return res.status(401).json({ success: false, message: 'Customer OTP session required.' });
+    }
+    const mobile = verifiedCustomer.mobile;
+    const body = req.body?.profile || req.body || {};
+    const allCusts = readServerCustomers();
+    const idx = allCusts.findIndex((c) => String(c.phone || c.id || '').slice(-10) === mobile);
+    const prev = idx >= 0 ? allCusts[idx] : { id: mobile, phone: mobile };
+    const updated = {
+      ...prev,
+      id: prev.id || mobile,
+      phone: mobile,
+      mobile,
+      mobileOrEmail: mobile,
+      name: typeof body.name === 'string' ? body.name.trim().slice(0, 80) : prev.name || '',
+      email: typeof body.email === 'string' ? body.email.trim().slice(0, 120) : prev.email || '',
+      savedAddresses: Array.isArray(body.savedAddresses) ? body.savedAddresses.slice(0, 10) : prev.savedAddresses || [],
+      address: body.address || prev.address,
+      updatedAt: new Date().toISOString(),
+    };
+    if (idx >= 0) allCusts[idx] = updated;
+    else allCusts.unshift(updated);
+    writeServerCustomers(allCusts);
+    if (isServerFirestoreEnabled()) {
+      await persistCustomerToFirestore(updated);
+    }
+    return res.json({ success: true, profile: updated });
+  });
+
+  // Customer Return Requests (Scoped to OTP-Verified Customer Orders)
+  app.get('/api/customer/returns', (req: Request, res: Response) => {
+    const verifiedCustomer = extractVerifiedCustomerFromRequest(req);
+    if (!verifiedCustomer) {
+      return res.status(401).json({ success: false, message: 'Customer OTP session required.' });
+    }
+    const mobile = verifiedCustomer.mobile;
+    const returns = readServerReturns().filter(
+      (r) => String(r.customerPhone || r.mobile || '').replace(/\D/g, '').slice(-10) === mobile
+    );
+    return res.json({ success: true, returns });
+  });
+
+  app.post('/api/customer/returns', async (req: Request, res: Response) => {
+    const verifiedCustomer = extractVerifiedCustomerFromRequest(req);
+    if (!verifiedCustomer) {
+      return res.status(401).json({ success: false, message: 'Customer OTP session required.' });
+    }
+    const { orderId, productName, productImage, size, quantity = 1, refundAmount, reason, details, type = 'Return', items = [] } = req.body || {};
+    if (!orderId || !reason) {
+      return res.status(400).json({ success: false, message: 'Order ID and return reason are required.' });
+    }
+    const allOrders = readServerOrders();
+    const ordIdx = allOrders.findIndex((o) => String(o.id) === String(orderId));
+    if (ordIdx < 0) {
+      return res.status(404).json({ success: false, message: 'Order not found.' });
+    }
+    const ord = allOrders[ordIdx];
+    const ownerPhone = String(ord.accountMobile || ord.customer?.mobile || ord.customer?.phone || '')
+      .replace(/\D/g, '')
+      .slice(-10);
+    if (ownerPhone !== verifiedCustomer.mobile) {
+      return res.status(403).json({ success: false, message: 'You can only submit returns for your own orders.' });
+    }
+    const nowIso = new Date().toISOString();
+    const firstItem = Array.isArray(ord.items) && ord.items[0] ? ord.items[0] : ({} as any);
+    const cleanReason = String(reason).slice(0, 200);
+    const newReturn = {
+      id: `ret_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      orderId: ord.id,
+      customerName: ord.customer?.name || 'Customer',
+      customerPhone: verifiedCustomer.mobile,
+      customerEmail: ord.customer?.email || '',
+      productName: String(productName || firstItem.name || 'Item').slice(0, 160),
+      productImage: String(productImage || firstItem.image || '').slice(0, 500),
+      size: String(size || firstItem.size || 'Free size').slice(0, 40),
+      quantity: Math.max(1, Number(quantity || firstItem.quantity || 1)),
+      refundAmount: Math.max(0, Number(refundAmount ?? (Number(firstItem.price || 0) * Math.max(1, Number(quantity || 1))))),
+      type: type === 'Exchange' ? 'Exchange' : 'Return',
+      reason: cleanReason,
+      details: String(details || '').slice(0, 500),
+      items: Array.isArray(items) && items.length > 0 ? items : ord.items,
+      status: 'Requested',
+      requestDate: nowIso,
+      createdAt: nowIso,
+      history: [
+        {
+          status: 'Requested',
+          timestamp: nowIso,
+          note: `Customer requested return/exchange: ${cleanReason}`,
+        },
+      ],
+    };
+    const allReturns = readServerReturns();
+    allReturns.unshift(newReturn);
+    writeServerReturns(allReturns);
+    allOrders[ordIdx] = {
+      ...ord,
+      orderStatus: 'Return Requested',
+      updatedAt: nowIso,
+      syncVersion: Number(ord.syncVersion || 0) + 1,
+    };
+    writeServerOrders(allOrders);
+    if (isServerFirestoreEnabled()) {
+      await persistReturnToFirestore(newReturn);
+      await persistOrderToFirestore(allOrders[ordIdx]);
+    }
+    return res.json({ success: true, returnRequest: newReturn, order: allOrders[ordIdx] });
+  });
+
+  // ==========================================
+  // PUBLIC STOREFRONT BOOTSTRAP & ENGAGEMENT APIS
+  // ==========================================
+  app.get('/api/storefront/bootstrap', (_req: Request, res: Response) => {
+    const coupons = readServerCoupons()
+      .filter((c) => c && c.active !== false)
+      .map((c) => ({
+        id: c.id,
+        code: c.code,
+        discountType: c.discountType,
+        discountValue: c.discountValue,
+        minOrderValue: c.minOrderValue,
+        maxDiscount: c.maxDiscount,
+        startDate: c.startDate,
+        expiryDate: c.expiryDate,
+        usageLimit: c.usageLimit,
+        usedCount: c.usedCount || 0,
+        active: Boolean(c.active),
+        description: c.description,
+      }));
+    return res.json({
+      success: true,
+      products: readServerProducts(),
+      categories: readServerCategories(),
+      banners: readServerBanners(),
+      blogs: readServerBlogs(),
+      coupons,
+      settings: sanitizeSettingsForPublicClient(readServerStoreSettings()),
+      systemDeletions: readServerSystemDeletions(),
+    });
+  });
+
+  app.get('/api/settings/public', (_req: Request, res: Response) => {
+    return res.json({
+      success: true,
+      settings: sanitizeSettingsForPublicClient(readServerStoreSettings()),
+    });
+  });
+
+  app.post('/api/coupons/validate', (req: Request, res: Response) => {
+    const { code = '', subtotal = 0 } = req.body || {};
+    const cleanCode = String(code || '').toUpperCase().trim();
+    const numericSubtotal = Math.max(0, Number(subtotal || 0));
+    if (!cleanCode) {
+      return res.status(400).json({ success: false, message: 'Please enter a valid coupon code.' });
+    }
+    const found = readServerCoupons().find((c) => String(c.code || '').toUpperCase().trim() === cleanCode);
+    if (!found || found.active === false) {
+      return res.json({ success: false, message: `Coupon code "${cleanCode}" is invalid or inactive.` });
+    }
+    const nowMs = Date.now();
+    if (found.startDate) {
+      const startMs = Date.parse(found.startDate);
+      if (!isNaN(startMs) && nowMs < startMs) {
+        return res.json({ success: false, message: `Coupon "${cleanCode}" is not active yet.` });
+      }
+    }
+    if (found.expiryDate) {
+      const endDate = new Date(found.expiryDate);
+      endDate.setHours(23, 59, 59, 999);
+      if (!isNaN(endDate.getTime()) && nowMs > endDate.getTime()) {
+        return res.json({ success: false, message: `Coupon "${cleanCode}" has expired.` });
+      }
+    }
+    if (typeof found.usageLimit === 'number' && found.usageLimit > 0 && Number(found.usedCount || 0) >= found.usageLimit) {
+      return res.json({ success: false, message: `Coupon "${cleanCode}" has reached its maximum usage limit.` });
+    }
+    if (numericSubtotal < Number(found.minOrderValue || 0)) {
+      return res.json({
+        success: false,
+        message: `Minimum order of ₹${found.minOrderValue} is required to use "${cleanCode}". Add ₹${Math.max(
+          0,
+          Number(found.minOrderValue) - numericSubtotal
+        )} more.`,
+      });
+    }
+    return res.json({
+      success: true,
+      coupon: found,
+      message: `Coupon "${found.code}" applied successfully!`,
+    });
+  });
+
+  const publicFormRateMap: Record<string, { count: number; resetAt: number }> = {};
+  app.post('/api/inquiries', async (req: Request, res: Response) => {
+    const clientIp = getClientIp(req);
+    const lim = checkRateLimit(publicFormRateMap, `inq:${clientIp}`, 10, 10 * 60 * 1000);
+    if (!lim.allowed) {
+      return res.status(429).json({ success: false, message: 'Too many messages sent. Please try again later.' });
+    }
+    const { name, email, phone, subject, message } = req.body || {};
+    if (!name || !message) {
+      return res.status(400).json({ success: false, message: 'Name and message are required.' });
+    }
+    const entry = {
+      id: `msg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      name: String(name).trim().slice(0, 80),
+      email: String(email || '').trim().slice(0, 120),
+      phone: String(phone || '').trim().slice(0, 20),
+      subject: String(subject || 'Storefront Inquiry').trim().slice(0, 120),
+      message: String(message).trim().slice(0, 2000),
+      status: 'Unread',
+      createdAt: new Date().toISOString(),
+    };
+    const all = readServerInquiries();
+    all.unshift(entry);
+    writeServerInquiries(all);
+    if (isServerFirestoreEnabled()) void persistInquiryToFirestore(entry);
+    return res.json({ success: true, inquiry: entry });
+  });
+
+  app.post('/api/stock-notifications', async (req: Request, res: Response) => {
+    const clientIp = getClientIp(req);
+    const lim = checkRateLimit(publicFormRateMap, `stk:${clientIp}`, 15, 10 * 60 * 1000);
+    if (!lim.allowed) {
+      return res.status(429).json({ success: false, message: 'Too many requests. Please try again later.' });
+    }
+    const { productId, productName, size, color, contact, phone, email } = req.body || {};
+    if (!productId || (!contact && !phone && !email)) {
+      return res.status(400).json({ success: false, message: 'Product and contact details are required.' });
+    }
+    const entry = {
+      id: `notify_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      productId: String(productId).slice(0, 80),
+      productName: String(productName || '').slice(0, 160),
+      size: String(size || '').slice(0, 40),
+      color: String(color || '').slice(0, 40),
+      contact: String(contact || phone || email).slice(0, 120),
+      phone: String(phone || '').slice(0, 20),
+      email: String(email || '').slice(0, 120),
+      notified: false,
+      createdAt: new Date().toISOString(),
+    };
+    const all = readServerStockNotifications();
+    all.unshift(entry);
+    writeServerStockNotifications(all);
+    if (isServerFirestoreEnabled()) void persistStockNotificationToFirestore(entry);
+    return res.json({ success: true, notification: entry });
+  });
+
+  app.post('/api/analytics/event', (req: Request, res: Response) => {
+    const clientIp = getClientIp(req);
+    const lim = checkRateLimit(publicFormRateMap, `ana:${clientIp}`, 120, 60 * 1000);
+    if (!lim.allowed) {
+      return res.status(204).end();
+    }
+    const evt = req.body || {};
+    if (!evt || !evt.eventType) {
+      return res.status(400).json({ success: false });
+    }
+    const safeEvt = {
+      id: String(evt.id || `evt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`).slice(0, 128),
+      eventType: String(evt.eventType).slice(0, 40),
+      fromView: evt.fromView ? String(evt.fromView).slice(0, 100) : null,
+      toView: String(evt.toView || 'home').slice(0, 100),
+      categorySlug: evt.categorySlug ? String(evt.categorySlug).slice(0, 128) : null,
+      categoryName: evt.categoryName ? String(evt.categoryName).slice(0, 200) : null,
+      subcategorySlug: evt.subcategorySlug ? String(evt.subcategorySlug).slice(0, 128) : null,
+      productId: evt.productId ? String(evt.productId).slice(0, 128) : null,
+      productName: evt.productName ? String(evt.productName).slice(0, 300) : null,
+      productPrice: typeof evt.productPrice === 'number' && evt.productPrice >= 0 ? evt.productPrice : null,
+      searchQuery: evt.searchQuery ? String(evt.searchQuery).slice(0, 200) : null,
+      urlPath: String(evt.urlPath || '/').slice(0, 500),
+      timestamp: String(evt.timestamp || new Date().toISOString()).slice(0, 64),
+      sessionId: String(evt.sessionId || 'session').slice(0, 128),
+      referrer: String(evt.referrer || 'direct').slice(0, 500),
+      device: evt.device && typeof evt.device === 'object' ? evt.device : null,
+    };
+    if (safeEvt.productId) {
+      const prods = readServerProducts();
+      const idx = prods.findIndex((p) => p.id === safeEvt.productId);
+      if (idx >= 0) {
+        prods[idx] = { ...prods[idx], views: Number(prods[idx].views || 0) + 1 };
+        writeServerProducts(prods);
+      }
+    }
+    if (isServerFirestoreEnabled()) {
+      void recordAnalyticsEventInFirestore(safeEvt);
+    }
+    return res.json({ success: true });
+  });
+
+  app.post('/api/products/:id/helpful', (req: Request, res: Response) => {
+    const clientIp = getClientIp(req);
+    const lim = checkRateLimit(publicFormRateMap, `help:${clientIp}`, 30, 5 * 60 * 1000);
+    if (!lim.allowed) {
+      return res.status(429).json({ success: false, message: 'Too many requests.' });
+    }
+    const productId = req.params.id;
+    const { reviewId, userKey } = req.body || {};
+    if (!reviewId || !userKey) {
+      return res.status(400).json({ success: false, message: 'reviewId and userKey are required.' });
+    }
+    const prods = readServerProducts();
+    const idx = prods.findIndex((p) => p.id === productId);
+    if (idx < 0) return res.status(404).json({ success: false, message: 'Product not found.' });
+    const reviews = Array.isArray(prods[idx].reviews) ? prods[idx].reviews : [];
+    const nextReviews = reviews.map((rev: any) => {
+      if (rev.id !== reviewId) return rev;
+      const voters = Array.isArray(rev.helpfulVoters) ? rev.helpfulVoters : [];
+      const already = voters.includes(userKey);
+      const nextVoters = already ? voters.filter((v: string) => v !== userKey) : [...voters, userKey];
+      return {
+        ...rev,
+        helpfulCount: Math.max(0, nextVoters.length),
+        helpfulVoters: nextVoters,
+      };
+    });
+    prods[idx] = { ...prods[idx], reviews: nextReviews, updatedAt: new Date().toISOString() };
+    writeServerProducts(prods);
+    if (isServerFirestoreEnabled()) void persistProductToFirestore(prods[idx]);
+    return res.json({ success: true, product: prods[idx] });
+  });
+
+  app.post('/api/products/:id/reviews', (req: Request, res: Response) => {
+    const verifiedCustomer = extractVerifiedCustomerFromRequest(req);
+    const verifiedAdmin = extractVerifiedAdminFromRequest(req);
+    const clientIp = getClientIp(req);
+    const lim = checkRateLimit(publicFormRateMap, `rev:${clientIp}`, 10, 15 * 60 * 1000);
+    if (!lim.allowed) {
+      return res.status(429).json({ success: false, message: 'Too many review submissions.' });
+    }
+    const productId = req.params.id;
+    const { review } = req.body || {};
+    if (!review || !review.comment) {
+      return res.status(400).json({ success: false, message: 'Review content is required.' });
+    }
+    const prods = readServerProducts();
+    const idx = prods.findIndex((p) => p.id === productId);
+    if (idx < 0) return res.status(404).json({ success: false, message: 'Product not found.' });
+
+    const newReview = {
+      id: review.id || `rev_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      userName: String(review.userName || 'Verified Buyer').slice(0, 60),
+      rating: Math.min(5, Math.max(1, Number(review.rating || 5))),
+      comment: String(review.comment || '').slice(0, 1200),
+      size: review.size ? String(review.size).slice(0, 30) : undefined,
+      color: review.color ? String(review.color).slice(0, 40) : undefined,
+      images: Array.isArray(review.images) ? review.images.slice(0, 5) : [],
+      verifiedBuyer: Boolean(verifiedCustomer || verifiedAdmin || review.verifiedBuyer),
+      date: review.date || new Date().toLocaleDateString('en-IN'),
+      createdAt: new Date().toISOString(),
+      helpfulCount: 0,
+      helpfulVoters: [],
+    };
+    const nextReviews = [newReview, ...(Array.isArray(prods[idx].reviews) ? prods[idx].reviews : [])];
+    const avgRating =
+      nextReviews.length > 0
+        ? Math.round((nextReviews.reduce((s: number, r: any) => s + Number(r.rating || 5), 0) / nextReviews.length) * 10) /
+          10
+        : prods[idx].rating;
+    prods[idx] = {
+      ...prods[idx],
+      reviews: nextReviews,
+      rating: avgRating,
+      reviewsCount: nextReviews.length,
+      updatedAt: new Date().toISOString(),
+    };
+    writeServerProducts(prods);
+    if (isServerFirestoreEnabled()) void persistProductToFirestore(prods[idx]);
+    return res.json({ success: true, product: prods[idx], review: newReview });
+  });
+
+  // ==========================================
+  // ADMIN / STAFF AUTHENTICATED CRUD APIS
+  // ==========================================
+  app.put('/api/admin/settings', requireSuperAdmin, async (req: Request, res: Response) => {
+    try {
+      const incoming = req.body?.settings || req.body || {};
+      const merged = { ...readServerStoreSettings(), ...incoming };
+      writeServerStoreSettings(merged);
+      const publicCopy = sanitizeSettingsForPublicClient(merged);
+      if (isServerFirestoreEnabled()) {
+        await persistPublicStoreSettingsToFirestore(publicCopy);
+      }
+      return res.json({ success: true, settings: publicCopy });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, message: err?.message || 'Failed updating settings.' });
+    }
+  });
+
+  app.post('/api/categories', requireStaffOrAdmin, (req: Request, res: Response) => {
+    const raw = req.body?.category || req.body || {};
+    if (!raw.name) return res.status(400).json({ success: false, message: 'Category name required.' });
+    const cats = readServerCategories();
+    const item = { ...raw, id: raw.id || `cat_${Date.now()}` };
+    const idx = cats.findIndex((c) => c.id === item.id);
+    if (idx >= 0) cats[idx] = { ...cats[idx], ...item };
+    else cats.push(item);
+    writeServerCategories(cats);
+    if (isServerFirestoreEnabled()) void persistCategoryToFirestore(item);
+    return res.json({ success: true, category: item, categories: cats });
+  });
+
+  app.put('/api/categories/:id', requireStaffOrAdmin, (req: Request, res: Response) => {
+    const id = req.params.id;
+    const raw = req.body?.category || req.body || {};
+    const cats = readServerCategories();
+    const idx = cats.findIndex((c) => c.id === id);
+    const updated = idx >= 0 ? { ...cats[idx], ...raw, id } : { ...raw, id };
+    if (idx >= 0) cats[idx] = updated;
+    else cats.push(updated);
+    writeServerCategories(cats);
+    if (isServerFirestoreEnabled()) void persistCategoryToFirestore(updated);
+    return res.json({ success: true, category: updated, categories: cats });
+  });
+
+  app.post('/api/categories/reorder', requireStaffOrAdmin, (req: Request, res: Response) => {
+    const list = Array.isArray(req.body?.categories) ? req.body.categories : null;
+    if (!list) return res.status(400).json({ success: false, message: 'Categories array required.' });
+    writeServerCategories(list);
+    if (isServerFirestoreEnabled()) {
+      list.forEach((c: any) => void persistCategoryToFirestore(c));
+    }
+    return res.json({ success: true, categories: list });
+  });
+
+  app.delete('/api/categories/:id', requireSuperAdmin, (req: Request, res: Response) => {
+    const id = req.params.id;
+    const cats = readServerCategories().filter((c) => c.id !== id);
+    writeServerCategories(cats);
+    const del = readServerSystemDeletions();
+    writeServerSystemDeletions({
+      ...del,
+      deletedCategoryIds: Array.from(new Set([...(del.deletedCategoryIds || []), id])),
+    });
+    if (isServerFirestoreEnabled()) {
+      void deleteCategoryFromFirestore(id);
+      void persistSystemDeletionsToFirestore('deletedCategoryIds', id);
+    }
+    return res.json({ success: true, deletedId: id, categories: cats });
+  });
+
+  app.post('/api/banners', requireStaffOrAdmin, (req: Request, res: Response) => {
+    const raw = req.body?.banner || req.body || {};
+    const banners = readServerBanners();
+    const item = { ...raw, id: raw.id || `ban_${Date.now()}` };
+    const idx = banners.findIndex((b) => b.id === item.id);
+    if (idx >= 0) banners[idx] = { ...banners[idx], ...item };
+    else banners.unshift(item);
+    writeServerBanners(banners);
+    if (isServerFirestoreEnabled()) void persistBannerToFirestore(item);
+    return res.json({ success: true, banner: item, banners });
+  });
+
+  app.put('/api/banners/:id', requireStaffOrAdmin, (req: Request, res: Response) => {
+    const id = req.params.id;
+    const raw = req.body?.banner || req.body || {};
+    const banners = readServerBanners();
+    const idx = banners.findIndex((b) => b.id === id);
+    const updated = idx >= 0 ? { ...banners[idx], ...raw, id } : { ...raw, id };
+    if (idx >= 0) banners[idx] = updated;
+    else banners.unshift(updated);
+    writeServerBanners(banners);
+    if (isServerFirestoreEnabled()) void persistBannerToFirestore(updated);
+    return res.json({ success: true, banner: updated, banners });
+  });
+
+  app.delete('/api/banners/:id', requireSuperAdmin, (req: Request, res: Response) => {
+    const id = req.params.id;
+    const banners = readServerBanners().filter((b) => b.id !== id);
+    writeServerBanners(banners);
+    const del = readServerSystemDeletions();
+    writeServerSystemDeletions({
+      ...del,
+      deletedBannerIds: Array.from(new Set([...(del.deletedBannerIds || []), id])),
+    });
+    if (isServerFirestoreEnabled()) {
+      void deleteBannerFromFirestore(id);
+      void persistSystemDeletionsToFirestore('deletedBannerIds', id);
+    }
+    return res.json({ success: true, deletedId: id, banners });
+  });
+
+  app.post('/api/blogs', requireStaffOrAdmin, (req: Request, res: Response) => {
+    const raw = req.body?.blog || req.body || {};
+    const blogs = readServerBlogs();
+    const item = { ...raw, id: raw.id || `blog_${Date.now()}` };
+    const idx = blogs.findIndex((b) => b.id === item.id);
+    if (idx >= 0) blogs[idx] = { ...blogs[idx], ...item };
+    else blogs.unshift(item);
+    writeServerBlogs(blogs);
+    if (isServerFirestoreEnabled()) void persistBlogToFirestore(item);
+    return res.json({ success: true, blog: item, blogs });
+  });
+
+  app.put('/api/blogs/:id', requireStaffOrAdmin, (req: Request, res: Response) => {
+    const id = req.params.id;
+    const raw = req.body?.blog || req.body || {};
+    const blogs = readServerBlogs();
+    const idx = blogs.findIndex((b) => b.id === id);
+    const updated = idx >= 0 ? { ...blogs[idx], ...raw, id } : { ...raw, id };
+    if (idx >= 0) blogs[idx] = updated;
+    else blogs.unshift(updated);
+    writeServerBlogs(blogs);
+    if (isServerFirestoreEnabled()) void persistBlogToFirestore(updated);
+    return res.json({ success: true, blog: updated, blogs });
+  });
+
+  app.delete('/api/blogs/:id', requireSuperAdmin, (req: Request, res: Response) => {
+    const id = req.params.id;
+    const blogs = readServerBlogs().filter((b) => b.id !== id);
+    writeServerBlogs(blogs);
+    const del = readServerSystemDeletions();
+    writeServerSystemDeletions({
+      ...del,
+      deletedBlogIds: Array.from(new Set([...(del.deletedBlogIds || []), id])),
+    });
+    if (isServerFirestoreEnabled()) {
+      void deleteBlogFromFirestore(id);
+      void persistSystemDeletionsToFirestore('deletedBlogIds', id);
+    }
+    return res.json({ success: true, deletedId: id, blogs });
+  });
+
+  app.get('/api/coupons', requireStaffOrAdmin, (_req: Request, res: Response) => {
+    return res.json({ success: true, coupons: readServerCoupons() });
+  });
+
+  app.post('/api/coupons', requireStaffOrAdmin, (req: Request, res: Response) => {
+    const raw = req.body?.coupon || req.body || {};
+    if (!raw.code) return res.status(400).json({ success: false, message: 'Coupon code is required.' });
+    const coupons = readServerCoupons();
+    const item = {
+      ...raw,
+      id: raw.id || `coup_${Date.now()}`,
+      code: String(raw.code).toUpperCase().trim(),
+      usedCount: Number(raw.usedCount || 0),
+    };
+    const idx = coupons.findIndex((c) => c.id === item.id);
+    if (idx >= 0) coupons[idx] = { ...coupons[idx], ...item };
+    else coupons.unshift(item);
+    writeServerCoupons(coupons);
+    if (isServerFirestoreEnabled()) void persistCouponToFirestore(item);
+    return res.json({ success: true, coupon: item, coupons });
+  });
+
+  app.put('/api/coupons/:id', requireStaffOrAdmin, (req: Request, res: Response) => {
+    const id = req.params.id;
+    const raw = req.body?.coupon || req.body || {};
+    const coupons = readServerCoupons();
+    const idx = coupons.findIndex((c) => c.id === id);
+    const updated = idx >= 0 ? { ...coupons[idx], ...raw, id } : { ...raw, id };
+    if (idx >= 0) coupons[idx] = updated;
+    else coupons.unshift(updated);
+    writeServerCoupons(coupons);
+    if (isServerFirestoreEnabled()) void persistCouponToFirestore(updated);
+    return res.json({ success: true, coupon: updated, coupons });
+  });
+
+  app.delete('/api/coupons/:id', requireSuperAdmin, (req: Request, res: Response) => {
+    const id = req.params.id;
+    const coupons = readServerCoupons().filter((c) => c.id !== id);
+    writeServerCoupons(coupons);
+    const del = readServerSystemDeletions();
+    writeServerSystemDeletions({
+      ...del,
+      deletedCouponIds: Array.from(new Set([...(del.deletedCouponIds || []), id])),
+    });
+    if (isServerFirestoreEnabled()) {
+      void deleteCouponFromFirestore(id);
+      void persistSystemDeletionsToFirestore('deletedCouponIds', id);
+    }
+    return res.json({ success: true, deletedId: id, coupons });
+  });
+
+  app.get('/api/admin/returns', requireStaffOrAdmin, (_req: Request, res: Response) => {
+    return res.json({ success: true, returns: readServerReturns() });
+  });
+
+  app.patch('/api/admin/returns/:id', requireStaffOrAdmin, (req: Request, res: Response) => {
+    const id = req.params.id;
+    const patch = req.body || {};
+    const returns = readServerReturns();
+    const idx = returns.findIndex((r) => r.id === id);
+    if (idx < 0) return res.status(404).json({ success: false, message: 'Return request not found.' });
+    returns[idx] = { ...returns[idx], ...patch, updatedAt: new Date().toISOString() };
+    writeServerReturns(returns);
+    if (isServerFirestoreEnabled()) void persistReturnToFirestore(returns[idx]);
+    return res.json({ success: true, returnRequest: returns[idx], returns });
+  });
+
+  app.get('/api/admin/inquiries', requireStaffOrAdmin, (_req: Request, res: Response) => {
+    return res.json({ success: true, inquiries: readServerInquiries() });
+  });
+
+  app.patch('/api/admin/inquiries/:id', requireStaffOrAdmin, (req: Request, res: Response) => {
+    const id = req.params.id;
+    const patch = req.body || {};
+    const list = readServerInquiries();
+    const idx = list.findIndex((m) => m.id === id);
+    if (idx < 0) return res.status(404).json({ success: false, message: 'Inquiry not found.' });
+    list[idx] = { ...list[idx], ...patch, updatedAt: new Date().toISOString() };
+    writeServerInquiries(list);
+    if (isServerFirestoreEnabled()) void persistInquiryToFirestore(list[idx]);
+    return res.json({ success: true, inquiry: list[idx], inquiries: list });
+  });
+
+  app.get('/api/admin/stock-notifications', requireStaffOrAdmin, (_req: Request, res: Response) => {
+    return res.json({ success: true, notifications: readServerStockNotifications() });
+  });
+
+  app.get('/api/admin/customers', requireStaffOrAdmin, (_req: Request, res: Response) => {
+    return res.json({ success: true, customers: readServerCustomers() });
+  });
+
+  app.patch('/api/admin/customers/:id', requireStaffOrAdmin, (req: Request, res: Response) => {
+    const id = req.params.id;
+    const patch = req.body || {};
+    const list = readServerCustomers();
+    const idx = list.findIndex((c) => String(c.id) === id || String(c.phone) === id);
+    const updated =
+      idx >= 0
+        ? { ...list[idx], ...patch, updatedAt: new Date().toISOString() }
+        : { id, phone: id, ...patch, updatedAt: new Date().toISOString() };
+    if (idx >= 0) list[idx] = updated;
+    else list.unshift(updated);
+    writeServerCustomers(list);
+    if (isServerFirestoreEnabled()) void persistCustomerToFirestore(updated);
+    return res.json({ success: true, customer: updated });
+  });
+
+  app.get('/api/admin/audit-logs', requireStaffOrAdmin, (_req: Request, res: Response) => {
+    return res.json({ success: true, auditLogs: readServerAuditLogs() });
+  });
+
+  app.post('/api/admin/audit-logs', requireStaffOrAdmin, (req: Request, res: Response) => {
+    const adminUser = (req as any).adminUser;
+    const body = req.body || {};
+    const entry = {
+      id: body.id || `aud_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      adminId: adminUser?.uid || body.adminId || 'admin',
+      adminName: adminUser?.name || body.adminName || 'Admin',
+      role: adminUser?.role || body.role || 'Admin',
+      action: String(body.action || 'Action').slice(0, 200),
+      entity: String(body.entity || 'Settings').slice(0, 40),
+      entityId: String(body.entityId || 'global').slice(0, 120),
+      oldValue: body.oldValue ? String(body.oldValue).slice(0, 500) : '',
+      newValue: body.newValue ? String(body.newValue).slice(0, 500) : '',
+      metadata: body.metadata && typeof body.metadata === 'object' ? body.metadata : {},
+      timestamp: body.timestamp || new Date().toISOString(),
+      createdAt: body.createdAt || new Date().toISOString(),
+    };
+    const all = readServerAuditLogs();
+    all.unshift(entry);
+    writeServerAuditLogs(all);
+    if (isServerFirestoreEnabled()) void persistAuditLogToFirestore(entry);
+    return res.json({ success: true, auditLog: entry });
   });
 
   // (requireStaffOrAdmin hoisted near top of server initialization)
@@ -3992,13 +5616,56 @@ async function startServer() {
     });
   });
 
-  // 2. Create Razorpay Order (Strict — Never Simulate)
+  // 2. Create Razorpay Order (Strict — Server-Authoritative Pricing + 15-Min Stock Reservation)
   app.post('/api/payment/razorpay/create-order', async (req: Request, res: Response) => {
-    const { amount, receipt, notes, keyIdOverride, keySecretOverride } = req.body || {};
-    const { keyId, keySecret } = getEffectiveRazorpayCreds(keyIdOverride, keySecretOverride);
+    const {
+      amount,
+      receipt,
+      notes,
+      items,
+      couponCode,
+      country = 'India',
+      intentId: bodyIntentId,
+    } = req.body || {};
+    const { keyId, keySecret } = getEffectiveRazorpayCreds();
 
-    const numericAmount = Number(amount);
-    if (!numericAmount || numericAmount <= 0) {
+    let resolvedAmountInr = 0;
+    let resolvedIntentId = String(bodyIntentId || '').trim();
+    let resolvedReservationId = '';
+
+    if (resolvedIntentId) {
+      const intents = readCheckoutIntents();
+      const existingIntent = intents[resolvedIntentId];
+      if (!existingIntent || existingIntent.status !== 'open' || Number(existingIntent.expiresAtMs || 0) <= Date.now()) {
+        return res.status(400).json({ success: false, message: 'Checkout reservation expired. Please retry checkout.' });
+      }
+      resolvedAmountInr = Number(existingIntent.pricing?.total || 0);
+      resolvedReservationId = String(existingIntent.reservationId || '');
+    } else if (Array.isArray(items) && items.length > 0) {
+      const verifiedCustomer = extractVerifiedCustomerFromRequest(req);
+      const created = createCheckoutIntentAndReservation({
+        items,
+        couponCode,
+        paymentMode: 'Prepaid',
+        country,
+        customerMobile: verifiedCustomer?.mobile || '',
+      });
+      if (!created.ok) {
+        return res.status(created.statusCode).json({ success: false, message: created.error });
+      }
+      resolvedAmountInr = Number(created.intent.pricing.total || 0);
+      resolvedIntentId = created.intent.intentId;
+      resolvedReservationId = created.reservation.id;
+    } else if (process.env.ALLOW_LOCAL_TEST_ENDPOINTS === 'true' && Number(amount) > 0) {
+      resolvedAmountInr = Number(amount);
+    } else {
+      return res.status(400).json({
+        success: false,
+        message: 'Cart items or an active checkout intent are required to create a Razorpay order.',
+      });
+    }
+
+    if (!resolvedAmountInr || resolvedAmountInr <= 0) {
       return res.status(400).json({ success: false, message: 'Invalid order amount.' });
     }
 
@@ -4011,11 +5678,15 @@ async function startServer() {
       });
     }
 
-    const amountInPaise = Math.round(numericAmount * 100);
+    const amountInPaise = Math.round(resolvedAmountInr * 100);
+    const rzpApiBase =
+      process.env.ALLOW_LOCAL_TEST_ENDPOINTS === 'true' && process.env.RAZORPAY_TEST_API_BASE
+        ? process.env.RAZORPAY_TEST_API_BASE.replace(/\/+$/, '')
+        : 'https://api.razorpay.com';
 
     try {
       const authHeader = 'Basic ' + Buffer.from(`${keyId}:${keySecret}`).toString('base64');
-      const rzpRes = await fetch('https://api.razorpay.com/v1/orders', {
+      const rzpRes = await fetch(`${rzpApiBase}/v1/orders`, {
         method: 'POST',
         headers: {
           Authorization: authHeader,
@@ -4025,7 +5696,12 @@ async function startServer() {
           amount: amountInPaise,
           currency: 'INR',
           receipt: receipt || `rcpt_${Date.now()}`,
-          notes: notes || { store: 'REDMODE' },
+          notes: {
+            ...(notes && typeof notes === 'object' ? notes : {}),
+            store: 'REDMODE',
+            ...(resolvedIntentId ? { intentId: resolvedIntentId } : {}),
+            ...(resolvedReservationId ? { reservationId: resolvedReservationId } : {}),
+          },
         }),
       });
 
@@ -4035,16 +5711,31 @@ async function startServer() {
         return res.status(rzpRes.status || 400).json({
           success: false,
           message: rzpData?.error?.description || 'Razorpay order creation failed.',
-          error: rzpData,
         });
+      }
+
+      if (resolvedIntentId) {
+        const intents = readCheckoutIntents();
+        if (intents[resolvedIntentId]) {
+          intents[resolvedIntentId] = {
+            ...intents[resolvedIntentId],
+            razorpayOrderId: String(rzpData.id),
+            updatedAt: new Date().toISOString(),
+          };
+          writeCheckoutIntents(intents);
+          if (isServerFirestoreEnabled()) void persistCheckoutIntentToFirestore(intents[resolvedIntentId]);
+        }
       }
 
       return res.json({
         success: true,
         orderId: rzpData.id,
         amount: rzpData.amount,
+        amountInr: resolvedAmountInr,
         currency: rzpData.currency,
         keyId,
+        intentId: resolvedIntentId || undefined,
+        reservationId: resolvedReservationId || undefined,
         live: !keyId.startsWith('rzp_test'),
       });
     } catch (err: any) {
@@ -4055,17 +5746,16 @@ async function startServer() {
     }
   });
 
-  // 3. Verify Razorpay Payment Signature & Amount (Strict — Never Simulate)
+  // 3. Verify Razorpay Payment Signature, Gateway Capture Status & Amount (Strict — Captured Only)
   app.post('/api/payment/razorpay/verify', async (req: Request, res: Response) => {
     const {
       razorpay_order_id,
       razorpay_payment_id,
       razorpay_signature,
       expectedAmountInr,
-      keyIdOverride,
-      keySecretOverride,
+      intentId,
     } = req.body || {};
-    const { keyId, keySecret } = getEffectiveRazorpayCreds(keyIdOverride, keySecretOverride);
+    const { keyId, keySecret } = getEffectiveRazorpayCreds();
 
     if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
       return res.status(400).json({
@@ -4075,11 +5765,11 @@ async function startServer() {
       });
     }
 
-    if (String(razorpay_order_id).startsWith('order_sim_') || !keySecret) {
+    if (String(razorpay_order_id).startsWith('order_sim_') || !keyId || !keySecret) {
       return res.status(400).json({
         success: false,
         verified: false,
-        message: 'Simulated payments are disabled in production.',
+        message: 'Simulated payments are disabled or gateway credentials missing.',
       });
     }
 
@@ -4100,38 +5790,97 @@ async function startServer() {
         });
       }
 
-      if (keyId && expectedAmountInr && Number(expectedAmountInr) > 0) {
-        const authHeader = 'Basic ' + Buffer.from(`${keyId}:${keySecret}`).toString('base64');
-        const orderCheckRes = await fetch(
-          `https://api.razorpay.com/v1/orders/${encodeURIComponent(razorpay_order_id)}`,
-          { headers: { Authorization: authHeader } }
-        );
-        if (orderCheckRes.ok) {
-          const orderCheckData: any = await orderCheckRes.json().catch(() => ({}));
-          const expectedPaise = Math.round(Number(expectedAmountInr) * 100);
-          if (orderCheckData.amount && Number(orderCheckData.amount) !== expectedPaise) {
-            return res.status(400).json({
-              success: false,
-              verified: false,
-              message: 'Payment amount mismatch detected.',
-            });
-          }
-          if (orderCheckData.currency && orderCheckData.currency !== 'INR') {
-            return res.status(400).json({
-              success: false,
-              verified: false,
-              message: 'Payment currency mismatch detected.',
-            });
-          }
-        }
+      const rzpApiBase =
+        process.env.ALLOW_LOCAL_TEST_ENDPOINTS === 'true' && process.env.RAZORPAY_TEST_API_BASE
+          ? process.env.RAZORPAY_TEST_API_BASE.replace(/\/+$/, '')
+          : 'https://api.razorpay.com';
+
+      const authHeader = 'Basic ' + Buffer.from(`${keyId}:${keySecret}`).toString('base64');
+      const [paymentCheckRes, orderCheckRes] = await Promise.all([
+        fetch(`${rzpApiBase}/v1/payments/${encodeURIComponent(String(razorpay_payment_id))}`, {
+          headers: { Authorization: authHeader },
+        }),
+        fetch(`${rzpApiBase}/v1/orders/${encodeURIComponent(String(razorpay_order_id))}`, {
+          headers: { Authorization: authHeader },
+        }),
+      ]);
+
+      if (!paymentCheckRes.ok || !orderCheckRes.ok) {
+        return res.status(400).json({
+          success: false,
+          verified: false,
+          message: 'Unable to verify captured payment status directly with Razorpay.',
+        });
       }
 
+      const paymentData: any = await paymentCheckRes.json().catch(() => ({}));
+      const orderCheckData: any = await orderCheckRes.json().catch(() => ({}));
+
+      if (String(paymentData.status || '').toLowerCase() !== 'captured') {
+        return res.status(400).json({
+          success: false,
+          verified: false,
+          message:
+            String(paymentData.status || '').toLowerCase() === 'authorized'
+              ? 'Payment is only authorized and not captured yet. Fulfillment requires a captured payment.'
+              : `Payment status "${paymentData.status || 'unknown'}" is not captured.`,
+        });
+      }
+
+      if (String(paymentData.order_id || '') !== String(razorpay_order_id)) {
+        return res.status(400).json({
+          success: false,
+          verified: false,
+          message: 'Payment order ID does not match the verified Razorpay payment.',
+        });
+      }
+
+      if (String(paymentData.currency || '').toUpperCase() !== 'INR' || String(orderCheckData.currency || 'INR').toUpperCase() !== 'INR') {
+        return res.status(400).json({
+          success: false,
+          verified: false,
+          message: 'Payment currency mismatch detected.',
+        });
+      }
+
+      let authorExpectedPaise: number | null = null;
+      if (intentId) {
+        const intent = readCheckoutIntents()[String(intentId)];
+        if (!intent) {
+          return res.status(400).json({ success: false, verified: false, message: 'Checkout intent not found.' });
+        }
+        if (intent.razorpayOrderId && intent.razorpayOrderId !== String(razorpay_order_id)) {
+          return res.status(400).json({ success: false, verified: false, message: 'Razorpay order does not match checkout intent.' });
+        }
+        authorExpectedPaise = Math.round(Number(intent.pricing?.total || 0) * 100);
+      } else if (expectedAmountInr && Number(expectedAmountInr) > 0) {
+        authorExpectedPaise = Math.round(Number(expectedAmountInr) * 100);
+      }
+
+      const paidPaise = Number(paymentData.amount || 0);
+      const orderPaise = Number(orderCheckData.amount || 0);
+      if (paidPaise <= 0 || (orderPaise > 0 && paidPaise !== orderPaise)) {
+        return res.status(400).json({
+          success: false,
+          verified: false,
+          message: 'Captured payment amount does not match gateway order amount.',
+        });
+      }
+      if (authorExpectedPaise && paidPaise !== authorExpectedPaise) {
+        return res.status(400).json({
+          success: false,
+          verified: false,
+          message: 'Payment amount mismatch detected against checkout total.',
+        });
+      }
+
+      const verifiedAmountInr = Number((paidPaise / 100).toFixed(2));
       const verifiedAt = new Date().toISOString();
       recordVerifiedPayment({
         referenceId: String(razorpay_payment_id),
         gateway: 'razorpay',
         gatewayOrderId: String(razorpay_order_id),
-        amount: expectedAmountInr ? Number(expectedAmountInr) : undefined,
+        amount: verifiedAmountInr,
         currency: 'INR',
         verifiedAt,
       });
@@ -4159,7 +5908,7 @@ async function startServer() {
           activityLog: appendOrderActivity(
             prev,
             'Payment Verified (Razorpay)',
-            `Server verified Razorpay payment (${razorpay_payment_id}). Scheduled for daily 8:00 AM IST batch confirmation (${scheduled8Am}).`,
+            `Server verified captured Razorpay payment (${razorpay_payment_id}, ₹${verifiedAmountInr}). Scheduled for daily 8:00 AM IST batch confirmation (${scheduled8Am}).`,
             'system',
             'PAYMENT_VERIFIED'
           ),
@@ -4177,8 +5926,9 @@ async function startServer() {
         verified: true,
         paymentId: razorpay_payment_id,
         orderId: razorpay_order_id,
+        amount: verifiedAmountInr,
         verifiedAt,
-        message: 'Payment verified successfully! Order is confirmed.',
+        message: 'Payment captured and verified successfully! Order is confirmed.',
       });
     } catch (err: any) {
       return res.status(500).json({
@@ -4189,10 +5939,10 @@ async function startServer() {
     }
   });
 
-  // 3b. Razorpay Webhook Verification
+  // 3b. Razorpay Webhook Verification (Raw Body HMAC + Timing-Safe Comparison)
   app.post('/api/payment/razorpay/webhook', (req: Request, res: Response) => {
     const webhookSecret = (process.env.RAZORPAY_WEBHOOK_SECRET || '').trim();
-    const signature = req.headers['x-razorpay-signature'] as string;
+    const signature = String(req.headers['x-razorpay-signature'] || '').trim();
     const eventName = req.body?.event || 'razorpay.event';
     const orderRef = req.body?.payload?.payment?.entity?.order_id || req.body?.payload?.payment?.entity?.id || '';
     if (!webhookSecret || !signature) {
@@ -4201,20 +5951,22 @@ async function startServer() {
         endpoint: '/api/payment/razorpay/webhook',
         eventType: eventName,
         referenceId: orderRef,
-        httpStatus: 400,
+        httpStatus: 401,
         verified: false,
         summary: 'Missing Razorpay webhook secret or signature header.',
         headersSummary: sanitizeWebhookHeaders(req.headers),
         payload: req.body || {},
       });
-      return res.status(400).json({
+      return res.status(401).json({
         success: false,
         message: 'Missing Razorpay webhook secret or signature header.',
       });
     }
-    const rawPayload = JSON.stringify(req.body || {});
-    const expectedSig = crypto.createHmac('sha256', webhookSecret).update(rawPayload).digest('hex');
-    if (expectedSig !== signature) {
+    const rawBuf: Buffer = Buffer.isBuffer((req as any).rawBody)
+      ? (req as any).rawBody
+      : Buffer.from(JSON.stringify(req.body || {}), 'utf-8');
+    const expectedSig = crypto.createHmac('sha256', webhookSecret).update(rawBuf).digest('hex');
+    if (!timingSafeStringEqual(expectedSig, signature)) {
       recordWebhookLog({
         source: 'Razorpay',
         endpoint: '/api/payment/razorpay/webhook',
@@ -4250,7 +6002,6 @@ async function startServer() {
         currency: rzPayEntity.currency || 'INR',
         verifiedAt,
       });
-      // Reconcile any existing Upcoming Prepaid order waiting for webhook verification
       const matchingOrd = readServerOrders().find(
         (o) =>
           (o.razorpayPaymentId && o.razorpayPaymentId === rzPayEntity.id) ||
@@ -4293,27 +6044,72 @@ async function startServer() {
     });
   });
 
-  // 3c. PayPal & Universal Payment Webhook Listener (/api/payment/webhook & /api/payment/paypal/webhook)
+  // 3c. PayPal & Universal Payment Webhook Listener (Fail-Closed Cryptographic Verification)
   const handlePaypalOrUniversalPaymentWebhook = async (req: Request, res: Response) => {
     const body = req.body || {};
     const endpointPath = req.path || '/api/payment/webhook';
 
-    // Route Razorpay-formatted events cleanly if pointed at universal URL
-    if (body?.payload?.payment?.entity && (req.headers['x-razorpay-signature'] || String(body.event || '').startsWith('payment.'))) {
+    // Route Razorpay-formatted events with strict HMAC check
+    if (body?.payload?.payment?.entity || req.headers['x-razorpay-signature'] || String(body.event || '').startsWith('payment.')) {
+      const webhookSecret = (process.env.RAZORPAY_WEBHOOK_SECRET || '').trim();
+      const signature = String(req.headers['x-razorpay-signature'] || '').trim();
       const eventName = String(body.event || 'payment.event');
-      const refId = String(body.payload.payment.entity.order_id || body.payload.payment.entity.id || '');
+      const rzPayEntity = body?.payload?.payment?.entity;
+      const refId = String(rzPayEntity?.order_id || rzPayEntity?.id || '');
+      if (!webhookSecret || !signature) {
+        recordWebhookLog({
+          source: 'Razorpay',
+          endpoint: endpointPath,
+          eventType: eventName,
+          referenceId: refId,
+          httpStatus: 401,
+          verified: false,
+          summary: 'Rejected Razorpay webhook: missing secret or signature.',
+          headersSummary: sanitizeWebhookHeaders(req.headers),
+          payload: body,
+        });
+        return res.status(401).json({ success: false, message: 'Invalid or missing Razorpay webhook signature.' });
+      }
+      const rawBuf: Buffer = Buffer.isBuffer((req as any).rawBody)
+        ? (req as any).rawBody
+        : Buffer.from(JSON.stringify(body || {}), 'utf-8');
+      const expectedSig = crypto.createHmac('sha256', webhookSecret).update(rawBuf).digest('hex');
+      if (!timingSafeStringEqual(expectedSig, signature)) {
+        recordWebhookLog({
+          source: 'Razorpay',
+          endpoint: endpointPath,
+          eventType: eventName,
+          referenceId: refId,
+          httpStatus: 401,
+          verified: false,
+          summary: 'Rejected Razorpay webhook: signature mismatch.',
+          headersSummary: sanitizeWebhookHeaders(req.headers),
+          payload: body,
+        });
+        return res.status(401).json({ success: false, message: 'Invalid Razorpay webhook signature.' });
+      }
+      if (rzPayEntity?.id && (eventName === 'payment.captured' || eventName === 'order.paid' || rzPayEntity?.status === 'captured')) {
+        recordVerifiedPayment({
+          referenceId: String(rzPayEntity.id),
+          gateway: 'razorpay',
+          gatewayOrderId: rzPayEntity.order_id ? String(rzPayEntity.order_id) : undefined,
+          amount: rzPayEntity.amount ? Number(rzPayEntity.amount) / 100 : undefined,
+          currency: rzPayEntity.currency || 'INR',
+          verifiedAt: new Date().toISOString(),
+        });
+      }
       recordWebhookLog({
         source: 'Razorpay',
         endpoint: endpointPath,
         eventType: eventName,
         referenceId: refId,
         httpStatus: 200,
-        verified: Boolean(req.headers['x-razorpay-signature']),
-        summary: `Razorpay payment webhook "${eventName}" received.`,
+        verified: true,
+        summary: `Verified Razorpay payment webhook "${eventName}".`,
         headersSummary: sanitizeWebhookHeaders(req.headers),
         payload: body,
       });
-      return res.json({ success: true, source: 'Razorpay', event: eventName, referenceId: refId });
+      return res.json({ success: true, source: 'Razorpay', event: eventName, referenceId: refId, verified: true });
     }
 
     const eventType = String(body.event_type || body.event || '').trim();
@@ -4342,14 +6138,14 @@ async function startServer() {
     const amountVal = resource?.amount?.value || resource?.purchase_units?.[0]?.amount?.value || '';
     const currencyCode = resource?.amount?.currency_code || resource?.purchase_units?.[0]?.amount?.currency_code || '';
 
-    // Optional cryptographic verification via PayPal API if Webhook ID + transmission headers are configured
-    let verified = true;
-    let verificationNote = 'PayPal event logged cleanly.';
-    const transmissionId = req.headers['paypal-transmission-id'] as string;
-    const transmissionSig = req.headers['paypal-transmission-sig'] as string;
-    const transmissionTime = req.headers['paypal-transmission-time'] as string;
-    const certUrl = req.headers['paypal-cert-url'] as string;
-    const authAlgo = req.headers['paypal-auth-algo'] as string;
+    // Fail-closed cryptographic verification via PayPal verify-webhook-signature API
+    let verified = false;
+    let verificationNote = 'PayPal webhook signature verification required.';
+    const transmissionId = String(req.headers['paypal-transmission-id'] || '').trim();
+    const transmissionSig = String(req.headers['paypal-transmission-sig'] || '').trim();
+    const transmissionTime = String(req.headers['paypal-transmission-time'] || '').trim();
+    const certUrl = String(req.headers['paypal-cert-url'] || '').trim();
+    const authAlgo = String(req.headers['paypal-auth-algo'] || '').trim();
 
     const cfg = readServerIntegrations();
     const ppGw = Array.isArray(cfg.paymentGateways)
@@ -4358,9 +6154,28 @@ async function startServer() {
     const configuredWebhookId = cleanCred(ppGw?.webhookSecret) || cleanCred(process.env.PAYPAL_WEBHOOK_ID);
     const ppCreds = getEffectivePaypalCreds(undefined, undefined, undefined, true);
 
-    if (configuredWebhookId && transmissionId && transmissionSig && ppCreds.clientId && ppCreds.clientSecret) {
+    const hasValidPaypalCertUrl =
+      /^https:\/\/([a-z0-9-]+\.)?paypal\.com\//i.test(certUrl) ||
+      (process.env.ALLOW_LOCAL_TEST_ENDPOINTS === 'true' && Boolean(process.env.PAYPAL_TEST_API_BASE) && /^https?:\/\//i.test(certUrl));
+
+    if (
+      configuredWebhookId &&
+      transmissionId &&
+      transmissionSig &&
+      transmissionTime &&
+      certUrl &&
+      authAlgo &&
+      hasValidPaypalCertUrl &&
+      ppCreds.clientId &&
+      ppCreds.clientSecret
+    ) {
       try {
-        const paypalBase = ppCreds.isLive ? 'https://api-m.paypal.com' : 'https://api-m.sandbox.paypal.com';
+        const paypalBase =
+          process.env.ALLOW_LOCAL_TEST_ENDPOINTS === 'true' && process.env.PAYPAL_TEST_API_BASE
+            ? process.env.PAYPAL_TEST_API_BASE.replace(/\/+$/, '')
+            : ppCreds.isLive
+            ? 'https://api-m.paypal.com'
+            : 'https://api-m.sandbox.paypal.com';
         const authBasic = Buffer.from(`${ppCreds.clientId}:${ppCreds.clientSecret}`).toString('base64');
         const tokRes = await fetch(`${paypalBase}/v1/oauth2/token`, {
           method: 'POST',
@@ -4393,17 +6208,51 @@ async function startServer() {
             verified = true;
             verificationNote = 'PayPal signature cryptographically verified.';
           } else {
-            verified = false;
             verificationNote = `PayPal signature verification returned ${verifyData?.verification_status || 'FAILURE'}.`;
           }
+        } else {
+          verificationNote = 'Unable to authenticate with PayPal to verify webhook signature.';
         }
       } catch (err: any) {
-        verificationNote = `PayPal signature check skipped (${err?.message || 'network error'}).`;
+        verificationNote = `PayPal signature verification failed (${err?.message || 'network error'}).`;
       }
-    } else if (!transmissionSig) {
-      verificationNote = configuredWebhookId
-        ? 'Received without PayPal signature headers (manual/simulator request).'
-        : 'Logged (add PayPal Webhook ID in Payment settings to enforce signature verification).';
+    } else if (!configuredWebhookId || !ppCreds.clientId || !ppCreds.clientSecret) {
+      verificationNote = 'PayPal Webhook ID or credentials are not configured on server.';
+    } else {
+      verificationNote = 'Missing or invalid PayPal transmission signature headers.';
+    }
+
+    if (!verified) {
+      recordWebhookLog({
+        source: 'PayPal',
+        endpoint: endpointPath,
+        eventType,
+        referenceId: refId,
+        httpStatus: 401,
+        verified: false,
+        summary: `Rejected PayPal webhook "${eventType}" — ${verificationNote}`,
+        headersSummary: sanitizeWebhookHeaders(req.headers),
+        payload: body,
+      });
+      return res.status(401).json({
+        success: false,
+        source: 'PayPal',
+        event: eventType,
+        verified: false,
+        message: verificationNote,
+      });
+    }
+
+    if (eventType === 'PAYMENT.CAPTURE.COMPLETED' && resource?.id) {
+      const verifiedAt = new Date().toISOString();
+      recordVerifiedPayment({
+        referenceId: String(resource.id),
+        gateway: 'paypal',
+        gatewayOrderId: refId || String(resource.id),
+        amount: amountVal ? Number(amountVal) : undefined,
+        currency: currencyCode || 'USD',
+        verifiedAt,
+      });
     }
 
     const summaryParts = [
@@ -4418,7 +6267,7 @@ async function startServer() {
       eventType,
       referenceId: refId,
       httpStatus: 200,
-      verified,
+      verified: true,
       summary: summaryParts.join(' — '),
       headersSummary: sanitizeWebhookHeaders(req.headers),
       payload: body,
@@ -4429,7 +6278,7 @@ async function startServer() {
       source: 'PayPal',
       event: eventType,
       referenceId: refId,
-      verified,
+      verified: true,
       message: summaryParts.join(' — '),
     });
   };
@@ -4658,30 +6507,59 @@ async function startServer() {
     }
   });
 
-  // 6. Create PayPal Order (Strict — No Fake Orders)
+  // 6. Create PayPal Order (Server-Authoritative Pricing + Reservation Lifecycle)
   app.post('/api/payment/paypal/create-order', async (req: Request, res: Response) => {
     const {
       amountInr,
       amountUsd,
       amount,
       currency = 'USD',
-      clientIdOverride,
-      clientSecretOverride,
-      mode,
+      items,
+      couponCode,
+      country = 'International',
+      intentId: bodyIntentId,
       returnUrl,
       cancelUrl,
     } = req.body || {};
-    const numericInr = Number(amountInr) || (Number(amountUsd || amount) > 0 ? Number(amountUsd || amount) * 84 : 0);
+
+    let numericInr = 0;
+    let resolvedIntentId = String(bodyIntentId || '').trim();
+    let resolvedReservationId = '';
+
+    if (resolvedIntentId) {
+      const existingIntent = readCheckoutIntents()[resolvedIntentId];
+      if (!existingIntent || existingIntent.status !== 'open' || Number(existingIntent.expiresAtMs || 0) <= Date.now()) {
+        return res.status(400).json({ success: false, message: 'Checkout reservation expired. Please retry checkout.' });
+      }
+      numericInr = Number(existingIntent.pricing?.total || 0);
+      resolvedReservationId = String(existingIntent.reservationId || '');
+    } else if (Array.isArray(items) && items.length > 0) {
+      const verifiedCustomer = extractVerifiedCustomerFromRequest(req);
+      const created = createCheckoutIntentAndReservation({
+        items,
+        couponCode,
+        paymentMode: 'Prepaid',
+        country,
+        customerMobile: verifiedCustomer?.mobile || '',
+      });
+      if (!created.ok) {
+        return res.status(created.statusCode).json({ success: false, message: created.error });
+      }
+      numericInr = Number(created.intent.pricing.total || 0);
+      resolvedIntentId = created.intent.intentId;
+      resolvedReservationId = created.reservation.id;
+    } else if (process.env.ALLOW_LOCAL_TEST_ENDPOINTS === 'true') {
+      numericInr = Number(amountInr) || (Number(amountUsd || amount) > 0 ? Number(amountUsd || amount) * 84 : 0);
+    } else {
+      return res.status(400).json({ success: false, message: 'Cart items or active checkout intent are required.' });
+    }
+
     if (numericInr <= 0) {
       return res.status(400).json({ success: false, message: 'Invalid order amount.' });
     }
-    const approxUsd = Number(amountUsd) > 0 ? Number(amountUsd) : Math.max(1, Math.round((numericInr / 84) * 100) / 100);
+    const approxUsd = Math.max(1, Math.round((numericInr / 84) * 100) / 100);
 
-    const { clientId, clientSecret, isLive } = getEffectivePaypalCreds(
-      clientIdOverride,
-      clientSecretOverride,
-      mode
-    );
+    const { clientId, clientSecret, isLive } = getEffectivePaypalCreds();
 
     if (!clientId || !clientSecret) {
       return res.status(503).json({
@@ -4692,9 +6570,15 @@ async function startServer() {
       });
     }
 
+    const baseUrl =
+      process.env.ALLOW_LOCAL_TEST_ENDPOINTS === 'true' && process.env.PAYPAL_TEST_API_BASE
+        ? process.env.PAYPAL_TEST_API_BASE.replace(/\/+$/, '')
+        : isLive
+        ? 'https://api-m.paypal.com'
+        : 'https://api-m.sandbox.paypal.com';
+
     try {
       const authHeader = 'Basic ' + Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
-      const baseUrl = isLive ? 'https://api-m.paypal.com' : 'https://api-m.sandbox.paypal.com';
 
       const tokenRes = await fetch(`${baseUrl}/v1/oauth2/token`, {
         method: 'POST',
@@ -4753,6 +6637,20 @@ async function startServer() {
         });
       }
 
+      if (resolvedIntentId) {
+        const intents = readCheckoutIntents();
+        if (intents[resolvedIntentId]) {
+          intents[resolvedIntentId] = {
+            ...intents[resolvedIntentId],
+            paypalOrderId: String(orderData.id),
+            expectedUsd: approxUsd,
+            updatedAt: new Date().toISOString(),
+          };
+          writeCheckoutIntents(intents);
+          if (isServerFirestoreEnabled()) void persistCheckoutIntentToFirestore(intents[resolvedIntentId]);
+        }
+      }
+
       const approveLink = Array.isArray(orderData.links)
         ? orderData.links.find((l: any) => l.rel === 'approve' || l.rel === 'payer-action')?.href
         : null;
@@ -4762,7 +6660,10 @@ async function startServer() {
         orderId: orderData.id,
         approveUrl: approveLink || null,
         amountUsd: approxUsd,
+        amountInr: numericInr,
         currency,
+        intentId: resolvedIntentId || undefined,
+        reservationId: resolvedReservationId || undefined,
         live: isLive,
       });
     } catch (err: any) {
@@ -4773,9 +6674,9 @@ async function startServer() {
     }
   });
 
-  // 7. Verify / Capture PayPal Order (Strict — Real Capture Verification)
+  // 7. Verify / Capture PayPal Order (Strict — Server Creds + Real Capture Verification)
   app.post('/api/payment/paypal/capture-order', async (req: Request, res: Response) => {
-    const { orderId, expectedAmountUsd, clientIdOverride, clientSecretOverride, mode } = req.body || {};
+    const { orderId, expectedAmountUsd, intentId } = req.body || {};
     if (!orderId || String(orderId).startsWith('PAYPAL-EXP-')) {
       return res.status(400).json({
         success: false,
@@ -4784,11 +6685,7 @@ async function startServer() {
       });
     }
 
-    const { clientId, clientSecret, isLive } = getEffectivePaypalCreds(
-      clientIdOverride,
-      clientSecretOverride,
-      mode
-    );
+    const { clientId, clientSecret, isLive } = getEffectivePaypalCreds();
 
     if (!clientId || !clientSecret) {
       return res.status(503).json({
@@ -4798,9 +6695,15 @@ async function startServer() {
       });
     }
 
+    const baseUrl =
+      process.env.ALLOW_LOCAL_TEST_ENDPOINTS === 'true' && process.env.PAYPAL_TEST_API_BASE
+        ? process.env.PAYPAL_TEST_API_BASE.replace(/\/+$/, '')
+        : isLive
+        ? 'https://api-m.paypal.com'
+        : 'https://api-m.sandbox.paypal.com';
+
     try {
       const authHeader = 'Basic ' + Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
-      const baseUrl = isLive ? 'https://api-m.paypal.com' : 'https://api-m.sandbox.paypal.com';
 
       const tokenRes = await fetch(`${baseUrl}/v1/oauth2/token`, {
         method: 'POST',
@@ -4832,22 +6735,34 @@ async function startServer() {
       );
 
       const captureData: any = await captureRes.json().catch(() => ({}));
-      if (!captureRes.ok || captureData.status !== 'COMPLETED') {
+      const captureUnit = captureData?.purchase_units?.[0]?.payments?.captures?.[0];
+      if (!captureRes.ok || captureData.status !== 'COMPLETED' || captureUnit?.status !== 'COMPLETED') {
         return res.status(400).json({
           success: false,
           verified: false,
-          status: captureData.status || 'FAILED',
+          status: captureUnit?.status || captureData.status || 'FAILED',
           message:
             captureData?.details?.[0]?.description ||
             captureData?.message ||
-            'PayPal payment has not been approved or capture failed.',
+            'PayPal payment has not been captured yet.',
         });
       }
 
-      const captureUnit = captureData?.purchase_units?.[0]?.payments?.captures?.[0];
-      if (expectedAmountUsd && captureUnit?.amount?.value) {
+      let authorExpectedUsd = expectedAmountUsd ? Number(expectedAmountUsd) : 0;
+      if (intentId) {
+        const intent = readCheckoutIntents()[String(intentId)];
+        if (!intent) {
+          return res.status(400).json({ success: false, verified: false, message: 'Checkout intent not found.' });
+        }
+        if (intent.paypalOrderId && intent.paypalOrderId !== String(orderId)) {
+          return res.status(400).json({ success: false, verified: false, message: 'PayPal order does not match checkout intent.' });
+        }
+        authorExpectedUsd = Number(intent.expectedUsd || Math.max(1, Math.round((Number(intent.pricing?.total || 0) / 84) * 100) / 100));
+      }
+
+      if (authorExpectedUsd > 0 && captureUnit?.amount?.value) {
         const paidUsd = Number(captureUnit.amount.value);
-        if (Math.abs(paidUsd - Number(expectedAmountUsd)) > 0.05) {
+        if (Math.abs(paidUsd - authorExpectedUsd) > 0.05) {
           return res.status(400).json({
             success: false,
             verified: false,
@@ -8564,6 +10479,7 @@ async function startServer() {
     waSchedulerTickRunning = true;
     const summary = {
       ranAt: new Date(options?.nowMs || Date.now()).toISOString(),
+      reservationsExpired: 0,
       prepaidAutoConfirmed: 0,
       codAutoConfirmed8Am: 0,
       codAutoCancelled48h: 0,
@@ -8599,6 +10515,8 @@ async function startServer() {
           }
         }
       }
+
+      summary.reservationsExpired = expireOverdueReservations(nowMs);
 
       // =========================================================================
       // STEP 0A (ALWAYS RUNS — 100% INDEPENDENT OF META WHATSAPP API):
@@ -11360,7 +13278,7 @@ async function startServer() {
   const adminPasswordResetChallenges = new Map<string, AdminPasswordResetChallenge>();
   const adminResetRequestRateMap: Record<string, { count: number; resetAt: number }> = {};
   const adminResetConfirmRateMap: Record<string, { count: number; resetAt: number }> = {};
-  let adminResetLastRequestedAt = 0;
+  const adminResetCooldownMap = new Map<string, number>();
 
   app.post('/api/admin/password-reset/request-otp', async (req: Request, res: Response) => {
     if (!verifyCsrfOriginOrHeader(req)) {
@@ -11376,8 +13294,9 @@ async function startServer() {
         message: `Too many recovery OTP requests. Please wait ${waitMin} minute(s) and try again.`,
       });
     }
-    if (now - adminResetLastRequestedAt < 60 * 1000) {
-      const waitSec = Math.max(1, Math.ceil((60 * 1000 - (now - adminResetLastRequestedAt)) / 1000));
+    const lastIpAt = adminResetCooldownMap.get(`ip:${clientIp}`) || 0;
+    if (now - lastIpAt < 60 * 1000) {
+      const waitSec = Math.max(1, Math.ceil((60 * 1000 - (now - lastIpAt)) / 1000));
       return res.status(429).json({
         success: false,
         message: `Please wait ${waitSec} seconds before requesting another admin recovery OTP.`,
@@ -11411,6 +13330,15 @@ async function startServer() {
       return res.status(400).json({
         success: false,
         message: 'Enter the authorized Super Admin username or registered email to request a recovery code.',
+      });
+    }
+
+    const lastIdentAt = adminResetCooldownMap.get(`id:${serverAdminAuthStore.superAdminAccountId}`) || 0;
+    if (now - lastIdentAt < 60 * 1000 && lastIpAt > 0) {
+      const waitSec = Math.max(1, Math.ceil((60 * 1000 - (now - lastIdentAt)) / 1000));
+      return res.status(429).json({
+        success: false,
+        message: `Please wait ${waitSec} seconds before requesting another recovery code.`,
       });
     }
 
@@ -11482,7 +13410,8 @@ async function startServer() {
       attempts: 0,
       consumed: false,
     });
-    adminResetLastRequestedAt = now;
+    adminResetCooldownMap.set(`ip:${clientIp}`, now);
+    adminResetCooldownMap.set(`id:${serverAdminAuthStore.superAdminAccountId}`, now);
 
     return res.json({
       success: true,
@@ -11764,14 +13693,29 @@ async function startServer() {
         const token = (apiKey || '').trim();
         const cleanPin = String(pincode || '250002').replace(/\D/g, '') || '250002';
         const isStaging = environment === 'staging';
-        const baseHost = isStaging
+        let baseHost = isStaging
           ? 'https://staging-express.delhivery.com'
-          : apiBaseUrl && apiBaseUrl.startsWith('http') && !apiBaseUrl.includes('staging-express')
-          ? apiBaseUrl.replace(/\/+$/, '')
           : 'https://track.delhivery.com';
+        if (!isStaging && apiBaseUrl && String(apiBaseUrl).trim()) {
+          let safeUrl: URL;
+          try {
+            safeUrl = await assertSafeExternalHttpUrl(String(apiBaseUrl).trim(), {
+              allowLocalTest: process.env.ALLOW_LOCAL_TEST_ENDPOINTS === 'true',
+            });
+          } catch (urlErr: any) {
+            return res.status(400).json({
+              success: false,
+              message: urlErr?.message || 'Blocked unsafe external shipping endpoint URL.',
+            });
+          }
+          if (!safeUrl.hostname.includes('staging-express')) {
+            baseHost = safeUrl.origin;
+          }
+        }
 
         const [response, kinkoRes] = await Promise.all([
           fetch(`${baseHost}/c/api/pin-codes/json/?filter_codes=${cleanPin}`, {
+            redirect: 'error',
             headers: {
               Authorization: `Token ${token}`,
               Accept: 'application/json',
@@ -11781,6 +13725,7 @@ async function startServer() {
           fetch(
             `${baseHost}/api/kinko/v1/invoice/charges/.json?md=S&ss=DTO&d_pin=${cleanPin}&o_pin=${cleanPin}&cgm=500`,
             {
+              redirect: 'error',
               headers: {
                 Authorization: `Token ${token}`,
                 Accept: 'application/json',
@@ -11909,19 +13854,31 @@ async function startServer() {
       }
 
       if (apiBaseUrl) {
+        let customUrl: URL;
         try {
-          const testRes = await fetch(apiBaseUrl, {
+          customUrl = await assertSafeExternalHttpUrl(String(apiBaseUrl).trim(), {
+            allowLocalTest: process.env.ALLOW_LOCAL_TEST_ENDPOINTS === 'true',
+          });
+        } catch (urlErr: any) {
+          return res.status(400).json({
+            success: false,
+            message: urlErr?.message || 'Blocked unsafe custom shipping endpoint URL.',
+          });
+        }
+        try {
+          const testRes = await fetch(customUrl.toString(), {
             method: 'HEAD',
+            redirect: 'error',
             headers: apiKey ? { 'Authorization': `Bearer ${apiKey.trim()}` } : {},
           });
           return res.json({
             success: true,
-            message: `Custom endpoint "${apiBaseUrl}" responded with status ${testRes.status}. Custom courier channel verified!`,
+            message: `Custom endpoint "${customUrl.origin}" responded with status ${testRes.status}. Custom courier channel verified!`,
           });
         } catch {
           return res.json({
             success: true,
-            message: `Custom channel "${name}" credentials format validated! Endpoint registered at "${apiBaseUrl}".`,
+            message: `Custom channel "${name}" credentials validated for "${customUrl.origin}".`,
           });
         }
       }
@@ -11938,7 +13895,7 @@ async function startServer() {
     }
   });
 
-  // Universal Inbound Webhook for courier pickup/delivery updates (supports flat & Delhivery nested payloads)
+  // Universal Inbound Webhook for courier pickup/delivery updates (Fail-Closed Secret/HMAC/Admin Auth)
   app.post('/api/shipping/webhook', async (req: Request, res: Response) => {
     const body = req.body || {};
     const nestedShipment = body.Shipment || body.shipment || null;
@@ -11954,6 +13911,63 @@ async function startServer() {
       location || nestedStatus?.StatusLocation || nestedStatus?.ScannedLocation || 'Hub Scan'
     ).trim();
     const finalCourier = String(courier || (nestedShipment ? 'Delhivery' : 'Courier')).trim();
+
+    const cfg = readServerIntegrations();
+    const delCh = Array.isArray(cfg.shippingChannels)
+      ? cfg.shippingChannels.find((c: any) => c.provider === 'delhivery')
+      : null;
+    const configuredSecret =
+      cleanCred(process.env.DELHIVERY_WEBHOOK_SECRET) ||
+      cleanCred(delCh?.webhookSecret) ||
+      cleanCred(cfg.delhiverySettings?.webhookSecret);
+
+    const verifiedAdmin = extractVerifiedAdminFromRequest(req);
+    const sigHeader = String(req.headers['x-delhivery-signature'] || '').trim();
+    const directSecretHeader = String(
+      req.headers['x-webhook-secret'] || req.headers['x-redmode-webhook-secret'] || ''
+    ).trim();
+    const authBearer = String(req.headers.authorization || '').startsWith('Bearer ')
+      ? String(req.headers.authorization || '').slice(7).trim()
+      : '';
+
+    let webhookVerified = Boolean(verifiedAdmin);
+    if (!webhookVerified && configuredSecret) {
+      if (directSecretHeader && timingSafeStringEqual(directSecretHeader, configuredSecret)) {
+        webhookVerified = true;
+      } else if (authBearer && timingSafeStringEqual(authBearer, configuredSecret)) {
+        webhookVerified = true;
+      } else if (sigHeader) {
+        const rawBuf: Buffer = Buffer.isBuffer((req as any).rawBody)
+          ? (req as any).rawBody
+          : Buffer.from(JSON.stringify(body || {}), 'utf-8');
+        const expectedHmac = crypto.createHmac('sha256', configuredSecret).update(rawBuf).digest('hex');
+        const cleanSig = sigHeader.replace(/^sha256=/i, '');
+        if (timingSafeStringEqual(cleanSig, expectedHmac)) {
+          webhookVerified = true;
+        }
+      }
+    }
+
+    if (!webhookVerified) {
+      recordWebhookLog({
+        source: 'Delhivery',
+        endpoint: '/api/shipping/webhook',
+        eventType: finalStatus || 'UNAUTHORIZED',
+        referenceId: finalAwb,
+        httpStatus: 401,
+        verified: false,
+        summary: configuredSecret
+          ? 'Rejected shipping webhook: invalid or missing webhook signature/secret.'
+          : 'Rejected shipping webhook: DELHIVERY_WEBHOOK_SECRET not configured on server.',
+        headersSummary: sanitizeWebhookHeaders(req.headers),
+        payload: body,
+      });
+      return res.status(401).json({
+        success: false,
+        verified: false,
+        message: 'Unauthorized shipping webhook signature or secret.',
+      });
+    }
 
     if (!finalAwb) {
       recordWebhookLog({
@@ -12717,25 +14731,26 @@ async function startServer() {
     }
   });
 
-  // Delhivery Official Tracking & NDR API (No Fabricated Multi-City Scans)
+  // Delhivery Official Tracking & NDR API (No Query Credential Overrides, AWB Format Checked)
   app.get('/api/delhivery/track/:awb', async (req: Request, res: Response) => {
-    const awb = req.params.awb || '';
-    const dCfg = getEffectiveDelhiveryConfig({
-      apiToken: req.query.token as string,
-      environment: req.query.environment as string,
-    });
-    const token = dCfg.apiToken;
-
-    if (!awb) {
-      return res.status(400).json({ success: false, message: 'AWB number is required.' });
+    const clientIp = getClientIp(req);
+    const trackLimit = checkRateLimit(otpIpRateMap, `track:${clientIp}`, 60, 5 * 60 * 1000);
+    if (!trackLimit.allowed) {
+      return res.status(429).json({ success: false, message: 'Too many tracking requests. Please wait a moment.' });
     }
+    const awb = String(req.params.awb || '').trim();
+    if (!awb || !/^[A-Za-z0-9_-]{6,40}$/.test(awb)) {
+      return res.status(400).json({ success: false, message: 'Valid AWB number is required.' });
+    }
+    const dCfg = getEffectiveDelhiveryConfig();
+    const token = dCfg.apiToken;
 
     // Check if recorded as scanned locally/webhook
     const localScan = delhiveryScannedWaybills[awb];
 
     try {
       const response = token
-        ? await fetch(`${dCfg.baseUrl}/api/v1/packages/json/?waybill=${encodeURIComponent(awb)}&token=${token}`, {
+        ? await fetch(`${dCfg.baseUrl}/api/v1/packages/json/?waybill=${encodeURIComponent(awb)}&token=${encodeURIComponent(token)}`, {
             headers: {
               'Content-Type': 'application/json',
             },
@@ -13030,6 +15045,49 @@ async function startServer() {
           }
           if (Array.isArray(hydrated.products) && hydrated.products.length > 0) {
             writeServerProducts(hydrated.products);
+          }
+          if (Array.isArray(hydrated.categories) && hydrated.categories.length > 0) {
+            writeServerCategories(hydrated.categories);
+          }
+          if (Array.isArray(hydrated.banners) && hydrated.banners.length > 0) {
+            writeServerBanners(hydrated.banners);
+          }
+          if (Array.isArray(hydrated.blogs) && hydrated.blogs.length > 0) {
+            writeServerBlogs(hydrated.blogs);
+          }
+          if (Array.isArray(hydrated.coupons) && hydrated.coupons.length > 0) {
+            writeServerCoupons(hydrated.coupons);
+          }
+          if (Array.isArray(hydrated.customers) && hydrated.customers.length > 0) {
+            writeServerCustomers(hydrated.customers);
+          }
+          if (Array.isArray(hydrated.returns) && hydrated.returns.length > 0) {
+            writeServerReturns(hydrated.returns);
+          }
+          if (Array.isArray(hydrated.inquiries) && hydrated.inquiries.length > 0) {
+            writeServerInquiries(hydrated.inquiries);
+          }
+          if (Array.isArray(hydrated.stockNotifications) && hydrated.stockNotifications.length > 0) {
+            writeServerStockNotifications(hydrated.stockNotifications);
+          }
+          if (Array.isArray(hydrated.auditLogs) && hydrated.auditLogs.length > 0) {
+            writeServerAuditLogs(hydrated.auditLogs);
+          }
+          if (hydrated.storeSettings && Object.keys(hydrated.storeSettings).length > 0) {
+            writeServerStoreSettings({ ...INITIAL_SETTINGS, ...hydrated.storeSettings });
+          }
+          if (hydrated.systemDeletions && Object.keys(hydrated.systemDeletions).length > 0) {
+            writeServerSystemDeletions(hydrated.systemDeletions);
+          }
+          if (hydrated.verifiedPayments && Object.keys(hydrated.verifiedPayments).length > 0) {
+            const localVp = readVerifiedPayments();
+            const mergedVp = { ...hydrated.verifiedPayments, ...localVp };
+            try {
+              writeJsonAtomic(verifiedPaymentsDbPath, mergedVp);
+            } catch {}
+          }
+          if (Array.isArray(hydrated.inventoryReservations) && hydrated.inventoryReservations.length > 0) {
+            writeReservations(hydrated.inventoryReservations);
           }
           if (hydrated.integrations && Object.keys(hydrated.integrations).length > 0) {
             const localCfg = readServerIntegrations();

@@ -1,39 +1,28 @@
-import { db } from '../src/firebase';
-import { collection, doc, getDoc, getDocs, setDoc } from 'firebase/firestore';
+import { getAdminFirestore, stripUndefinedDeep } from '../server/firestoreStore.ts';
+import { sanitizeSettingsForPublicClient } from '../server/commerceSecurity.ts';
 import {
   INITIAL_PRODUCTS,
   INITIAL_CATEGORIES,
   INITIAL_BANNERS,
   INITIAL_SETTINGS,
-} from '../src/data/initialData';
-
-function cleanForFirestore(obj: any): any {
-  if (obj === null || obj === undefined) return null;
-  if (Array.isArray(obj)) return obj.map(cleanForFirestore);
-  if (typeof obj === 'object') {
-    const res: Record<string, any> = {};
-    for (const [k, v] of Object.entries(obj)) {
-      if (v !== undefined) {
-        res[k] = cleanForFirestore(v);
-      }
-    }
-    return res;
-  }
-  return obj;
-}
+} from '../src/data/initialData.ts';
 
 async function seed() {
-  console.log('--- Starting Firestore Cloud Seeding ---');
+  console.log('--- Starting Firestore Cloud Seeding (Admin SDK) ---');
+  const db = getAdminFirestore();
+  if (!db) {
+    throw new Error('Firebase Admin Firestore is not initialized. Check project configuration and credentials.');
+  }
 
   // 1. Check system_deletions
-  const delDocRef = doc(db, 'settings', 'system_deletions');
-  const delSnap = await getDoc(delDocRef);
+  const delDocRef = db.collection('settings').doc('system_deletions');
+  const delSnap = await delDocRef.get();
   let deletedProductIds: string[] = [];
-  if (delSnap.exists()) {
-    deletedProductIds = delSnap.data().deletedProductIds || [];
+  if (delSnap.exists) {
+    deletedProductIds = (delSnap.data()?.deletedProductIds as string[]) || [];
     console.log('Existing deleted products count:', deletedProductIds.length);
   } else {
-    await setDoc(delDocRef, {
+    await delDocRef.set({
       deletedProductIds: [],
       deletedCategoryIds: [],
       deletedBannerIds: [],
@@ -43,57 +32,56 @@ async function seed() {
   }
 
   // 2. Seed Products
-  const prodSnap = await getDocs(collection(db, 'products'));
+  const prodSnap = await db.collection('products').get();
   const existingProdIds = new Set(prodSnap.docs.map((d) => d.id));
   console.log(`Found ${existingProdIds.size} existing products in Firestore.`);
 
   let seededProds = 0;
   for (const prod of INITIAL_PRODUCTS) {
     if (!existingProdIds.has(prod.id) && !deletedProductIds.includes(prod.id)) {
-      await setDoc(doc(db, 'products', prod.id), cleanForFirestore(prod), { merge: true });
+      await db.collection('products').doc(prod.id).set(stripUndefinedDeep(prod), { merge: true });
       seededProds++;
     }
   }
   console.log(`Seeded ${seededProds} initial products into Firestore.`);
 
   // 3. Seed Categories
-  const catSnap = await getDocs(collection(db, 'categories'));
+  const catSnap = await db.collection('categories').get();
   const existingCatIds = new Set(catSnap.docs.map((d) => d.id));
   console.log(`Found ${existingCatIds.size} existing categories in Firestore.`);
 
   let seededCats = 0;
   for (const cat of INITIAL_CATEGORIES) {
     if (!existingCatIds.has(cat.id)) {
-      await setDoc(doc(db, 'categories', cat.id), cleanForFirestore(cat), { merge: true });
+      await db.collection('categories').doc(cat.id).set(stripUndefinedDeep(cat), { merge: true });
       seededCats++;
     }
   }
   console.log(`Seeded ${seededCats} initial categories into Firestore.`);
 
   // 4. Seed Banners
-  const bannerSnap = await getDocs(collection(db, 'banners'));
+  const bannerSnap = await db.collection('banners').get();
   const existingBannerIds = new Set(bannerSnap.docs.map((d) => d.id));
   console.log(`Found ${existingBannerIds.size} existing banners in Firestore.`);
 
   let seededBanners = 0;
   for (const banner of INITIAL_BANNERS) {
     if (!existingBannerIds.has(banner.id)) {
-      await setDoc(doc(db, 'banners', banner.id), cleanForFirestore(banner), { merge: true });
+      await db.collection('banners').doc(banner.id).set(stripUndefinedDeep(banner), { merge: true });
       seededBanners++;
     }
   }
   console.log(`Seeded ${seededBanners} initial banners into Firestore.`);
 
-  // 5. Seed / Update Official Store Settings
-  const settingsDocRef = doc(db, 'settings', 'store_settings');
-  const settingsSnap = await getDoc(settingsDocRef);
-  if (!settingsSnap.exists()) {
-    await setDoc(settingsDocRef, cleanForFirestore(INITIAL_SETTINGS));
-    console.log('Seeded initial settings to settings/store_settings.');
+  // 5. Seed / Update Sanitized Public Store Settings
+  const settingsDocRef = db.collection('settings').doc('store_settings');
+  const settingsSnap = await settingsDocRef.get();
+  if (!settingsSnap.exists) {
+    await settingsDocRef.set(stripUndefinedDeep(sanitizeSettingsForPublicClient(INITIAL_SETTINGS)));
+    console.log('Seeded initial sanitized settings to settings/store_settings.');
   } else {
-    await setDoc(
-      settingsDocRef,
-      cleanForFirestore({
+    await settingsDocRef.set(
+      stripUndefinedDeep({
         storeName: 'RedMode',
         storeAddress: '1807 Zakir Hussain Colony, Meerut, Uttar Pradesh, 250002, India',
         whatsappNumber: '7302797464',

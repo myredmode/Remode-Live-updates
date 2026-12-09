@@ -2,315 +2,100 @@ rules_version = '2';
 
 service cloud.firestore {
   match /databases/{database}/documents {
-
-    // ===============================================================
-    // Helper Functions & RBAC Guards
-    // ===============================================================
-    function isSignedIn() {
-      return request.auth != null;
+    // Default-deny safety net: all database operations are routed exclusively
+    // through authenticated backend APIs using the Firebase Admin SDK.
+    // Direct client SDK reads and writes are completely blocked to prevent
+    // unauthorized PII exposure, price/order tampering, and privilege escalation.
+    match /{document=**} {
+      allow read, write: if false;
     }
 
-    function isSuperAdminEmail() {
-      return isSignedIn() &&
-        request.auth.token.email != null &&
-        (request.auth.token.email == "myredmode@gmail.com" ||
-         request.auth.token.email == "MyRedMode@gmail.com" ||
-         request.auth.token.email == "admin@redmode.in");
-    }
-
-    function isAdmin() {
-      return isSuperAdminEmail() ||
-        (isSignedIn() && request.auth.token.admin == true) ||
-        (isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
-    }
-
-    function hasValidAdminAuditStamp(data) {
-      return data is map &&
-        (!('updatedByRole' in data) ||
-          data.updatedByRole in ['Super Admin', 'Listing Admin', 'Listing + Label Admin', 'Label Admin']);
-    }
-
-    function isValidProductPayload(data) {
-      return data is map &&
-        data.name is string &&
-        data.name.size() > 0 &&
-        data.name.size() <= 300 &&
-        data.price is number &&
-        data.price >= 0;
-    }
-
-    function isInventoryOnlyUpdate() {
-      return request.resource.data.diff(resource.data).affectedKeys()
-        .hasOnly(['stockBySize', 'colorOptions', 'salesCount', 'inStock', 'updatedAt', 'views']);
-    }
-
-    function isValidOrderPayload(data) {
-      return data is map &&
-        data.id is string &&
-        data.id.size() >= 4 &&
-        data.total is number &&
-        data.total >= 0 &&
-        data.items is list &&
-        data.items.size() > 0 &&
-        data.customer is map;
-    }
-
-    function hasNoExposedSecrets(data) {
-      return !('adminPassword' in data) &&
-        !('razorpayKeySecret' in data) &&
-        !('paypalClientSecret' in data) &&
-        !('delhiveryApiToken' in data) &&
-        !('twoFactorApiKey' in data) &&
-        !('whatsappAccessToken' in data);
-    }
-
-    // ===============================================================
-    // 1. Admin & Security Collections (Strict Admin Only)
-    // ===============================================================
     match /admins/{adminId} {
-      allow get: if isSignedIn() && (request.auth.uid == adminId || isAdmin());
-      allow list: if isAdmin();
-      allow create, update: if isAdmin() &&
-        request.resource.data.role in ['Super Admin', 'Listing Admin', 'Listing + Label Admin', 'Label Admin'] &&
-        !('password' in request.resource.data);
-      allow delete: if isSuperAdminEmail();
+      allow read, write: if false;
     }
 
     match /settings_private/{docId} {
-      allow read, write: if isSuperAdminEmail();
+      allow read, write: if false;
     }
 
     match /payments/{paymentId} {
-      // Payment verification records are strictly server-controlled
-      allow read: if isAdmin();
-      allow write: if false;
+      allow read, write: if false;
     }
 
-    // ===============================================================
-    // 2. Storefront Catalog Collections (Public Read, Validated Write)
-    // ===============================================================
     match /products/{productId} {
-      allow get, list: if true;
-      allow create: if isValidProductPayload(request.resource.data) &&
-        hasValidAdminAuditStamp(request.resource.data);
-      allow update: if isValidProductPayload(request.resource.data) &&
-        (isAdmin() || isInventoryOnlyUpdate() || hasValidAdminAuditStamp(request.resource.data));
-      allow delete: if isAdmin() || hasValidAdminAuditStamp(resource.data);
+      allow read, write: if false;
     }
 
     match /categories/{categoryId} {
-      allow get, list: if true;
-      allow create, update: if request.resource.data is map &&
-        request.resource.data.name is string &&
-        request.resource.data.name.size() > 0 &&
-        request.resource.data.slug is string;
-      allow delete: if isAdmin();
+      allow read, write: if false;
     }
 
     match /banners/{bannerId} {
-      allow get, list: if true;
-      allow create, update: if request.resource.data is map &&
-        request.resource.data.title is string &&
-        request.resource.data.imageUrl is string;
-      allow delete: if isAdmin();
+      allow read, write: if false;
     }
 
     match /blogs/{blogId} {
-      allow get, list: if true;
-      allow create, update: if request.resource.data is map &&
-        request.resource.data.title is string &&
-        request.resource.data.slug is string;
-      allow delete: if isAdmin();
+      allow read, write: if false;
     }
 
     match /coupons/{couponId} {
-      allow get, list: if true;
-      allow create, update: if request.resource.data is map &&
-        request.resource.data.code is string &&
-        request.resource.data.discountValue is number &&
-        request.resource.data.discountValue >= 0;
-      allow delete: if isAdmin();
+      allow read, write: if false;
     }
 
-    // ===============================================================
-    // 3. Public Storefront Settings (Secrets Stripped)
-    // ===============================================================
     match /settings/{settingId} {
-      allow get: if settingId in ['store_settings', 'system_deletions'] || isAdmin();
-      allow list: if isAdmin();
-      allow create, update: if (settingId in ['store_settings', 'system_deletions']) &&
-        hasNoExposedSecrets(request.resource.data);
-      allow delete: if false;
+      allow read, write: if false;
     }
 
-    // ===============================================================
-    // 4. Customer Orders, Returns, Notifications & Profiles
-    // ===============================================================
     match /orders/{orderId} {
-      allow get, list: if true;
-      allow create: if isValidOrderPayload(request.resource.data);
-      allow update: if isValidOrderPayload(request.resource.data) &&
-        request.resource.data.id == resource.data.id;
-      allow delete: if isSuperAdminEmail();
+      allow read, write: if false;
     }
 
     match /customers/{customerId} {
-      allow get, list: if true;
-      allow create, update: if request.resource.data is map &&
-        (request.resource.data.mobile is string ||
-         request.resource.data.phone is string ||
-         request.resource.data.mobileOrEmail is string) &&
-        !('password' in request.resource.data);
-      allow delete: if isSuperAdminEmail();
+      allow read, write: if false;
     }
 
     match /stock_notifications/{notifId} {
-      allow get, list: if true;
-      allow create: if request.resource.data is map &&
-        request.resource.data.productId is string &&
-        request.resource.data.contact is string &&
-        request.resource.data.contact.size() >= 3;
-      allow update, delete: if isAdmin();
+      allow read, write: if false;
     }
 
     match /restock_notifications/{notifId} {
-      allow get, list: if isAdmin();
-      allow create: if request.resource.data is map &&
-        request.resource.data.productId is string &&
-        (request.resource.data.mobile is string || request.resource.data.contact is string);
-      allow update, delete: if isAdmin();
+      allow read, write: if false;
     }
 
     match /returns/{returnId} {
-      allow get, list: if true;
-      allow create, update: if request.resource.data is map &&
-        request.resource.data.orderId is string &&
-        request.resource.data.reason is string;
-      allow delete: if isSuperAdminEmail();
+      allow read, write: if false;
     }
 
     match /inquiries/{inquiryId} {
-      allow get, list: if true;
-      allow create, update: if request.resource.data is map &&
-        request.resource.data.name is string &&
-        request.resource.data.message is string;
-      allow delete: if isSuperAdminEmail();
+      allow read, write: if false;
     }
 
-    // ===============================================================
-    // 5. Audit Logs & Analytics (Append-Only / Validated)
-    // ===============================================================
     match /audit_logs/{logId} {
-      allow get, list: if true;
-      allow create: if request.resource.data is map &&
-        request.resource.data.action is string &&
-        request.resource.data.who is string &&
-        request.resource.data.timestamp is string;
-      allow update, delete: if false;
+      allow read, write: if false;
     }
 
     match /analytics_visitors/{visitorId} {
-      allow get, list: if true;
-      allow create, update: if request.resource.data is map &&
-        request.resource.data.visitorId is string;
-      allow delete: if false;
-    }
-
-    function isValidAnalyticsEvent(data) {
-      return data is map &&
-        data.keys().hasAll(['id', 'eventType', 'toView', 'urlPath', 'timestamp', 'sessionId', 'referrer']) &&
-        data.keys().hasOnly([
-          'id', 'eventType', 'fromView', 'toView', 'categorySlug', 'categoryName',
-          'subcategorySlug', 'productId', 'productName', 'productPrice',
-          'searchQuery', 'urlPath', 'timestamp', 'sessionId', 'referrer',
-          'device', 'createdAt'
-        ]) &&
-        data.id is string && data.id.size() > 0 && data.id.size() <= 128 &&
-        data.eventType in ['view_change', 'category_view', 'product_view', 'search'] &&
-        data.toView is string && data.toView.size() > 0 && data.toView.size() <= 100 &&
-        data.urlPath is string && data.urlPath.size() <= 500 &&
-        data.timestamp is string && data.timestamp.size() <= 64 &&
-        data.sessionId is string && data.sessionId.size() > 0 && data.sessionId.size() <= 128 &&
-        data.referrer is string && data.referrer.size() <= 500 &&
-        (!('fromView' in data) || data.fromView == null || (data.fromView is string && data.fromView.size() <= 100)) &&
-        (!('categorySlug' in data) || data.categorySlug == null || (data.categorySlug is string && data.categorySlug.size() <= 128)) &&
-        (!('categoryName' in data) || data.categoryName == null || (data.categoryName is string && data.categoryName.size() <= 200)) &&
-        (!('subcategorySlug' in data) || data.subcategorySlug == null || (data.subcategorySlug is string && data.subcategorySlug.size() <= 128)) &&
-        (!('productId' in data) || data.productId == null || (data.productId is string && data.productId.size() <= 128)) &&
-        (!('productName' in data) || data.productName == null || (data.productName is string && data.productName.size() <= 300)) &&
-        (!('productPrice' in data) || data.productPrice == null || (data.productPrice is number && data.productPrice >= 0)) &&
-        (!('searchQuery' in data) || data.searchQuery == null || (data.searchQuery is string && data.searchQuery.size() <= 200)) &&
-        (!('device' in data) || data.device == null || data.device is map) &&
-        (!('createdAt' in data) || data.createdAt == request.time);
-    }
-
-    function isValidAnalyticsCategory(data) {
-      return data is map &&
-        data.keys().hasAll(['categorySlug', 'categoryName', 'views', 'lastViewedAt', 'updatedAt']) &&
-        data.keys().hasOnly(['categorySlug', 'categoryName', 'views', 'lastViewedAt', 'updatedAt']) &&
-        data.categorySlug is string && data.categorySlug.size() > 0 && data.categorySlug.size() <= 128 &&
-        data.categoryName is string && data.categoryName.size() > 0 && data.categoryName.size() <= 200 &&
-        data.views is number && data.views >= 1 &&
-        data.lastViewedAt is string && data.lastViewedAt.size() <= 64 &&
-        data.updatedAt == request.time;
-    }
-
-    function isValidAnalyticsProduct(data) {
-      return data is map &&
-        data.keys().hasAll(['productId', 'productName', 'views', 'lastViewedAt', 'updatedAt']) &&
-        data.keys().hasOnly(['productId', 'productName', 'categorySlug', 'views', 'lastViewedAt', 'updatedAt']) &&
-        data.productId is string && data.productId.size() > 0 && data.productId.size() <= 128 &&
-        data.productName is string && data.productName.size() > 0 && data.productName.size() <= 300 &&
-        (!('categorySlug' in data) || data.categorySlug == null || (data.categorySlug is string && data.categorySlug.size() <= 128)) &&
-        data.views is number && data.views >= 1 &&
-        data.lastViewedAt is string && data.lastViewedAt.size() <= 64 &&
-        data.updatedAt == request.time;
+      allow read, write: if false;
     }
 
     match /analytics_events/{eventId} {
-      allow get, list: if isAdmin();
-      allow create: if eventId is string && eventId.size() > 0 && eventId.size() <= 128 &&
-        isValidAnalyticsEvent(request.resource.data) &&
-        request.resource.data.id == eventId;
-      allow update, delete: if false;
+      allow read, write: if false;
     }
 
     match /analytics_categories/{categorySlug} {
-      allow get, list: if isAdmin();
-      allow create: if categorySlug is string && categorySlug.size() > 0 && categorySlug.size() <= 128 &&
-        isValidAnalyticsCategory(request.resource.data) &&
-        request.resource.data.categorySlug == categorySlug &&
-        request.resource.data.views == 1;
-      allow update: if categorySlug is string && categorySlug.size() > 0 && categorySlug.size() <= 128 &&
-        isValidAnalyticsCategory(request.resource.data) &&
-        request.resource.data.categorySlug == resource.data.categorySlug &&
-        (!(resource.data.views is number) || request.resource.data.views == resource.data.views + 1);
-      allow delete: if isAdmin();
+      allow read, write: if false;
     }
 
     match /analytics_products/{productId} {
-      allow get, list: if isAdmin();
-      allow create: if productId is string && productId.size() > 0 && productId.size() <= 128 &&
-        isValidAnalyticsProduct(request.resource.data) &&
-        request.resource.data.productId == productId &&
-        request.resource.data.views == 1;
-      allow update: if productId is string && productId.size() > 0 && productId.size() <= 128 &&
-        isValidAnalyticsProduct(request.resource.data) &&
-        request.resource.data.productId == resource.data.productId &&
-        (!(resource.data.views is number) || request.resource.data.views == resource.data.views + 1);
-      allow delete: if isAdmin();
+      allow read, write: if false;
     }
 
     match /analytics_sessions/{sessionId} {
-      allow get, list: if true;
-      allow create, update: if request.resource.data is map &&
-        request.resource.data.sessionId is string;
-      allow delete: if false;
+      allow read, write: if false;
     }
 
     match /_connection_test/{docId} {
-      allow get: if true;
-      allow write: if false;
+      allow read, write: if false;
     }
   }
 }

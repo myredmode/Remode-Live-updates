@@ -202,9 +202,9 @@ export const MyAccount: React.FC = () => {
     setTimeout(() => setFeedbackMsg(null), 3500);
   };
 
-  const handleConfirmCancelOrder = () => {
+  const handleConfirmCancelOrder = async () => {
     if (!cancellingOrderId) return;
-    const res = cancelCustomerOrder(cancellingOrderId, cancelReason);
+    const res = await cancelCustomerOrder(cancellingOrderId, cancelReason);
     setCancellingOrderId(null);
     setFeedbackMsg({
       type: res.success ? 'success' : 'error',
@@ -213,14 +213,14 @@ export const MyAccount: React.FC = () => {
     setTimeout(() => setFeedbackMsg(null), 4000);
   };
 
-  const handleSubmitReturn = (e: React.FormEvent) => {
+  const handleSubmitReturn = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!returnTargetOrder) return;
     const item = returnTargetOrder.items[selectedReturnItemIndex] || returnTargetOrder.items[0];
     if (!item) return;
 
     const fullReason = returnNotes.trim() ? `${returnReason} — ${returnNotes.trim()}` : returnReason;
-    const res = submitCustomerReturnRequest({
+    const res = await submitCustomerReturnRequest({
       orderId: returnTargetOrder.id,
       productName: item.name,
       productImage: item.image,

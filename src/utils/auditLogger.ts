@@ -1,5 +1,4 @@
-import { doc, setDoc } from 'firebase/firestore';
-import { db } from '../firebase';
+import { getAdminAuthHeaders, getAdminSessionToken } from './authSession';
 
 export interface AuditLogPayload {
   id: string;
@@ -17,9 +16,8 @@ export interface AuditLogPayload {
 }
 
 /**
- * Log a critical admin action to Firestore 'AuditLog' collection.
- * This provides an immutable security audit trail for product updates,
- * user status changes, and settings modifications.
+ * Log a critical admin action through the authenticated Express backend API,
+ * which persists to Cloud Firestore via Firebase Admin SDK.
  */
 export async function recordFirestoreAuditLog(
   action: string,
@@ -35,7 +33,6 @@ export async function recordFirestoreAuditLog(
   }
 ): Promise<AuditLogPayload> {
   const timestamp = new Date().toISOString();
-  // Safe alphanumeric and underscore ID conforming to rules regex ^[a-zA-Z0-9_\-]+$
   const logId = `aud_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
 
   const payload: AuditLogPayload = {
@@ -54,10 +51,17 @@ export async function recordFirestoreAuditLog(
   };
 
   try {
-    // Write directly to Firestore 'AuditLog' collection
-    await setDoc(doc(db, 'AuditLog', logId), payload);
+    const token = getAdminSessionToken();
+    if (token) {
+      await fetch('/api/admin/audit-logs', {
+        method: 'POST',
+        headers: getAdminAuthHeaders(true),
+        credentials: 'include',
+        body: JSON.stringify(payload),
+      });
+    }
   } catch (error) {
-    console.debug('Firestore AuditLog recording skipped/offline:', error);
+    console.debug('Server AuditLog recording skipped/offline:', error);
   }
 
   return payload;

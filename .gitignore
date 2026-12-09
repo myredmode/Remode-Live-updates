@@ -9,5 +9,10 @@ coverage/
 .aistudio/
 .netlify/
 tmp/
+backups/
+*.tmp
 data/integrations-config.json
+data/admin-auth.json
+data/admin-sessions.json
+data/verified-payments.json
 *.zip

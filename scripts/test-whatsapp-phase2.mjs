@@ -23,6 +23,7 @@ const MOCK_UPSTREAM_PORT = 3993;
 const VERIFY_TOKEN = 'test_verify_token_redmode_2026';
 const META_APP_SECRET = 'test_meta_app_secret_987654321';
 const RELAY_SECRET = 'test_relay_secret_abcdef123456';
+const TEST_ADMIN_PASSWORD = crypto.randomBytes(12).toString('hex');
 
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'redmode-wa-phase2-'));
 const backendDataDir = path.join(tempRoot, 'backend-data');
@@ -382,6 +383,7 @@ async function runTests() {
         HOST: '127.0.0.1',
         REDMODE_DATA_DIR: backendDataDir,
         ALLOW_LOCAL_TEST_ENDPOINTS: 'true',
+        ADMIN_MASTER_PASSWORD: TEST_ADMIN_PASSWORD,
         WHATSAPP_TEST_API_ENDPOINT: `http://127.0.0.1:${MOCK_UPSTREAM_PORT}/v21.0`,
         DELHIVERY_TEST_BASE_URL: `http://127.0.0.1:${MOCK_UPSTREAM_PORT}`,
         WHATSAPP_APP_SECRET: META_APP_SECRET,
@@ -407,14 +409,14 @@ async function runTests() {
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 
-  await waitForHttp(`http://127.0.0.1:${BACKEND_PORT}/api/orders`);
+  await waitForHttp(`http://127.0.0.1:${BACKEND_PORT}/api/settings/public`);
   await waitForHttp(`http://127.0.0.1:${RENDER_PORT}/health`);
 
   // Authenticate as Super Admin to access protected admin endpoints
   const loginRes = await fetch(`http://127.0.0.1:${BACKEND_PORT}/api/admin/login`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username: 'myredmode@gmail.com', password: process.env.ADMIN_MASTER_PASSWORD || 'RedMode@100' }),
+    body: JSON.stringify({ username: 'myredmode@gmail.com', password: TEST_ADMIN_PASSWORD }),
   });
   const loginJson = await loginRes.json();
   assert.equal(loginJson.success, true, 'Admin login must succeed for test harness');
@@ -464,6 +466,7 @@ async function runTests() {
         paymentMode: 'COD',
         paymentStatus: 'Pending',
         total: 1999,
+        _syntheticWhatsappFixture: true,
         items: [
           {
             productId: 'prod-test-hoodie',
@@ -532,6 +535,7 @@ async function runTests() {
         },
         paymentMode: 'COD',
         total: 1999,
+        _syntheticWhatsappFixture: true,
         items: [{ productId: 'prod-test-hoodie', name: 'RedMode Heavyweight Street Hoodie', size: 'L', color: 'Black', quantity: 1, price: 1999 }],
       }),
     });
@@ -570,6 +574,7 @@ async function runTests() {
         paymentMode: 'Prepaid',
         paymentStatus: 'Paid',
         total: 3998,
+        _syntheticWhatsappFixture: true,
         items: [
           {
             productId: 'prod-test-hoodie',
@@ -622,7 +627,7 @@ async function runTests() {
 
     // Wait for signed Render -> RedMode relay and automatic Delhivery AWB creation
     const confirmedOrder = await waitForCondition(async () => {
-      const ordersRes = await fetch(`http://127.0.0.1:${BACKEND_PORT}/api/orders`);
+      const ordersRes = await fetch(`http://127.0.0.1:${BACKEND_PORT}/api/orders`, { headers: adminHeaders });
       const ordersJson = await ordersRes.json();
       const found = ordersJson.orders.find((o) => o.id === codOrderId);
       if (found && found.orderStatus === 'Confirmed' && found.awb_number) return found;
@@ -669,7 +674,7 @@ async function runTests() {
     assert.equal(relayRes.status, 200);
 
     const cancelledOrder = await waitForCondition(async () => {
-      const ordersRes = await fetch(`http://127.0.0.1:${BACKEND_PORT}/api/orders`);
+      const ordersRes = await fetch(`http://127.0.0.1:${BACKEND_PORT}/api/orders`, { headers: adminHeaders });
       const ordersJson = await ordersRes.json();
       const found = ordersJson.orders.find((o) => o.id === prepaidOrderId);
       if (found && found.orderStatus === 'Cancelled' && found.inventoryRestored === true) return found;
@@ -721,6 +726,7 @@ async function runTests() {
         },
         paymentMode: 'COD',
         total: 1999,
+        _syntheticWhatsappFixture: true,
         items: [{ productId: 'prod-test-hoodie', name: 'RedMode Heavyweight Street Hoodie', size: 'M', color: 'Black', quantity: 1, price: 1999 }],
       }),
     });
@@ -779,7 +785,7 @@ async function runTests() {
     })).json();
     assert.equal(runRes.result.manualFollowUpFlagged, 1);
 
-    const ordersJson = await (await fetch(`http://127.0.0.1:${BACKEND_PORT}/api/orders`)).json();
+    const ordersJson = await (await fetch(`http://127.0.0.1:${BACKEND_PORT}/api/orders`, { headers: adminHeaders })).json();
     const flagged = ordersJson.orders.find((o) => o.id === reminderOrderId);
     assert.equal(flagged.needsManualFollowUp, true);
     assert.ok(flagged.manualFollowUpFlaggedAt);
@@ -901,6 +907,7 @@ async function runTests() {
         },
         paymentMode: 'COD',
         total: 1999,
+        _syntheticWhatsappFixture: true,
         items: [{ productId: 'prod-test-hoodie', name: 'RedMode Heavyweight Street Hoodie', size: 'S', color: 'Black', quantity: 1, price: 1999 }],
       }),
     });
@@ -1053,7 +1060,7 @@ async function runTests() {
   // TEST 9: Confirmed Order -> Manual Label Download Still Required Before RTD
   // ------------------------------------------------------------
   await runCase('9. Confirmed Order -> Manual Label Download Required Before RTD', async () => {
-    const ordersBefore = (await (await fetch(`http://127.0.0.1:${BACKEND_PORT}/api/orders`)).json()).orders;
+    const ordersBefore = (await (await fetch(`http://127.0.0.1:${BACKEND_PORT}/api/orders`, { headers: adminHeaders })).json()).orders;
     const codOrder = ordersBefore.find((o) => o.id === codOrderId);
     assert.equal(codOrder.orderStatus, 'Confirmed', 'Order must still be Confirmed prior to label download');
     assert.ok(codOrder.awb_number);
@@ -1073,14 +1080,14 @@ async function runTests() {
     assert.ok(labelHtml.includes('Aarav Sharma'), 'Label must contain customer details');
 
     // Confirm order is STILL Confirmed until actual client download completion transitions it to RTD
-    const ordersAfterApi = (await (await fetch(`http://127.0.0.1:${BACKEND_PORT}/api/orders`)).json()).orders;
+    const ordersAfterApi = (await (await fetch(`http://127.0.0.1:${BACKEND_PORT}/api/orders`, { headers: adminHeaders })).json()).orders;
     const stillConfirmed = ordersAfterApi.find((o) => o.id === codOrderId);
     assert.equal(stillConfirmed.orderStatus, 'Confirmed', 'API returning label MUST NOT auto-trigger RTD');
 
     // Now simulate the client completing manual label download -> explicitly moves Confirmed -> RTD
     const rtdRes = await (await fetch(`http://127.0.0.1:${BACKEND_PORT}/api/orders`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: adminHeaders,
       body: JSON.stringify({
         ...stillConfirmed,
         orderStatus: 'RTD',
