@@ -2109,14 +2109,29 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       });
     };
 
+    let bootstrapApplied = false;
+
     // Fast local initial load from IndexedDB for products
     idbGet<Product[]>('redmode_products_v2')
       .then((idbProducts) => {
-        if (idbProducts && Array.isArray(idbProducts) && !isCancelled) {
-          const filtered = idbProducts.filter((p) => p && p.id && p.name && !initialBlacklist.includes(p.id));
-          const normalized = normalizeProductsWithInitial(filtered, initialBlacklist);
-          setProducts((prev) => mergeProductLists(prev, normalized, initialBlacklist));
-        }
+        if (bootstrapApplied || !idbProducts || !Array.isArray(idbProducts) || isCancelled) return;
+        const filtered = idbProducts.filter((p) => p && p.id && p.name && !initialBlacklist.includes(p.id));
+        const normalized = normalizeProductsWithInitial(filtered, initialBlacklist);
+        const initialIdSet = new Set(INITIAL_PRODUCTS.map((ip) => ip.id));
+        const idbHasRealCatalog = normalized.some((p) => !initialIdSet.has(p.id));
+        setProducts((prev) => {
+          const prevHasReal = prev.some((p) => !initialIdSet.has(p.id));
+          if (prevHasReal && !idbHasRealCatalog) return prev;
+          const basePrev =
+            idbHasRealCatalog || prevHasReal
+              ? prev.filter((p) => !initialIdSet.has(p.id))
+              : prev;
+          const incomingClean =
+            idbHasRealCatalog || prevHasReal
+              ? normalized.filter((p) => !initialIdSet.has(p.id))
+              : normalized;
+          return mergeProductLists(basePrev, incomingClean, initialBlacklist);
+        });
       })
       .catch(() => {});
 
@@ -2125,6 +2140,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       .then((r) => (r.ok ? r.json() : null))
       .then((res) => {
         if (!res?.success || isCancelled) return;
+        bootstrapApplied = true;
 
         const sysDel = res.systemDeletions || {};
         const delProducts: string[] = Array.isArray(sysDel.deletedProductIds) ? sysDel.deletedProductIds : [];
@@ -2147,8 +2163,14 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         const fullProductBlacklist = Array.from(new Set([...delProducts, ...localDeleted]));
         if (Array.isArray(res.products) && res.products.length > 0) {
           const normalized = normalizeProductsWithInitial(res.products, fullProductBlacklist);
+          const initialIdSet = new Set(INITIAL_PRODUCTS.map((ip) => ip.id));
+          const serverIdSet = new Set(normalized.map((p) => p.id));
+          const serverHasRealCatalog = normalized.some((p) => !initialIdSet.has(p.id));
           setProducts((prev) => {
-            const merged = mergeProductLists(prev, normalized, fullProductBlacklist);
+            const basePrev = serverHasRealCatalog
+              ? prev.filter((p) => !initialIdSet.has(p.id) || serverIdSet.has(p.id))
+              : prev;
+            const merged = mergeProductLists(basePrev, normalized, fullProductBlacklist);
             idbSet('redmode_products_v2', merged).catch(() => {});
             try {
               localStorage.setItem('redmode_products', JSON.stringify(merged));

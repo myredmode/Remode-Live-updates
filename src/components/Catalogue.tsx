@@ -427,53 +427,45 @@ export const Catalogue: React.FC = () => {
     { value: 'high-low', label: 'Price: High to Low' },
   ];
 
-  // Helper to dynamically get image for subcategory from inventory, custom category data, or high-res fallbacks
+  // Helper to dynamically get image for subcategory from custom category data or real inventory photos (no Unsplash defaults)
   const getSubcategoryImage = (subSlug: string, subName: string, customImage?: string): string => {
     if (customImage && customImage.trim()) {
       return customImage.trim();
     }
     const cleanSub = subSlug.toLowerCase().replace(/\s+/g, '-');
     const cleanName = subName.toLowerCase();
+    const isReal = (url?: string) =>
+      Boolean(url && typeof url === 'string' && !url.includes('images.unsplash.com') && !url.startsWith('/uploads/'));
 
-    // 1. Try to find a real product image from current inventory matching this subcategory
-    const prod = products.find((p) => {
-      if (p.published === false) return false;
+    const matchProduct = (predicate: (p: any) => boolean) => {
+      const found = products.find((p) => {
+        if (p.published === false) return false;
+        const hasRealImg = isReal(p.mainImage) || (Array.isArray(p.images) && p.images.some(isReal));
+        return hasRealImg && predicate(p);
+      });
+      if (!found) return '';
+      if (isReal(found.mainImage)) return found.mainImage;
+      return (found.images || []).find(isReal) || '';
+    };
+
+    // 1. Direct & stem match against real products in inventory (e.g. Embroidery Kurti -> Embroidered)
+    const direct = matchProduct((p) => {
       const pSub = (p.subcategory || '').toLowerCase().replace(/\s+/g, '-');
       const pCat = (p.category || '').toLowerCase().replace(/\s+/g, '-');
       const pName = (p.name || '').toLowerCase();
-      return (
-        pSub === cleanSub ||
-        pSub.includes(cleanSub) ||
-        cleanSub.includes(pSub) ||
-        pName.includes(cleanName) ||
-        pCat === cleanSub
-      );
+      if (pSub === cleanSub || pSub.includes(cleanSub) || (pSub && cleanSub.includes(pSub)) || pName.includes(cleanName) || pCat === cleanSub) {
+        return true;
+      }
+      if (cleanSub.includes('print')) return pSub.includes('print') || pName.includes('print');
+      if (cleanSub.includes('embroider')) return pSub.includes('embroider') || pName.includes('embroider') || pSub.includes('zari') || pSub.includes('chikankari');
+      if (cleanSub.includes('solid') || cleanSub.includes('simple')) return pSub.includes('solid') || pName.includes('solid');
+      if (cleanSub.includes('straight')) return pSub.includes('straight') || pSub.includes('cigarette') || pSub.includes('tailored') || pName.includes('straight');
+      if (cleanSub.includes('regular') || cleanSub.includes('palazzo')) return pSub.includes('regular') || pSub.includes('palazzo') || pName.includes('palazzo') || pName.includes('wide leg');
+      return false;
     });
-    if (prod && prod.mainImage) {
-      return prod.mainImage;
-    }
+    if (direct) return direct;
 
-    // 2. High quality fallback images for known subcategories
-    const fallbackMap: Record<string, string> = {
-      'printed': 'https://images.unsplash.com/photo-1583391733956-3750e0ff4e8b?auto=format&fit=crop&w=1800&q=85',
-      'printed-kurti': 'https://images.unsplash.com/photo-1583391733956-3750e0ff4e8b?auto=format&fit=crop&w=1800&q=85',
-      'embroidered': 'https://images.unsplash.com/photo-1617627143750-d86bc21e42bb?auto=format&fit=crop&w=1800&q=85',
-      'embroidered-kurti': 'https://images.unsplash.com/photo-1617627143750-d86bc21e42bb?auto=format&fit=crop&w=1800&q=85',
-      'solids': 'https://images.unsplash.com/photo-1609357605129-26f69add5d6e?auto=format&fit=crop&w=1800&q=85',
-      'simple': 'https://images.unsplash.com/photo-1609357605129-26f69add5d6e?auto=format&fit=crop&w=1800&q=85',
-      'classic-solids': 'https://images.unsplash.com/photo-1609357605129-26f69add5d6e?auto=format&fit=crop&w=1800&q=85',
-      'straight-fit': 'https://images.unsplash.com/photo-1506629082955-511b1aa562c8?auto=format&fit=crop&w=1800&q=85',
-      'cigarette-pants': 'https://images.unsplash.com/photo-1506629082955-511b1aa562c8?auto=format&fit=crop&w=1800&q=85',
-      'regular-fit': 'https://images.unsplash.com/photo-1509551388413-e18d0ac5d495?auto=format&fit=crop&w=1800&q=85',
-      'flared-palazzos': 'https://images.unsplash.com/photo-1509551388413-e18d0ac5d495?auto=format&fit=crop&w=1800&q=85',
-      'long-kurti': 'https://images.unsplash.com/photo-1609357605129-26f69add5d6e?auto=format&fit=crop&w=1800&q=85',
-      'short-kurti': 'https://images.unsplash.com/photo-1583391733956-3750e0ff4e8b?auto=format&fit=crop&w=1800&q=85',
-      'kurti-set': 'https://images.unsplash.com/photo-1617627143750-d86bc21e42bb?auto=format&fit=crop&w=1800&q=85',
-      'festive-kurti-sets': 'https://images.unsplash.com/photo-1617627143750-d86bc21e42bb?auto=format&fit=crop&w=1800&q=85',
-      'jewellery': 'https://images.unsplash.com/photo-1535632066927-ab7c9ab60908?auto=format&fit=crop&w=1800&q=85',
-    };
-
-    return fallbackMap[cleanSub] || 'https://images.unsplash.com/photo-1610030469983-98e550d6193c?auto=format&fit=crop&w=1800&q=85';
+    return '';
   };
 
   return (
@@ -536,10 +528,8 @@ export const Catalogue: React.FC = () => {
           <div className="md:hidden w-full flex flex-col">
             {activeSubcategories.map((sub, idx) => {
               const rawSubImage = sub.imageUrl || sub.bannerUrl;
-              const imageUrl = getCacheBustedUrl(
-                getSubcategoryImage(sub.slug, sub.name, rawSubImage),
-                currentCategory?.updatedAt
-              );
+              const resolvedSubImg = getSubcategoryImage(sub.slug, sub.name, rawSubImage);
+              const imageUrl = resolvedSubImg ? getCacheBustedUrl(resolvedSubImg, currentCategory?.updatedAt) : '';
               return (
                 <div
                   key={`mobile-${sub.id}`}
@@ -555,12 +545,20 @@ export const Catalogue: React.FC = () => {
                   tabIndex={0}
                   aria-label={`Explore ${sub.name}`}
                 >
-                  <img
-                    src={imageUrl}
-                    alt={sub.name}
-                    className="w-full h-full object-cover object-top"
-                    loading={idx === 0 ? 'eager' : 'lazy'}
-                  />
+                  {imageUrl ? (
+                    <img
+                      src={imageUrl}
+                      alt={sub.name}
+                      className="w-full h-full object-cover object-top"
+                      loading={idx === 0 ? 'eager' : 'lazy'}
+                    />
+                  ) : (
+                    <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-b from-zinc-900 to-black text-white p-6 text-center">
+                      <img src="/assets/redmode-official-emblem.png" alt="REDMODE" className="w-16 h-16 opacity-50 mb-4 object-contain" />
+                      <span className="text-xs font-semibold tracking-[0.25em] uppercase text-zinc-400">REDMODE COLLECTION</span>
+                      <span className="text-2xl font-bold tracking-wider uppercase text-white mt-1">{sub.name}</span>
+                    </div>
+                  )}
                   <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/25 to-transparent pointer-events-none" />
                   <div className="absolute inset-x-0 bottom-8 px-4 text-center flex flex-col items-center justify-center pointer-events-none space-y-1">
                     <span className="text-[10px] font-semibold tracking-[0.24em] text-zinc-300 uppercase drop-shadow-md">
@@ -588,10 +586,8 @@ export const Catalogue: React.FC = () => {
           >
             {activeSubcategories.map((sub, idx) => {
               const rawSubImage = sub.imageUrl || sub.bannerUrl;
-              const imageUrl = getCacheBustedUrl(
-                getSubcategoryImage(sub.slug, sub.name, rawSubImage),
-                currentCategory?.updatedAt
-              );
+              const resolvedSubImg = getSubcategoryImage(sub.slug, sub.name, rawSubImage);
+              const imageUrl = resolvedSubImg ? getCacheBustedUrl(resolvedSubImg, currentCategory?.updatedAt) : '';
               return (
                 <div
                   key={`desktop-${sub.id}`}
@@ -607,12 +603,20 @@ export const Catalogue: React.FC = () => {
                   tabIndex={0}
                   aria-label={`Explore ${sub.name} Collection`}
                 >
-                  <img
-                    src={imageUrl}
-                    alt={sub.name}
-                    className="w-full h-full object-cover object-top transition-transform duration-700 ease-out group-hover:scale-105"
-                    loading={idx === 0 ? 'eager' : 'lazy'}
-                  />
+                  {imageUrl ? (
+                    <img
+                      src={imageUrl}
+                      alt={sub.name}
+                      className="w-full h-full object-cover object-top transition-transform duration-700 ease-out group-hover:scale-105"
+                      loading={idx === 0 ? 'eager' : 'lazy'}
+                    />
+                  ) : (
+                    <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-b from-zinc-900 to-black text-white p-6 text-center">
+                      <img src="/assets/redmode-official-emblem.png" alt="REDMODE" className="w-14 h-14 opacity-50 mb-4 object-contain" />
+                      <span className="text-xs font-semibold tracking-[0.25em] uppercase text-zinc-400">REDMODE COLLECTION</span>
+                      <span className="text-lg font-bold tracking-wider uppercase text-white mt-1">{sub.name}</span>
+                    </div>
+                  )}
                   <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/15 to-transparent pointer-events-none group-hover:from-black/90 transition-all duration-300" />
                   <div className="absolute inset-x-0 bottom-8 lg:bottom-12 px-3 text-center flex flex-col items-center justify-end pointer-events-none space-y-1">
                     <span className="text-[10px] lg:text-[11px] font-semibold tracking-[0.2em] text-zinc-300 uppercase drop-shadow-sm transition-transform duration-300 group-hover:-translate-y-0.5 line-clamp-1">

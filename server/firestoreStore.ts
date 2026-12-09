@@ -20,6 +20,15 @@ let firestoreConnected = false;
 let lastFirestoreError: string | null = null;
 let loadedConfig: FirebaseAppletConfig = {};
 let warnedOnce = false;
+let firestoreBackoffUntilMs = 0;
+let firestoreBackoffReason: string | null = null;
+
+const FIRESTORE_QUOTA_BACKOFF_MS = 15 * 60 * 1000;
+const FIRESTORE_PREVIEW_IAM_BACKOFF_MS = 30 * 60 * 1000;
+
+export function isFirestoreInBackoff(): boolean {
+  return Date.now() < firestoreBackoffUntilMs;
+}
 
 function readFirebaseConfig(): FirebaseAppletConfig {
   const candidates = [
@@ -82,15 +91,35 @@ export function stripUndefinedDeep<T>(value: T): T {
 
 function noteFirestoreError(context: string, err: any) {
   const msg = String(err?.message || err || 'Unknown Firestore error');
+  firestoreConnected = false;
   lastFirestoreError = `${context}: ${msg}`;
+
+  const isQuotaExhausted =
+    err?.code === 8 ||
+    msg.includes('RESOURCE_EXHAUSTED') ||
+    msg.includes('Quota exceeded') ||
+    msg.includes('429');
+  const isPreviewIamDenial =
+    process.env.REDMODE_STANDALONE_CLOUD_RUN !== 'true' &&
+    (err?.code === 7 || msg.includes('PERMISSION_DENIED'));
+
+  if (isQuotaExhausted) {
+    firestoreBackoffUntilMs = Date.now() + FIRESTORE_QUOTA_BACKOFF_MS;
+    firestoreBackoffReason = 'Firestore quota exhausted (RESOURCE_EXHAUSTED). Cooling down before retry.';
+  } else if (isPreviewIamDenial) {
+    firestoreBackoffUntilMs = Date.now() + FIRESTORE_PREVIEW_IAM_BACKOFF_MS;
+    firestoreBackoffReason = 'Preview sandbox service account lacks Firestore IAM permissions.';
+  }
+
   if (!warnedOnce) {
     warnedOnce = true;
-    const isPreviewIamDenial =
-      process.env.REDMODE_STANDALONE_CLOUD_RUN !== 'true' &&
-      (err?.code === 7 || msg.includes('PERMISSION_DENIED'));
     if (isPreviewIamDenial) {
       console.log(
         '[Firestore Admin] Preview sandbox running with local cache (production Cloud Run connects directly to Firestore).'
+      );
+    } else if (isQuotaExhausted) {
+      console.warn(
+        `[Firestore Admin] ${context} hit daily quota limit (RESOURCE_EXHAUSTED). Pausing Firestore calls for 15 minutes and serving from local cache.`
       );
     } else {
       console.warn(`[Firestore Admin] ${context} failed (falling back to local cache): ${msg}`);
@@ -100,6 +129,7 @@ function noteFirestoreError(context: string, err: any) {
 
 export function getAdminFirestore(): Firestore | null {
   if (!isServerFirestoreEnabled()) return null;
+  if (isFirestoreInBackoff()) return null;
   if (initAttempted) return cachedDb;
   initAttempted = true;
 
@@ -133,6 +163,8 @@ export function getFirestoreStoreStatus() {
     projectId: loadedConfig.projectId || process.env.GOOGLE_CLOUD_PROJECT || null,
     databaseId: loadedConfig.firestoreDatabaseId || '(default)',
     lastError: lastFirestoreError,
+    backoffUntil: firestoreBackoffUntilMs > Date.now() ? new Date(firestoreBackoffUntilMs).toISOString() : null,
+    backoffReason: firestoreBackoffUntilMs > Date.now() ? firestoreBackoffReason : null,
   };
 }
 
@@ -217,21 +249,21 @@ export async function hydrateAllFromFirestore(): Promise<HydratedFirestoreState>
       adminAuthDoc,
       adminSessionsDoc,
     ] = await Promise.all([
-      db.collection('orders').get(),
-      db.collection('products').get(),
-      db.collection('categories').get(),
-      db.collection('banners').get(),
-      db.collection('blogs').get(),
-      db.collection('coupons').get(),
-      db.collection('customers').get(),
-      db.collection('returns').get(),
-      db.collection('inquiries').get(),
-      db.collection('stock_notifications').get(),
-      db.collection('AuditLog').orderBy('timestamp', 'desc').limit(300).get().catch(() => db.collection('AuditLog').get()),
+      db.collection('orders').limit(500).get(),
+      db.collection('products').limit(500).get(),
+      db.collection('categories').limit(200).get(),
+      db.collection('banners').limit(100).get(),
+      db.collection('blogs').limit(200).get(),
+      db.collection('coupons').limit(200).get(),
+      db.collection('customers').limit(500).get(),
+      db.collection('returns').limit(500).get(),
+      db.collection('inquiries').limit(500).get(),
+      db.collection('stock_notifications').limit(500).get(),
+      db.collection('AuditLog').orderBy('timestamp', 'desc').limit(300).get().catch(() => db.collection('AuditLog').limit(300).get()),
       db.collection('settings').doc('store_settings').get(),
       db.collection('settings').doc('system_deletions').get(),
-      db.collection('verified_payments').get(),
-      db.collection('inventory_reservations').get(),
+      db.collection('verified_payments').limit(500).get(),
+      db.collection('inventory_reservations').limit(500).get(),
       db.collection('settings_private').doc('integrations_config').get(),
       db.collection('settings_private').doc('whatsapp_logs').get(),
       db.collection('settings_private').doc('whatsapp_processed').get(),
@@ -242,6 +274,8 @@ export async function hydrateAllFromFirestore(): Promise<HydratedFirestoreState>
     ]);
 
     firestoreConnected = true;
+    firestoreBackoffUntilMs = 0;
+    firestoreBackoffReason = null;
     lastFirestoreError = null;
 
     const orders = ordersSnap.docs
@@ -434,7 +468,7 @@ export async function fetchAllOrdersFromFirestore(): Promise<any[] | null> {
   const db = getAdminFirestore();
   if (!db) return null;
   try {
-    const snap = await db.collection('orders').get();
+    const snap = await db.collection('orders').limit(500).get();
     firestoreConnected = true;
     return snap.docs
       .map((d) => d.data())
@@ -747,7 +781,8 @@ export async function checkDistributedRateLimitInFirestore(
     });
     firestoreConnected = true;
     return out;
-  } catch {
+  } catch (err: any) {
+    noteFirestoreError('checkDistributedRateLimitInFirestore', err);
     return null;
   }
 }

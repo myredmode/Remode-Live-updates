@@ -500,7 +500,7 @@ async function ensureAdminAuthHydrated(options?: { forceRemote?: boolean }): Pro
     return;
   }
   const now = Date.now();
-  const stale = now - lastAdminAuthRemoteSyncAt > 15_000;
+  const stale = now - lastAdminAuthRemoteSyncAt > 5 * 60 * 1000;
   if (adminAuthHydratedOnce && !options?.forceRemote && !stale) {
     return;
   }
@@ -7484,6 +7484,7 @@ async function startServer() {
   const waStockRestoreInFlight = new Set<string>();
   const waReplyInFlight = new Set<string>();
   let waSchedulerTickRunning = false;
+  let lastTickOrderHydrationAttemptAt = 0;
   let waHealthCache: {
     status: 'Connected' | 'Disconnected' | 'Authentication Error' | 'Temporarily Unavailable';
     automationEnabled: boolean;
@@ -10496,23 +10497,16 @@ async function startServer() {
       const nowIso = nowDate.toISOString();
       const policy = getEffectiveWhatsAppPolicy();
 
-      // Hydrate orders + processed WhatsApp state from Firestore if local cache is empty (Cloud Run cold starts)
-      if (isServerFirestoreEnabled() && readServerOrders().length === 0) {
-        const hydrated = await hydrateAllFromFirestore().catch(() => null);
-        if (hydrated?.connected) {
-          if (Array.isArray(hydrated.orders) && hydrated.orders.length > 0) {
-            writeServerOrders(hydrated.orders);
-          }
-          if (hydrated.whatsappProcessed) {
-            try {
-              writeJsonAtomic(whatsappProcessedDbPath, hydrated.whatsappProcessed);
-            } catch {}
-          }
-          if (Array.isArray(hydrated.whatsappLogs) && hydrated.whatsappLogs.length > 0) {
-            try {
-              writeJsonAtomic(whatsappLogsDbPath, hydrated.whatsappLogs.slice(0, 1000));
-            } catch {}
-          }
+      // Hydrate orders from Firestore at most once per 15 minutes when local cache is empty (prevents quota exhaustion)
+      if (
+        isServerFirestoreEnabled() &&
+        readServerOrders().length === 0 &&
+        nowMs - lastTickOrderHydrationAttemptAt >= 15 * 60 * 1000
+      ) {
+        lastTickOrderHydrationAttemptAt = nowMs;
+        const remoteOrders = await fetchAllOrdersFromFirestore().catch(() => null);
+        if (Array.isArray(remoteOrders) && remoteOrders.length > 0) {
+          writeServerOrders(remoteOrders);
         }
       }
 

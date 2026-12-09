@@ -6,6 +6,7 @@ import { getCacheBustedUrl } from '../utils/cacheBuster';
 export const HomeView: React.FC = () => {
   const {
     categories,
+    products,
     setActiveView,
     setSelectedCategorySlug,
     setSelectedSubcategorySlug,
@@ -13,6 +14,36 @@ export const HomeView: React.FC = () => {
     setSelectedProductId,
     formatPrice,
   } = useStore();
+
+  const resolveCategoryDisplayImage = (cat: Category): string => {
+    const custom = (cat.imageUrl || cat.bannerUrl || '').trim();
+    if (custom) return custom;
+
+    const catSlug = (cat.slug || '').toLowerCase();
+    const catName = (cat.name || '').toLowerCase();
+    const isReal = (url?: string) =>
+      Boolean(url && typeof url === 'string' && !url.includes('images.unsplash.com') && !url.startsWith('/uploads/'));
+
+    const match = products.find((p) => {
+      if (p.published === false) return false;
+      const pCat = (p.category || '').toLowerCase().replace(/\s+/g, '-');
+      const pName = (p.name || '').toLowerCase();
+      const matchesCat =
+        pCat === catSlug ||
+        pCat.includes(catSlug) ||
+        catSlug.includes(pCat) ||
+        (catSlug === 'kurti' && pCat.includes('kurti') && !pCat.includes('set')) ||
+        ((catSlug === 'trouser' || catSlug === 'bottom') && (pCat.includes('trouser') || pCat.includes('bottom') || pName.includes('trouser'))) ||
+        (catSlug === 'kurti-set' && (pCat.includes('set') || pName.includes('kurti set'))) ||
+        (catSlug === 'jewellery' && (pCat.includes('jewel') || pName.includes('jewel')));
+      if (!matchesCat) return false;
+      return isReal(p.mainImage) || (Array.isArray(p.images) && p.images.some(isReal));
+    });
+
+    if (!match) return '';
+    if (isReal(match.mainImage)) return match.mainImage;
+    return (match.images || []).find(isReal) || '';
+  };
 
   // ONLY MAIN CATEGORIES on Home (KURTI, TROUSER, KURTI SETS, JEWELLERY, etc.)
   // Subcategories will NEVER be shown on Home Page; they only open AFTER tapping a category!
@@ -67,7 +98,9 @@ export const HomeView: React.FC = () => {
     idx: number,
     isLastInRow: boolean = false,
     customHeightClass?: string
-  ) => (
+  ) => {
+    const displayImg = resolveCategoryDisplayImage(cat);
+    return (
     <div
       key={`desktop-${cat.id}`}
       id={`desktop-category-banner-${cat.slug}`}
@@ -79,9 +112,9 @@ export const HomeView: React.FC = () => {
       tabIndex={0}
       aria-label={`Explore ${cat.name} Collection`}
     >
-      {cat.imageUrl || cat.bannerUrl ? (
+      {displayImg ? (
         <img
-          src={getCacheBustedUrl(cat.imageUrl || cat.bannerUrl, cat.updatedAt || cat.order)}
+          src={getCacheBustedUrl(displayImg, cat.updatedAt || cat.order)}
           alt={cat.name}
           className="w-full h-full object-cover object-top transition-transform duration-700 ease-out group-hover:scale-105"
           loading="eager"
@@ -117,7 +150,8 @@ export const HomeView: React.FC = () => {
         </h2>
       </div>
     </div>
-  );
+    );
+  };
 
   return (
     <div className="w-full bg-white font-sans pb-16 md:pb-0">
@@ -126,7 +160,9 @@ export const HomeView: React.FC = () => {
       {/* Seamless vertical continuous line feed (unchanged)                        */}
       {/* ========================================================================= */}
       <section id="home-category-banners-mobile" className="w-full space-y-0 md:hidden">
-        {activeCategories.map((cat, idx) => (
+        {activeCategories.map((cat, idx) => {
+          const displayImg = resolveCategoryDisplayImage(cat);
+          return (
           <div
             key={`mobile-${cat.id}`}
             id={`home-category-banner-${cat.slug}`}
@@ -136,9 +172,9 @@ export const HomeView: React.FC = () => {
             tabIndex={0}
             aria-label={`Explore ${cat.name} Collection`}
           >
-            {cat.imageUrl || cat.bannerUrl ? (
+            {displayImg ? (
               <img
-                src={getCacheBustedUrl(cat.imageUrl || cat.bannerUrl, cat.updatedAt || cat.order)}
+                src={getCacheBustedUrl(displayImg, cat.updatedAt || cat.order)}
                 alt={cat.name}
                 className="w-full h-full object-cover object-top transition-transform duration-1000 ease-out group-hover:scale-105"
                 loading={idx === 0 ? 'eager' : 'lazy'}
@@ -179,7 +215,8 @@ export const HomeView: React.FC = () => {
               </span>
             </div>
           </div>
-        ))}
+          );
+        })}
       </section>
 
       {/* ========================================================================= */}
