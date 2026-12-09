@@ -1,4 +1,4 @@
-import { Product, Category, HeroBanner, Blog, Order, StoreSettings } from '../types';
+import type { Product, Category, HeroBanner, Blog, Order, StoreSettings } from '../types.ts';
 
 export const INITIAL_CATEGORIES: Category[] = [
   {

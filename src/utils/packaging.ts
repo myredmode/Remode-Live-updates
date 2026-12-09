@@ -1,4 +1,4 @@
-import { Order, OrderItem, Product } from '../types';
+import type { Order, OrderItem, Product } from '../types.ts';
 
 /**
  * Calculates initial parcel specifications for an order based on the products'
