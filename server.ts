@@ -44,6 +44,7 @@ import {
   fetchAdminSessionsFromFirestore,
   persistAdminSessionsToFirestore,
   getFirestoreStoreStatus,
+  verifyFirebaseIdToken,
 } from './server/firestoreStore.ts';
 import {
   assertSafeExternalHttpUrl,
@@ -293,7 +294,7 @@ const ADMIN_PERSISTENT_ABSOLUTE_MS = Math.max(
 );
 const ADMIN_REFRESH_GRACE_MS = Math.max(
   500,
-  Number(process.env.ADMIN_REFRESH_GRACE_MS) || 15 * 1000 // 15s grace window for multi-tab concurrent refresh
+  Number(process.env.ADMIN_REFRESH_GRACE_MS) || 2 * 60 * 1000 // 2m grace window for multi-tab/reload concurrent refresh
 );
 
 interface ServerAdminSession {
@@ -561,7 +562,11 @@ function buildCookieHeader(
   const encoded = encodeURIComponent(value);
   const parts = [`${name}=${encoded}`, 'Path=/', 'HttpOnly'];
   if (typeof maxAgeSeconds === 'number') {
-    parts.push(`Max-Age=${Math.max(0, Math.floor(maxAgeSeconds))}`);
+    const safeMaxAge = Math.max(0, Math.floor(maxAgeSeconds));
+    parts.push(`Max-Age=${safeMaxAge}`);
+    const expiresDate =
+      safeMaxAge === 0 ? new Date(0) : new Date(Date.now() + safeMaxAge * 1000);
+    parts.push(`Expires=${expiresDate.toUTCString()}`);
   }
   if (isRequestSecure(req)) {
     parts.push('Secure', 'SameSite=None', 'Partitioned');
@@ -856,13 +861,16 @@ function verifyAdminRefreshCookie(
   const incomingHash = hashSessionSecret(rawSecret);
 
   if (timingSafeStringEqual(incomingHash, session.tokenHash)) {
-    if (options?.rotate) {
+    const lastRotationMs = session.rotatedAt || session.createdAt || 0;
+    const shouldRotateSecret = Boolean(options?.rotate) && now - lastRotationMs >= 5 * 60 * 1000;
+
+    if (shouldRotateSecret) {
       const nextSecret = crypto.randomBytes(32).toString('hex');
       session.previousTokenHash = session.tokenHash;
       session.previousTokenGraceUntil = now + ADMIN_REFRESH_GRACE_MS;
       session.tokenHash = hashSessionSecret(nextSecret);
       session.rotatedAt = now;
-      if (options.touchActivity !== false) {
+      if (options?.touchActivity !== false) {
         session.lastActivityAt = now;
       }
       saveAdminSessionsStore(adminSessionsMap);
@@ -1895,9 +1903,11 @@ async function startServer() {
     return res.json({
       success: true,
       configured,
+      envManaged: envPasswordConfigured,
       claimAvailable: !configured && !setupTokenRequired,
       setupTokenRequired,
       recoverySupported: !envPasswordConfigured,
+      googleSignInEnabled: true,
     });
   });
 
@@ -2142,9 +2152,131 @@ async function startServer() {
 
     await ensureAdminAuthHydrated();
 
-    // Strictly ignore any client-supplied staffUsers array; authenticate ONLY against server-side credentials
-    const { username = '', password = '', trustDevice = false, keepSignedIn: keepSignedInFlag } = req.body || {};
+    // Strictly ignore any client-supplied staffUsers array; authenticate ONLY against server-side credentials or verified Firebase ID token
+    const {
+      username = '',
+      password = '',
+      googleIdToken = '',
+      trustDevice = true,
+      keepSignedIn: keepSignedInFlag,
+    } = req.body || {};
     const keepSignedIn = Boolean(keepSignedInFlag ?? trustDevice);
+
+    const cleanGoogleToken = String(googleIdToken || '').trim();
+    if (cleanGoogleToken) {
+      const decoded = await verifyFirebaseIdToken(cleanGoogleToken);
+      const verifiedEmail = String(decoded?.email || '').trim().toLowerCase();
+      if (!decoded || !decoded.email_verified || !verifiedEmail) {
+        recordFailedAdminAttempt(`ip:${clientIp}`, now);
+        return res.status(401).json({
+          success: false,
+          message: 'Google Sign-In verification failed or expired. Please try again.',
+        });
+      }
+
+      const configuredSuperEmails = new Set(
+        [
+          serverAdminAuthStore.superAdminEmail,
+          SUPER_ADMIN_DEFAULT_EMAIL,
+          process.env.ADMIN_GOOGLE_EMAIL || '',
+        ]
+          .map((e) => String(e || '').trim().toLowerCase())
+          .filter(Boolean)
+      );
+
+      if (configuredSuperEmails.has(verifiedEmail)) {
+        if (serverAdminAuthStore.accountStatus === 'locked') {
+          return res.status(403).json({
+            success: false,
+            message: 'Super Admin account is currently locked. Please contact platform security.',
+          });
+        }
+        delete adminLoginAttempts[`ip:${clientIp}`];
+        const created = createAdminRefreshSession({
+          userId: serverAdminAuthStore.superAdminAccountId,
+          name: 'Aamir',
+          email: serverAdminAuthStore.superAdminEmail,
+          mobile: serverAdminAuthStore.superAdminMobile,
+          role: 'Super Admin',
+          keepSignedIn,
+        });
+        await saveAdminSessionsStoreDurable(adminSessionsMap);
+        setAdminRefreshCookies(
+          req,
+          res,
+          created.refreshCookieValue,
+          keepSignedIn,
+          created.session.absoluteExpiresAt
+        );
+        return res.json({
+          success: true,
+          token: created.accessToken,
+          session: created.sessionMeta,
+          sessionVersion: activeAdminSessionVersion,
+          user: {
+            id: serverAdminAuthStore.superAdminAccountId,
+            name: 'Aamir',
+            email: serverAdminAuthStore.superAdminEmail,
+            mobile: serverAdminAuthStore.superAdminMobile,
+            role: 'Super Admin',
+            status: 'active',
+          },
+          message: 'Signed in via verified Google account.',
+        });
+      }
+
+      const staffGoogleMatch = serverAdminAuthStore.staffUsers.find(
+        (u) => u && String(u.email || '').trim().toLowerCase() === verifiedEmail
+      );
+      if (staffGoogleMatch) {
+        if (staffGoogleMatch.status === 'disabled') {
+          return res.status(403).json({
+            success: false,
+            message: 'Your staff account has been deactivated. Please contact Super Admin.',
+          });
+        }
+        delete adminLoginAttempts[`ip:${clientIp}`];
+        const created = createAdminRefreshSession({
+          userId: staffGoogleMatch.id,
+          name: staffGoogleMatch.name,
+          email: staffGoogleMatch.email,
+          mobile: staffGoogleMatch.mobile,
+          role: staffGoogleMatch.role,
+          permissions: staffGoogleMatch.permissions,
+          keepSignedIn,
+        });
+        await saveAdminSessionsStoreDurable(adminSessionsMap);
+        setAdminRefreshCookies(
+          req,
+          res,
+          created.refreshCookieValue,
+          keepSignedIn,
+          created.session.absoluteExpiresAt
+        );
+        return res.json({
+          success: true,
+          token: created.accessToken,
+          session: created.sessionMeta,
+          sessionVersion: activeAdminSessionVersion,
+          user: {
+            id: staffGoogleMatch.id,
+            name: staffGoogleMatch.name,
+            email: staffGoogleMatch.email,
+            mobile: staffGoogleMatch.mobile,
+            role: staffGoogleMatch.role,
+            status: staffGoogleMatch.status,
+            permissions: staffGoogleMatch.permissions,
+          },
+          message: `Authenticated via Google as ${staffGoogleMatch.name}.`,
+        });
+      }
+
+      recordFailedAdminAttempt(`ip:${clientIp}`, now);
+      return res.status(403).json({
+        success: false,
+        message: `Google account ${verifiedEmail} is not authorized for RedMode Admin access.`,
+      });
+    }
 
     const normalizedUser = String(username).trim().toLowerCase();
     const cleanDigits = String(username).replace(/\D/g, '');
@@ -2544,34 +2676,29 @@ async function startServer() {
 
   app.post('/api/admin/change-password', requireSuperAdmin, async (req: Request, res: Response) => {
     const verified = (req as any).adminUser;
-    const { currentPassword, newPassword } = req.body || {};
+    const { newPassword, confirmPassword } = req.body || {};
     const trimmedNew = String(newPassword || '').trim();
+    const trimmedConfirm = String(confirmPassword || '').trim();
     if (trimmedNew.length < 8) {
       return res.status(400).json({
         success: false,
         message: 'New password must be at least 8 characters long.',
       });
     }
-    const masterPassword = (process.env.ADMIN_MASTER_PASSWORD || '').trim();
-    const trimmedCurrent = String(currentPassword || '').trim();
-    let isCurrentValid = false;
-    if (masterPassword) {
-      isCurrentValid = timingSafeStringEqual(trimmedCurrent, masterPassword);
-    } else if (serverAdminAuthStore.superAdminPasswordHash) {
-      isCurrentValid = verifyPasswordScrypt(trimmedCurrent, serverAdminAuthStore.superAdminPasswordHash);
-    }
-
-    if (!isCurrentValid) {
-      return res.status(401).json({
+    if (trimmedConfirm && trimmedNew !== trimmedConfirm) {
+      return res.status(400).json({
         success: false,
-        message: 'Current password does not match existing credentials.',
+        message: 'New password and confirmation password do not match.',
       });
     }
 
+    const masterPassword = (process.env.ADMIN_MASTER_PASSWORD || '').trim();
     if (masterPassword) {
       return res.status(400).json({
         success: false,
-        message: 'Super Admin password is managed via the ADMIN_MASTER_PASSWORD server secret. Update it in your environment secrets to rotate it.',
+        envManaged: true,
+        message:
+          'This server currently has ADMIN_MASTER_PASSWORD set in Cloud Run Secrets, which overrides custom passwords. Remove ADMIN_MASTER_PASSWORD from Cloud Run Secrets (or use Continue with Google) so passwords saved here take effect everywhere.',
       });
     }
 
@@ -2606,7 +2733,7 @@ async function startServer() {
       token: created.accessToken,
       session: created.sessionMeta,
       sessionVersion: activeAdminSessionVersion,
-      message: 'Security password updated and other device sessions invalidated.',
+      message: 'New password saved! You can sign in directly with this password now.',
     });
   });
 
@@ -13630,6 +13757,116 @@ async function startServer() {
     return res.json({
       success: true,
       message: 'Super Admin password has been reset securely. All previous sessions were signed out. Please sign in with your new password.',
+    });
+  });
+
+  // Google-Verified Super Admin Password Reset (no OTP wait needed when signed into authorized Google email)
+  app.post('/api/admin/password-reset/google', async (req: Request, res: Response) => {
+    if (!verifyCsrfOriginOrHeader(req)) {
+      return res.status(403).json({ success: false, message: 'Cross-site password reset rejected.' });
+    }
+    const clientIp = getClientIp(req);
+    const now = Date.now();
+    const ipRec = adminResetConfirmRateMap[`ip:${clientIp}`];
+    if (ipRec && now < ipRec.resetAt && ipRec.count >= 10) {
+      const waitMin = Math.max(1, Math.ceil((ipRec.resetAt - now) / 60000));
+      return res.status(429).json({
+        success: false,
+        message: `Too many password reset attempts. Please wait ${waitMin} minute(s) and try again.`,
+      });
+    }
+
+    await ensureAdminAuthHydrated();
+
+    if ((process.env.ADMIN_MASTER_PASSWORD || '').trim()) {
+      return res.status(400).json({
+        success: false,
+        envManaged: true,
+        message:
+          'This server currently has ADMIN_MASTER_PASSWORD set in Cloud Run Secrets. Use Continue with Google on the login screen to sign in directly.',
+      });
+    }
+
+    const { googleIdToken = '', newPassword = '', confirmPassword = '' } = req.body || {};
+    const trimmedNew = String(newPassword || '').trim();
+    const trimmedConfirm = String(confirmPassword || '').trim();
+
+    const decoded = await verifyFirebaseIdToken(String(googleIdToken || '').trim());
+    const verifiedEmail = String(decoded?.email || '').trim().toLowerCase();
+    const configuredSuperEmails = new Set(
+      [
+        serverAdminAuthStore.superAdminEmail,
+        SUPER_ADMIN_DEFAULT_EMAIL,
+        process.env.ADMIN_GOOGLE_EMAIL || '',
+      ]
+        .map((e) => String(e || '').trim().toLowerCase())
+        .filter(Boolean)
+    );
+
+    if (!decoded || !decoded.email_verified || !configuredSuperEmails.has(verifiedEmail)) {
+      recordRateAttempt(adminResetConfirmRateMap, `ip:${clientIp}`, now);
+      return res.status(403).json({
+        success: false,
+        message: 'Only the authorized Super Admin Google account can reset this password.',
+      });
+    }
+
+    const authAgeSec = Math.floor(Date.now() / 1000) - Number(decoded.auth_time || 0);
+    if (authAgeSec > 600) {
+      return res.status(401).json({
+        success: false,
+        message: 'Google verification expired. Please click verify with Google again.',
+      });
+    }
+
+    if (trimmedNew.length < 8) {
+      return res.status(400).json({ success: false, message: 'New password must be at least 8 characters long.' });
+    }
+    if (trimmedConfirm && trimmedNew !== trimmedConfirm) {
+      return res.status(400).json({ success: false, message: 'Passwords do not match.' });
+    }
+
+    serverAdminAuthStore.superAdminPasswordHash = hashPasswordScrypt(trimmedNew);
+    serverAdminAuthStore.passwordInitialized = true;
+    serverAdminAuthStore.passwordSetAt = new Date().toISOString();
+    serverAdminAuthStore.accountStatus = 'active';
+    activeAdminSessionVersion += 1;
+    serverAdminAuthStore.sessionVersion = activeAdminSessionVersion;
+
+    revokeAllAdminSessionsExcept(undefined, 'password_reset');
+    await saveAdminAuthStoreDurable(serverAdminAuthStore);
+
+    const created = createAdminRefreshSession({
+      userId: serverAdminAuthStore.superAdminAccountId,
+      name: 'Aamir',
+      email: serverAdminAuthStore.superAdminEmail,
+      mobile: serverAdminAuthStore.superAdminMobile,
+      role: 'Super Admin',
+      keepSignedIn: true,
+    });
+    await saveAdminSessionsStoreDurable(adminSessionsMap);
+    setAdminRefreshCookies(
+      req,
+      res,
+      created.refreshCookieValue,
+      true,
+      created.session.absoluteExpiresAt
+    );
+
+    return res.json({
+      success: true,
+      token: created.accessToken,
+      session: created.sessionMeta,
+      sessionVersion: activeAdminSessionVersion,
+      user: {
+        id: serverAdminAuthStore.superAdminAccountId,
+        name: 'Aamir',
+        email: serverAdminAuthStore.superAdminEmail,
+        mobile: serverAdminAuthStore.superAdminMobile,
+        role: 'Super Admin',
+        status: 'active',
+      },
+      message: 'New Super Admin password saved and signed in automatically!',
     });
   });
 

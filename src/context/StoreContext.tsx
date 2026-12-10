@@ -15,6 +15,7 @@ import {
   adminFetch,
   readRememberedAdminUsername,
   writeRememberedAdminUsername,
+  writeKeepSignedInPreference,
   broadcastAdminAuthEvent,
   subscribeAdminAuthChannel,
   safeLocalGet,
@@ -938,7 +939,17 @@ interface StoreContextType {
     confirmPassword: string,
     trustDevice?: boolean
   ) => Promise<{ success: boolean; message: string }>;
-  adminGoogleLogin: (email?: string, idToken?: string) => Promise<void> | void;
+  adminGoogleLogin: (
+    email?: string,
+    idToken?: string,
+    trustDevice?: boolean,
+    saveDevice?: boolean
+  ) => Promise<{ success: boolean; message: string }>;
+  adminResetPasswordWithGoogle: (
+    googleIdToken: string,
+    newPassword: string,
+    confirmPassword: string
+  ) => Promise<{ success: boolean; message: string; envManaged?: boolean }>;
   adminLogout: () => void;
   updateAdminPassword: (newPassword: string) => void;
   adminSavedCredentials: { username: string; password?: string; saved: boolean };
@@ -7852,19 +7863,13 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     const maxAttempts = 3;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      // Passive verify first so we don't mistakenly reset inactivity if already expired while browser was closed
-      let res = await verifyAdminSession();
-
-      // If authenticated via cookie without a recent rotation (e.g. fresh reload/restart),
-      // rotate refresh token & mark user active now that the admin explicitly opened the app
-      if (res.status === 'authenticated') {
-        const refreshed = await refreshAdminSession({ active: true });
-        if (refreshed.status === 'authenticated') {
-          res = refreshed;
-        } else if (refreshed.status === 'unauthorized') {
-          res = refreshed;
+      // Refresh endpoint validates inactivity & absolute expiration strictly BEFORE updating lastActivityAt
+      let res = await refreshAdminSession({ active: true });
+      if (res.status === 'network_error') {
+        const verified = await verifyAdminSession();
+        if (verified.status !== 'network_error') {
+          res = verified;
         }
-        // If refresh hit transient network error right after verify succeeded, keep verified session!
       }
 
       if (res.status === 'authenticated' && res.user) {
@@ -7969,6 +7974,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       !isAdminSessionExpired
     ) {
       hasCheckedAdminViewRef.current = true;
+      setIsAdminAuthChecking(true);
       void runAdminSessionBootstrap();
     }
   }, [
@@ -8247,11 +8253,14 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     confirmPasswordInput: string,
     trustDevice = true
   ): Promise<{ success: boolean; message: string }> => {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), 12000) : null;
     try {
       const res = await fetch('/api/admin/setup-password', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'RedMode-Client' },
         credentials: 'include',
+        signal: controller?.signal,
         body: JSON.stringify({
           setupToken: setupTokenInput.trim(),
           password: passwordInput,
@@ -8282,11 +8291,13 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       safeSessionRemove('redmode_admin_expired_pending');
       safeSessionSet('redmode_admin_auth', 'true');
       safeLocalSet(ADMIN_SESSION_HINT_KEY, 'true');
+      writeKeepSignedInPreference(trustDevice);
       if (trustDevice) {
         safeLocalSet('redmode_admin_trusted', 'true');
       } else {
         safeLocalRemove('redmode_admin_trusted');
       }
+      setRememberedAdminUsername('admin', true);
       setIsAdminSessionExpired(false);
       setAdminSessionExpiredReason(null);
       setAdminSessionWarningSeconds(null);
@@ -8298,11 +8309,16 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         success: true,
         message: data.message || 'Super Admin password configured successfully.',
       };
-    } catch {
+    } catch (err: any) {
       return {
         success: false,
-        message: 'Unable to reach authentication server. Please try again.',
+        message:
+          err?.name === 'AbortError'
+            ? 'Server took too long to respond. Please try again.'
+            : 'Unable to reach authentication server. Please try again.',
       };
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
     }
   };
 
@@ -8313,11 +8329,14 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     saveDevice: boolean,
     trustDevice: boolean
   ): Promise<{ success: boolean; message: string }> => {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), 12000) : null;
     try {
       const res = await fetch('/api/admin/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'RedMode-Client' },
         credentials: 'include',
+        signal: controller?.signal,
         body: JSON.stringify({
           username: usernameInput,
           password: passwordInput,
@@ -8362,6 +8381,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       safeSessionRemove('redmode_admin_expired_pending');
       safeSessionSet('redmode_admin_auth', 'true');
       safeLocalSet(ADMIN_SESSION_HINT_KEY, 'true');
+      writeKeepSignedInPreference(trustDevice);
 
       if (trustDevice) {
         safeLocalSet('redmode_admin_trusted', 'true');
@@ -8384,55 +8404,166 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         success: true,
         message: data.message || 'Admin authenticated successfully',
       };
-    } catch {
+    } catch (err: any) {
       return {
         success: false,
-        message: 'Unable to reach authentication server. Please check your connection and try again.',
+        message:
+          err?.name === 'AbortError'
+            ? 'Server timed out while signing in. Please try again or use Google Sign-In.'
+            : 'Unable to reach authentication server. Please check your connection and try again.',
       };
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
     }
   };
 
-  const adminGoogleLogin = async (email?: string, idToken?: string) => {
+  const adminGoogleLogin = async (
+    email?: string,
+    idToken?: string,
+    trustDevice = true,
+    saveDevice = true
+  ): Promise<{ success: boolean; message: string }> => {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), 12000) : null;
     try {
       const res = await fetch('/api/admin/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'RedMode-Client' },
         credentials: 'include',
+        signal: controller?.signal,
         body: JSON.stringify({
           googleEmail: email,
           googleIdToken: idToken,
-          trustDevice: true,
-          keepSignedIn: true,
+          trustDevice,
+          keepSignedIn: trustDevice,
         }),
       });
       const data = await res.json().catch(() => null);
-      if (res.ok && data?.success) {
-        if (data.token) {
-          setAdminSessionToken(String(data.token));
-        }
-        if (data.session) {
-          setAdminSessionMeta(data.session);
-        }
-        if (data.user) {
-          setCurrentAdminUser(data.user);
-          safeLocalSet('redmode_current_admin_user', JSON.stringify(data.user));
-        }
-        const nowStr = String(Date.now());
-        safeSessionSet(ADMIN_LAST_ACTIVITY_KEY, nowStr);
-        safeLocalSet(ADMIN_LAST_ACTIVITY_KEY, nowStr);
-        safeSessionRemove('redmode_admin_expired_pending');
-        safeSessionSet('redmode_admin_auth', 'true');
-        safeLocalSet(ADMIN_SESSION_HINT_KEY, 'true');
-        safeLocalSet('redmode_admin_trusted', 'true');
-        setIsAdminSessionExpired(false);
-        setAdminSessionExpiredReason(null);
-        setAdminSessionWarningSeconds(null);
-        setIsAdminAuthChecking(false);
-        setIsAdminAuthenticated(true);
-        hydrateAdminStaffAndIntegrations(data.user?.role);
+      if (!res.ok || !data?.success) {
+        return {
+          success: false,
+          message: data?.message || 'Google Sign-In verification failed.',
+        };
       }
-    } catch (err) {
-      console.error('Admin Google session exchange failed:', err);
+      if (data.token) {
+        setAdminSessionToken(String(data.token));
+      }
+      if (data.session) {
+        setAdminSessionMeta(data.session);
+      }
+      const authenticatedUser: AdminUser = data.user || INITIAL_ADMIN_USERS[0];
+      setCurrentAdminUser(authenticatedUser);
+      safeLocalSet('redmode_current_admin_user', JSON.stringify(authenticatedUser));
+
+      const nowStr = String(Date.now());
+      safeSessionSet(ADMIN_LAST_ACTIVITY_KEY, nowStr);
+      safeLocalSet(ADMIN_LAST_ACTIVITY_KEY, nowStr);
+      safeSessionRemove('redmode_admin_expired_pending');
+      safeSessionSet('redmode_admin_auth', 'true');
+      safeLocalSet(ADMIN_SESSION_HINT_KEY, 'true');
+      writeKeepSignedInPreference(trustDevice);
+      if (trustDevice) {
+        safeLocalSet('redmode_admin_trusted', 'true');
+      } else {
+        safeLocalRemove('redmode_admin_trusted');
+      }
+      if (saveDevice) {
+        const preferredName =
+          authenticatedUser.role === 'Super Admin' ? 'admin' : authenticatedUser.email || email || '';
+        if (preferredName) {
+          setRememberedAdminUsername(preferredName, true);
+        }
+      }
+      setIsAdminSessionExpired(false);
+      setAdminSessionExpiredReason(null);
+      setAdminSessionWarningSeconds(null);
+      setAdminConnectionError(null);
+      setIsAdminAuthChecking(false);
+      setIsAdminAuthenticated(true);
+      hydrateAdminStaffAndIntegrations(authenticatedUser.role);
+      return {
+        success: true,
+        message: data.message || 'Signed in with Google.',
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        message:
+          err?.name === 'AbortError'
+            ? 'Google Sign-In timed out while contacting the server. Please try again.'
+            : 'Unable to reach authentication server. Please try again.',
+      };
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
+    }
+  };
+
+  const adminResetPasswordWithGoogle = async (
+    googleIdToken: string,
+    newPassword: string,
+    confirmPassword: string
+  ): Promise<{ success: boolean; message: string; envManaged?: boolean }> => {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), 12000) : null;
+    try {
+      const res = await fetch('/api/admin/password-reset/google', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'RedMode-Client' },
+        credentials: 'include',
+        signal: controller?.signal,
+        body: JSON.stringify({
+          googleIdToken,
+          newPassword,
+          confirmPassword,
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.success) {
+        return {
+          success: false,
+          envManaged: Boolean(data?.envManaged),
+          message: data?.message || 'Unable to reset Super Admin password with Google.',
+        };
+      }
+      if (data.token) {
+        setAdminSessionToken(String(data.token));
+      }
+      if (data.session) {
+        setAdminSessionMeta(data.session);
+      }
+      const authenticatedUser: AdminUser = data.user || INITIAL_ADMIN_USERS[0];
+      setCurrentAdminUser(authenticatedUser);
+      const nowStr = String(Date.now());
+      safeLocalSet('redmode_current_admin_user', JSON.stringify(authenticatedUser));
+      safeSessionSet(ADMIN_LAST_ACTIVITY_KEY, nowStr);
+      safeLocalSet(ADMIN_LAST_ACTIVITY_KEY, nowStr);
+      safeSessionRemove('redmode_admin_expired_pending');
+      safeSessionSet('redmode_admin_auth', 'true');
+      safeLocalSet(ADMIN_SESSION_HINT_KEY, 'true');
+      writeKeepSignedInPreference(true);
+      safeLocalSet('redmode_admin_trusted', 'true');
+      setRememberedAdminUsername('admin', true);
+      setIsAdminSessionExpired(false);
+      setAdminSessionExpiredReason(null);
+      setAdminSessionWarningSeconds(null);
+      setAdminConnectionError(null);
+      setIsAdminAuthChecking(false);
+      setIsAdminAuthenticated(true);
+      hydrateAdminStaffAndIntegrations(authenticatedUser.role);
+      return {
+        success: true,
+        message: data.message || 'Password updated and signed in!',
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        message:
+          err?.name === 'AbortError'
+            ? 'Server timed out. Please try again.'
+            : 'Unable to reach authentication server. Please try again.',
+      };
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
     }
   };
 
@@ -8632,6 +8763,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         adminLogin,
         setupInitialAdminPassword,
         adminGoogleLogin,
+        adminResetPasswordWithGoogle,
         adminLogout,
         updateAdminPassword,
         adminSavedCredentials,

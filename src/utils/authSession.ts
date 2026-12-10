@@ -41,6 +41,7 @@ export type AdminAuthBroadcastEvent =
   | { type: 'remember_username'; preference: RememberedUsernamePreference };
 
 const REMEMBERED_USERNAME_KEY = 'redmode_admin_remembered_username';
+const KEEP_SIGNED_IN_PREF_KEY = 'redmode_admin_keep_signed_in_pref';
 const LEGACY_CREDENTIALS_KEY = 'redmode_admin_credentials';
 const AUTH_CHANNEL_NAME = 'redmode_admin_auth_channel';
 
@@ -112,6 +113,18 @@ function purgeLegacyStorageTokens(): void {
 
 purgeLegacyStorageTokens();
 
+// Device-specific "Keep me signed in" checkbox preference (non-secret UI preference, defaults to true)
+export function readKeepSignedInPreference(): boolean {
+  const raw = safeLocalGet(KEEP_SIGNED_IN_PREF_KEY);
+  if (raw === 'false') return false;
+  return true;
+}
+
+export function writeKeepSignedInPreference(keepSignedIn: boolean): boolean {
+  safeLocalSet(KEEP_SIGNED_IN_PREF_KEY, keepSignedIn ? 'true' : 'false');
+  return keepSignedIn;
+}
+
 // Device-specific "Remember username on this device" preference (strictly username only — never password or tokens)
 export function readRememberedAdminUsername(): RememberedUsernamePreference {
   const current = safeLocalGet(REMEMBERED_USERNAME_KEY);
@@ -119,7 +132,7 @@ export function readRememberedAdminUsername(): RememberedUsernamePreference {
     try {
       const parsed = JSON.parse(current);
       const username = typeof parsed?.username === 'string' ? parsed.username.trim() : '';
-      const saved = Boolean(parsed?.saved && username);
+      const saved = Boolean(parsed?.saved);
       if (saved) {
         return { username, saved: true };
       }
@@ -152,7 +165,7 @@ export function writeRememberedAdminUsername(
 ): RememberedUsernamePreference {
   safeLocalRemove(LEGACY_CREDENTIALS_KEY);
   const cleanUsername = String(username || '').trim();
-  if (remember && cleanUsername) {
+  if (remember) {
     const pref: RememberedUsernamePreference = { username: cleanUsername, saved: true };
     safeLocalSet(REMEMBERED_USERNAME_KEY, JSON.stringify(pref));
     broadcastAdminAuthEvent({ type: 'remember_username', preference: pref });

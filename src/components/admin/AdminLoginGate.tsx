@@ -11,12 +11,19 @@ import {
   CheckCircle2,
 } from 'lucide-react';
 import { useStore } from '../../context/StoreContext';
+import { auth, googleProvider, signInWithPopup } from '../../firebase';
+import {
+  readKeepSignedInPreference,
+  writeKeepSignedInPreference,
+} from '../../utils/authSession';
 
 type AdminGateMode = 'login' | 'reset' | 'setup';
 
 export const AdminLoginGate: React.FC = () => {
   const {
     adminLogin,
+    adminGoogleLogin,
+    adminResetPasswordWithGoogle,
     setupInitialAdminPassword,
     adminSavedCredentials,
     setRememberedAdminUsername,
@@ -31,29 +38,35 @@ export const AdminLoginGate: React.FC = () => {
   const [confirmPassword, setConfirmPassword] = useState('');
   const [setupToken, setSetupToken] = useState('');
   const [saveDevice, setSaveDevice] = useState(adminSavedCredentials.saved || false);
-  const [trustDevice, setTrustDevice] = useState(true);
+  const [trustDevice, setTrustDevice] = useState<boolean>(() => readKeepSignedInPreference());
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
   const [successNotice, setSuccessNotice] = useState('');
   const [isLoading, setIsLoading] = useState(false);
+  const [isGoogleLoading, setIsGoogleLoading] = useState(false);
 
   const [setupTokenRequired, setSetupTokenRequired] = useState(true);
   const [claimAvailable, setClaimAvailable] = useState(false);
+  const [envManaged, setEnvManaged] = useState(false);
 
-  // Separate OTP-verified Super Admin Password Reset state
+  // Separate OTP-verified or Google-verified Super Admin Password Reset state
   const [resetIdentifier, setResetIdentifier] = useState('');
   const [resetChallengeId, setResetChallengeId] = useState('');
   const [resetMaskedDest, setResetMaskedDest] = useState('');
   const [resetOtp, setResetOtp] = useState('');
+  const [resetGoogleToken, setResetGoogleToken] = useState('');
+  const [resetGoogleEmail, setResetGoogleEmail] = useState('');
   const [resetNewPassword, setResetNewPassword] = useState('');
   const [resetConfirmPassword, setResetConfirmPassword] = useState('');
 
   // Keep remembered username reliably populated when device preference loads or updates across tabs
   useEffect(() => {
-    if (adminSavedCredentials.saved && adminSavedCredentials.username) {
-      setUsername((prev) => (prev.trim() ? prev : adminSavedCredentials.username));
+    if (adminSavedCredentials.saved) {
       setSaveDevice(true);
-    } else if (!adminSavedCredentials.saved) {
+      if (adminSavedCredentials.username) {
+        setUsername((prev) => (prev.trim() ? prev : adminSavedCredentials.username));
+      }
+    } else {
       setSaveDevice(false);
     }
   }, [adminSavedCredentials.saved, adminSavedCredentials.username]);
@@ -79,7 +92,13 @@ export const AdminLoginGate: React.FC = () => {
     }
 
     let cancelled = false;
-    fetch('/api/admin/auth-status', { method: 'GET', credentials: 'include' })
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), 8000) : null;
+    fetch('/api/admin/auth-status', {
+      method: 'GET',
+      credentials: 'include',
+      signal: controller?.signal,
+    })
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (cancelled || !data?.success) return;
@@ -87,14 +106,20 @@ export const AdminLoginGate: React.FC = () => {
         const canClaim = Boolean(data.claimAvailable);
         setSetupTokenRequired(tokenReq);
         setClaimAvailable(canClaim);
+        setEnvManaged(Boolean(data.envManaged));
         if (!hasUrlToken && data.configured === false && canClaim) {
           setMode('setup');
         }
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        if (timeoutId) clearTimeout(timeoutId);
+      });
 
     return () => {
       cancelled = true;
+      if (timeoutId) clearTimeout(timeoutId);
+      controller?.abort();
     };
   }, []);
 
@@ -107,6 +132,8 @@ export const AdminLoginGate: React.FC = () => {
     if (nextMode !== 'reset') {
       setResetChallengeId('');
       setResetOtp('');
+      setResetGoogleToken('');
+      setResetGoogleEmail('');
       setResetNewPassword('');
       setResetConfirmPassword('');
     }
@@ -114,11 +141,117 @@ export const AdminLoginGate: React.FC = () => {
 
   const handleToggleRememberUsername = (checked: boolean) => {
     setSaveDevice(checked);
-    // Immediately clear saved username from this device when unchecked
     if (!checked) {
       setRememberedAdminUsername('', false);
-    } else if (username.trim()) {
+    } else {
       setRememberedAdminUsername(username.trim(), true);
+    }
+  };
+
+  const handleToggleKeepSignedIn = (checked: boolean) => {
+    setTrustDevice(checked);
+    writeKeepSignedInPreference(checked);
+  };
+
+  const handleGoogleSignIn = async () => {
+    if (isLoading || isGoogleLoading) return;
+    setError('');
+    setSuccessNotice('');
+    setIsGoogleLoading(true);
+    try {
+      googleProvider.setCustomParameters({ prompt: 'select_account' });
+      const cred = await signInWithPopup(auth, googleProvider);
+      const idToken = await cred.user.getIdToken(true);
+      const res = await adminGoogleLogin(
+        cred.user.email || undefined,
+        idToken,
+        trustDevice,
+        saveDevice
+      );
+      if (!res.success) {
+        setError(res.message || 'Google Sign-In could not be verified for admin access.');
+      }
+    } catch (err: any) {
+      const code = String(err?.code || '');
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        setError('Google sign-in popup was closed. Please try again.');
+      } else if (code === 'auth/popup-blocked') {
+        setError('Popup was blocked by browser settings. Please allow popups for this site or sign in with password.');
+      } else if (code === 'auth/unauthorized-domain') {
+        setError('This domain is not authorized in Firebase Auth settings yet. Please add it in Firebase Console or use password login.');
+      } else {
+        setError(err?.message || 'Unable to complete Google Sign-In. Please try again.');
+      }
+    } finally {
+      setIsGoogleLoading(false);
+    }
+  };
+
+  const handleGoogleVerifyForReset = async () => {
+    if (isLoading || isGoogleLoading) return;
+    setError('');
+    setSuccessNotice('');
+    setIsGoogleLoading(true);
+    try {
+      googleProvider.setCustomParameters({ prompt: 'select_account' });
+      const cred = await signInWithPopup(auth, googleProvider);
+      const idToken = await cred.user.getIdToken(true);
+      if (envManaged) {
+        // On envManaged servers, directly sign into admin dashboard using Google
+        const res = await adminGoogleLogin(
+          cred.user.email || undefined,
+          idToken,
+          trustDevice,
+          saveDevice
+        );
+        if (!res.success) {
+          setError(res.message || 'Google account not authorized.');
+        }
+        return;
+      }
+      setResetGoogleToken(idToken);
+      setResetGoogleEmail(cred.user.email || 'Authorized Google Account');
+      setResetChallengeId('');
+      setSuccessNotice('Google account verified! Enter your new Super Admin password below.');
+    } catch (err: any) {
+      const code = String(err?.code || '');
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        setError('Google popup was closed before completing verification.');
+      } else {
+        setError(err?.message || 'Unable to verify with Google right now.');
+      }
+    } finally {
+      setIsGoogleLoading(false);
+    }
+  };
+
+  const handleConfirmGoogleReset = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isLoading) return;
+    const trimmedNew = resetNewPassword.trim();
+    const trimmedConfirm = resetConfirmPassword.trim();
+    if (trimmedNew.length < 8) {
+      setError('New password must be at least 8 characters long.');
+      return;
+    }
+    if (trimmedNew !== trimmedConfirm) {
+      setError('New passwords do not match.');
+      return;
+    }
+    setError('');
+    setSuccessNotice('');
+    setIsLoading(true);
+    try {
+      const result = await adminResetPasswordWithGoogle(
+        resetGoogleToken,
+        trimmedNew,
+        trimmedConfirm
+      );
+      if (!result.success) {
+        setError(result.message || 'Unable to update password.');
+      }
+    } finally {
+      setIsLoading(false);
     }
   };
 
@@ -171,11 +304,14 @@ export const AdminLoginGate: React.FC = () => {
     setError('');
     setSuccessNotice('');
     setIsLoading(true);
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), 12000) : null;
     try {
       const res = await fetch('/api/admin/password-reset/request-otp', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'RedMode-Client' },
         credentials: 'include',
+        signal: controller?.signal,
         body: JSON.stringify({ identifier: cleanId }),
       });
       const data = await res.json().catch(() => null);
@@ -186,9 +322,14 @@ export const AdminLoginGate: React.FC = () => {
       setResetChallengeId(String(data.challengeId));
       setResetMaskedDest(String(data.maskedDestination || 'registered Super Admin mobile'));
       setSuccessNotice(data.message || 'Verification OTP sent to the registered Super Admin mobile.');
-    } catch {
-      setError('Unable to reach authentication server. Please try again.');
+    } catch (err: any) {
+      setError(
+        err?.name === 'AbortError'
+          ? 'Request timed out. Use Verify with Google above for instant access.'
+          : 'Unable to reach authentication server. Please try again.'
+      );
     } finally {
+      if (timeoutId) clearTimeout(timeoutId);
       setIsLoading(false);
     }
   };
@@ -217,11 +358,14 @@ export const AdminLoginGate: React.FC = () => {
     setError('');
     setSuccessNotice('');
     setIsLoading(true);
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), 12000) : null;
     try {
       const res = await fetch('/api/admin/password-reset/confirm', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'RedMode-Client' },
         credentials: 'include',
+        signal: controller?.signal,
         body: JSON.stringify({
           challengeId: resetChallengeId,
           otp: cleanOtp,
@@ -243,16 +387,21 @@ export const AdminLoginGate: React.FC = () => {
       setSuccessNotice(
         data.message || 'Super Admin password updated securely. Please sign in with your new password.'
       );
-    } catch {
-      setError('Unable to reach authentication server. Please try again.');
+    } catch (err: any) {
+      setError(
+        err?.name === 'AbortError'
+          ? 'Server timed out. Please try again.'
+          : 'Unable to reach authentication server. Please try again.'
+      );
     } finally {
+      if (timeoutId) clearTimeout(timeoutId);
       setIsLoading(false);
     }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (isLoading) return;
+    if (isLoading || isGoogleLoading) return;
 
     const trimmedUsername = username.trim();
     const trimmedPassword = password.trim();
@@ -297,7 +446,7 @@ export const AdminLoginGate: React.FC = () => {
                 ? 'Authorized First-Time Setup'
                 : 'First-Time Super Admin Setup'
               : mode === 'reset'
-              ? 'Super Admin Password Recovery'
+              ? 'Reset Password / Quick Access'
               : 'Enterprise Admin Portal'}
           </h1>
           {mode === 'setup' && (
@@ -309,7 +458,7 @@ export const AdminLoginGate: React.FC = () => {
           )}
           {mode === 'reset' && (
             <p className="text-xs text-zinc-500 mt-1">
-              Verify your identity with a one-time code sent exclusively to the registered Super Admin mobile.
+              Verify instantly with your registered Google account or use a 6-digit recovery OTP.
             </p>
           )}
         </div>
@@ -444,7 +593,97 @@ export const AdminLoginGate: React.FC = () => {
             </button>
           </form>
         ) : mode === 'reset' ? (
-          resetChallengeId ? (
+          resetGoogleToken ? (
+            <form onSubmit={handleConfirmGoogleReset} className="p-6 space-y-4">
+              {error && (
+                <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-rose-700 text-xs font-medium flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{error}</span>
+                </div>
+              )}
+              {successNotice && (
+                <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-emerald-800 text-xs font-medium flex items-start gap-2">
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{successNotice}</span>
+                </div>
+              )}
+
+              <div className="p-3 bg-zinc-50 border border-zinc-200 rounded-xl text-xs text-zinc-700">
+                Verified Google Account: <strong className="text-zinc-900">{resetGoogleEmail}</strong>
+              </div>
+
+              <div>
+                <label htmlFor="google-reset-new-password" className="block text-xs font-medium text-zinc-800 mb-1.5">
+                  New Super Admin Password (min 8 characters)
+                </label>
+                <div className="relative">
+                  <Lock className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    id="google-reset-new-password"
+                    type={showPassword ? 'text' : 'password'}
+                    value={resetNewPassword}
+                    onChange={(e) => {
+                      setResetNewPassword(e.target.value);
+                      if (error) setError('');
+                    }}
+                    required
+                    minLength={8}
+                    autoComplete="new-password"
+                    placeholder="Enter new password"
+                    className="w-full pl-10 pr-10 py-2.5 rounded-xl border border-zinc-200 text-sm text-zinc-900 placeholder:text-zinc-400 focus:outline-none focus:border-[#D91E2A] focus:ring-2 focus:ring-[#D91E2A]/15 transition-all bg-white"
+                    autoFocus
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword(!showPassword)}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 p-1 text-zinc-400 hover:text-zinc-700 transition-colors cursor-pointer"
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  >
+                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label htmlFor="google-reset-confirm-password" className="block text-xs font-medium text-zinc-800 mb-1.5">
+                  Confirm New Password
+                </label>
+                <div className="relative">
+                  <Lock className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    id="google-reset-confirm-password"
+                    type={showPassword ? 'text' : 'password'}
+                    value={resetConfirmPassword}
+                    onChange={(e) => {
+                      setResetConfirmPassword(e.target.value);
+                      if (error) setError('');
+                    }}
+                    required
+                    minLength={8}
+                    autoComplete="new-password"
+                    placeholder="Re-enter new password"
+                    className="w-full pl-10 pr-3.5 py-2.5 rounded-xl border border-zinc-200 text-sm text-zinc-900 placeholder:text-zinc-400 focus:outline-none focus:border-[#D91E2A] focus:ring-2 focus:ring-[#D91E2A]/15 transition-all bg-white"
+                  />
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={isLoading}
+                className="w-full py-3 px-4 bg-[#D91E2A] hover:bg-[#B91822] active:scale-[0.99] disabled:opacity-60 text-white text-sm font-semibold rounded-xl shadow-xs transition-all flex items-center justify-center cursor-pointer"
+              >
+                <span>{isLoading ? 'Saving Password...' : 'Save Password & Sign In \u2192'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => switchMode('login')}
+                className="w-full py-2 text-xs font-medium text-zinc-600 hover:text-zinc-900 transition-colors cursor-pointer"
+              >
+                Back to Admin Sign In
+              </button>
+            </form>
+          ) : resetChallengeId ? (
             <form onSubmit={handleConfirmPasswordReset} className="p-6 space-y-4">
               {error && (
                 <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-rose-700 text-xs font-medium flex items-center gap-2">
@@ -559,6 +798,47 @@ export const AdminLoginGate: React.FC = () => {
                 </div>
               )}
 
+              <button
+                type="button"
+                onClick={handleGoogleVerifyForReset}
+                disabled={isGoogleLoading || isLoading}
+                className="w-full py-2.5 px-4 bg-zinc-900 hover:bg-black disabled:opacity-60 text-white text-xs font-semibold rounded-xl transition-all flex items-center justify-center gap-2.5 cursor-pointer"
+              >
+                <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                  <path
+                    fill="#EA4335"
+                    d="M12 5c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 1.79 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.91 6.16-4.91z"
+                  />
+                  <path
+                    fill="#4285F4"
+                    d="M23.49 12.27c0-.79-.07-1.54-.19-2.27H12v4.51h6.47c-.29 1.48-1.14 2.73-2.4 3.58l3.7 2.87c2.16-1.99 3.72-4.92 3.72-8.69z"
+                  />
+                  <path
+                    fill="#FBBC05"
+                    d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l3.66-2.84z"
+                  />
+                  <path
+                    fill="#34A853"
+                    d="M12 23c3.24 0 5.95-1.08 7.93-2.91l-3.7-2.87c-1.08.72-2.45 1.16-4.23 1.16-2.86 0-5.29-2.31-6.16-4.91H2.18v2.84C3.99 20.53 7.7 23 12 23z"
+                  />
+                </svg>
+                <span>
+                  {isGoogleLoading
+                    ? 'Verifying Google Account...'
+                    : envManaged
+                    ? 'Sign In Instantly with Google'
+                    : 'Verify with Google & Set New Password'}
+                </span>
+              </button>
+
+              <div className="relative flex items-center py-1">
+                <div className="flex-grow border-t border-zinc-200" />
+                <span className="shrink mx-3 text-[11px] font-medium text-zinc-400 uppercase tracking-wider">
+                  or reset via mobile OTP
+                </span>
+                <div className="flex-grow border-t border-zinc-200" />
+              </div>
+
               <div>
                 <label htmlFor="reset-admin-identifier" className="block text-xs font-medium text-zinc-800 mb-1.5">
                   Super Admin Username or Registered Email
@@ -583,7 +863,7 @@ export const AdminLoginGate: React.FC = () => {
 
               <button
                 type="submit"
-                disabled={isLoading}
+                disabled={isLoading || isGoogleLoading}
                 className="w-full py-3 px-4 bg-[#D91E2A] hover:bg-[#B91822] active:scale-[0.99] disabled:opacity-60 text-white text-sm font-semibold rounded-xl shadow-xs transition-all flex items-center justify-center cursor-pointer"
               >
                 <span>{isLoading ? 'Sending Verification OTP...' : 'Send Recovery OTP to Registered Mobile'}</span>
@@ -599,7 +879,7 @@ export const AdminLoginGate: React.FC = () => {
             </form>
           )
         ) : (
-          /* Standard Admin Username & Password Login Form */
+          /* Standard Admin Username & Password Login Form + 1-Click Google Sign-In */
           <form onSubmit={handleSubmit} className="p-6 space-y-4">
             {error && (
               <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-rose-700 text-xs font-medium flex items-center gap-2">
@@ -613,6 +893,43 @@ export const AdminLoginGate: React.FC = () => {
                 <span>{successNotice}</span>
               </div>
             )}
+
+            <button
+              type="button"
+              onClick={handleGoogleSignIn}
+              disabled={isLoading || isGoogleLoading}
+              className="w-full py-2.5 px-4 bg-white hover:bg-zinc-50 active:scale-[0.99] disabled:opacity-60 border border-zinc-200 text-zinc-800 text-sm font-medium rounded-xl shadow-2xs transition-all flex items-center justify-center gap-2.5 cursor-pointer"
+            >
+              <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                <path
+                  fill="#EA4335"
+                  d="M12 5c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 1.79 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.91 6.16-4.91z"
+                />
+                <path
+                  fill="#4285F4"
+                  d="M23.49 12.27c0-.79-.07-1.54-.19-2.27H12v4.51h6.47c-.29 1.48-1.14 2.73-2.4 3.58l3.7 2.87c2.16-1.99 3.72-4.92 3.72-8.69z"
+                />
+                <path
+                  fill="#FBBC05"
+                  d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l3.66-2.84z"
+                />
+                <path
+                  fill="#34A853"
+                  d="M12 23c3.24 0 5.95-1.08 7.93-2.91l-3.7-2.87c-1.08.72-2.45 1.16-4.23 1.16-2.86 0-5.29-2.31-6.16-4.91H2.18v2.84C3.99 20.53 7.7 23 12 23z"
+                />
+              </svg>
+              <span>
+                {isGoogleLoading ? 'Signing in with Google...' : 'Continue with Google'}
+              </span>
+            </button>
+
+            <div className="relative flex items-center py-0.5">
+              <div className="flex-grow border-t border-zinc-200" />
+              <span className="shrink mx-3 text-[11px] font-medium text-zinc-400 uppercase tracking-wider">
+                or sign in with password
+              </span>
+              <div className="flex-grow border-t border-zinc-200" />
+            </div>
 
             <div>
               <label
@@ -628,7 +945,11 @@ export const AdminLoginGate: React.FC = () => {
                   type="text"
                   value={username}
                   onChange={(e) => {
-                    setUsername(e.target.value);
+                    const nextVal = e.target.value;
+                    setUsername(nextVal);
+                    if (saveDevice) {
+                      setRememberedAdminUsername(nextVal, true);
+                    }
                     if (error) setError('');
                   }}
                   required
@@ -705,7 +1026,7 @@ export const AdminLoginGate: React.FC = () => {
                   id="keep-admin-signed-in"
                   type="checkbox"
                   checked={trustDevice}
-                  onChange={(e) => setTrustDevice(e.target.checked)}
+                  onChange={(e) => handleToggleKeepSignedIn(e.target.checked)}
                   className="w-4 h-4 mt-0.5 accent-[#D91E2A] rounded border-zinc-300 cursor-pointer"
                 />
                 <div>
@@ -721,7 +1042,7 @@ export const AdminLoginGate: React.FC = () => {
 
             <button
               type="submit"
-              disabled={isLoading}
+              disabled={isLoading || isGoogleLoading}
               className="w-full py-3 px-4 mt-1 bg-[#D91E2A] hover:bg-[#B91822] active:scale-[0.99] disabled:opacity-60 text-white text-sm font-semibold rounded-xl shadow-xs transition-all flex items-center justify-center cursor-pointer"
             >
               <span>

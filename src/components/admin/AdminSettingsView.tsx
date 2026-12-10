@@ -288,13 +288,29 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
   // -------------------------------------------------------------
   // 2. SECURITY STATE
   // -------------------------------------------------------------
-  const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
-  const [showCurrentPassword, setShowCurrentPassword] = useState(false);
   const [showNewPassword, setShowNewPassword] = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
+  const [isUpdatingPassword, setIsUpdatingPassword] = useState(false);
+  const [envPasswordManaged, setEnvPasswordManaged] = useState(false);
   const [isLoggedOutOtherDevices, setIsLoggedOutOtherDevices] = useState(false);
+
+  useEffect(() => {
+    if (activeSection !== 'security') return;
+    let cancelled = false;
+    fetch('/api/admin/auth-status', { method: 'GET', credentials: 'include' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!cancelled && data?.success) {
+          setEnvPasswordManaged(Boolean(data.envManaged));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSection]);
 
   const getAdminAuthHeaders = (): Record<string, string> => {
     return buildAdminAuthHeaders(true);
@@ -302,32 +318,38 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
 
   const handleUpdatePassword = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!currentPassword.trim()) {
-      showStatus('Please enter your current security password.', 'error');
-      return;
-    }
-    if (newPassword.length < 8) {
+    if (isUpdatingPassword) return;
+    const trimmedNew = newPassword.trim();
+    const trimmedConfirm = confirmPassword.trim();
+    if (trimmedNew.length < 8) {
       showStatus('New password must be at least 8 characters long.', 'error');
       return;
     }
-    if (newPassword !== confirmPassword) {
+    if (trimmedNew !== trimmedConfirm) {
       showStatus('New password and confirmation password do not match.', 'error');
       return;
     }
 
+    setIsUpdatingPassword(true);
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), 12000) : null;
     try {
       const res = await fetch('/api/admin/change-password', {
         method: 'POST',
         headers: getAdminAuthHeaders(),
         credentials: 'include',
+        signal: controller?.signal,
         body: JSON.stringify({
-          currentPassword: currentPassword.trim(),
-          newPassword: newPassword.trim(),
+          newPassword: trimmedNew,
+          confirmPassword: trimmedConfirm,
         }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.success) {
-        showStatus(data.message || 'Current password does not match existing credentials.', 'error');
+        if (data?.envManaged) {
+          setEnvPasswordManaged(true);
+        }
+        showStatus(data.message || 'Unable to update admin password. Please try again.', 'error');
         return;
       }
 
@@ -335,12 +357,19 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
         setAdminSessionToken(String(data.token));
       }
 
-      setCurrentPassword('');
       setNewPassword('');
       setConfirmPassword('');
-      showStatus('Security password updated on server and all other sessions invalidated! 🔒');
+      showStatus('New password saved! You can now log in directly with this password. 🔒');
     } catch (err: any) {
-      showStatus(err?.message || 'Failed to update security password on server.', 'error');
+      showStatus(
+        err?.name === 'AbortError'
+          ? 'Server timed out while saving password. Please try again.'
+          : err?.message || 'Failed to update security password on server.',
+        'error'
+      );
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
+      setIsUpdatingPassword(false);
     }
   };
 
@@ -1272,48 +1301,38 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
             <div className="border-b border-slate-100 pb-4">
               <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
                 <Key className="w-4 h-4 text-slate-700" />
-                <span>Change Password</span>
+                <span>Set / Update Admin Password</span>
               </h3>
               <p className="text-xs text-slate-500 mt-0.5">
-                Keep your store protected with a secure and unique administrator password.
+                Enter your new password directly below to save it immediately (no old password required).
               </p>
             </div>
 
+            {envPasswordManaged && (
+              <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 flex items-start gap-2.5">
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                <span>
+                  This deployment currently has <code className="font-mono font-semibold">ADMIN_MASTER_PASSWORD</code> set in server secrets, which overrides saved passwords. Use <strong>Continue with Google</strong> on the login page or remove <code className="font-mono font-semibold">ADMIN_MASTER_PASSWORD</code> from Cloud Run Secrets to manage passwords directly here.
+                </span>
+              </div>
+            )}
+
             <div className="space-y-4 max-w-lg">
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                  Current Password <span className="text-rose-500">*</span>
-                </label>
-                <div className="relative">
-                  <input
-                    type={showCurrentPassword ? 'text' : 'password'}
-                    required
-                    value={currentPassword}
-                    onChange={(e) => setCurrentPassword(e.target.value)}
-                    placeholder="Enter current password"
-                    className="w-full text-xs px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:border-slate-900 outline-none pr-10"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowCurrentPassword(!showCurrentPassword)}
-                    className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
-                  >
-                    {showCurrentPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                <label htmlFor="admin-settings-new-password" className="block text-xs font-bold text-slate-700 mb-1.5">
                   New Password <span className="text-rose-500">*</span>
                 </label>
                 <div className="relative">
                   <input
+                    id="admin-settings-new-password"
+                    name="new-password"
                     type={showNewPassword ? 'text' : 'password'}
                     required
+                    minLength={8}
+                    autoComplete="new-password"
                     value={newPassword}
                     onChange={(e) => setNewPassword(e.target.value)}
-                    placeholder="At least 6 characters"
+                    placeholder="At least 8 characters"
                     className="w-full text-xs px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:border-slate-900 outline-none pr-10"
                   />
                   <button
@@ -1327,16 +1346,20 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
               </div>
 
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                <label htmlFor="admin-settings-confirm-password" className="block text-xs font-bold text-slate-700 mb-1.5">
                   Confirm New Password <span className="text-rose-500">*</span>
                 </label>
                 <div className="relative">
                   <input
+                    id="admin-settings-confirm-password"
+                    name="confirm-new-password"
                     type={showConfirmPassword ? 'text' : 'password'}
                     required
+                    minLength={8}
+                    autoComplete="new-password"
                     value={confirmPassword}
                     onChange={(e) => setConfirmPassword(e.target.value)}
-                    placeholder="Confirm new password"
+                    placeholder="Re-enter new password"
                     className="w-full text-xs px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:border-slate-900 outline-none pr-10"
                   />
                   <button
@@ -1353,9 +1376,10 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
             <div className="pt-2 flex justify-start">
               <button
                 type="submit"
-                className="px-6 py-2.5 bg-slate-900 hover:bg-black text-white text-xs font-bold rounded-xl transition shadow-sm cursor-pointer"
+                disabled={isUpdatingPassword}
+                className="px-6 py-2.5 bg-slate-900 hover:bg-black disabled:opacity-60 text-white text-xs font-bold rounded-xl transition shadow-sm cursor-pointer"
               >
-                Update Password
+                {isUpdatingPassword ? 'Saving Password...' : 'Save New Password'}
               </button>
             </div>
           </form>

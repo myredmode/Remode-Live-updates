@@ -3,6 +3,7 @@ import path from 'path';
 import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { initializeApp, getApps, getApp } from 'firebase-admin/app';
+import { getAuth, type DecodedIdToken } from 'firebase-admin/auth';
 import { FieldValue, getFirestore, type Firestore } from 'firebase-admin/firestore';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -124,6 +125,43 @@ function noteFirestoreError(context: string, err: any) {
     } else {
       console.warn(`[Firestore Admin] ${context} failed (falling back to local cache): ${msg}`);
     }
+  }
+}
+
+export async function verifyFirebaseIdToken(
+  idToken: string
+): Promise<DecodedIdToken | null> {
+  const cleanToken = String(idToken || '').trim();
+  if (!cleanToken) return null;
+  const cfg = loadedConfig.projectId ? loadedConfig : readFirebaseConfig();
+  const projectId = (process.env.GOOGLE_CLOUD_PROJECT || cfg.projectId || '').trim();
+  if (!projectId || projectId === 'remixed-project-id') {
+    return null;
+  }
+  try {
+    const app = getApps().length > 0 ? getApp() : initializeApp({ projectId });
+    return await getAuth(app).verifyIdToken(cleanToken);
+  } catch (err: any) {
+    console.warn('[Firebase Auth] verifyIdToken failed:', err?.message || err);
+    return null;
+  }
+}
+
+async function withFirestoreTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  onTimeoutValue: T
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((resolve) => {
+        timer = setTimeout(() => resolve(onTimeoutValue), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
@@ -764,22 +802,26 @@ export async function checkDistributedRateLimitInFirestore(
   const ref = db.collection('rate_limits').doc(`rl_${hash}`);
   const now = Date.now();
   try {
-    const out = await db.runTransaction(async (tx) => {
-      const snap = await tx.get(ref);
-      const data = snap.exists ? (snap.data() as any) : null;
-      if (!data || typeof data.resetAt !== 'number' || data.resetAt <= now) {
-        const nextReset = now + windowMs;
-        tx.set(ref, { count: 1, resetAt: nextReset, updatedAt: now });
-        return { allowed: true, remaining: Math.max(0, maxRequests - 1), resetAt: nextReset };
-      }
-      const nextCount = Number(data.count || 0) + 1;
-      if (nextCount > maxRequests) {
-        return { allowed: false, remaining: 0, resetAt: data.resetAt };
-      }
-      tx.set(ref, { count: nextCount, resetAt: data.resetAt, updatedAt: now }, { merge: true });
-      return { allowed: true, remaining: Math.max(0, maxRequests - nextCount), resetAt: data.resetAt };
-    });
-    firestoreConnected = true;
+    const out = await withFirestoreTimeout(
+      db.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        const data = snap.exists ? (snap.data() as any) : null;
+        if (!data || typeof data.resetAt !== 'number' || data.resetAt <= now) {
+          const nextReset = now + windowMs;
+          tx.set(ref, { count: 1, resetAt: nextReset, updatedAt: now });
+          return { allowed: true, remaining: Math.max(0, maxRequests - 1), resetAt: nextReset };
+        }
+        const nextCount = Number(data.count || 0) + 1;
+        if (nextCount > maxRequests) {
+          return { allowed: false, remaining: 0, resetAt: data.resetAt };
+        }
+        tx.set(ref, { count: nextCount, resetAt: data.resetAt, updatedAt: now }, { merge: true });
+        return { allowed: true, remaining: Math.max(0, maxRequests - nextCount), resetAt: data.resetAt };
+      }),
+      2500,
+      null
+    );
+    if (out) firestoreConnected = true;
     return out;
   } catch (err: any) {
     noteFirestoreError('checkDistributedRateLimitInFirestore', err);
@@ -876,7 +918,12 @@ export async function fetchAdminAuthFromFirestore(): Promise<Record<string, any>
   const db = getAdminFirestore();
   if (!db) return null;
   try {
-    const snap = await db.collection('settings_private').doc('admin_auth').get();
+    const snap = await withFirestoreTimeout(
+      db.collection('settings_private').doc('admin_auth').get(),
+      3000,
+      null as any
+    );
+    if (!snap) return null;
     firestoreConnected = true;
     return snap.exists ? (snap.data() as Record<string, any>) : null;
   } catch (err: any) {
@@ -893,9 +940,13 @@ export async function persistAdminAuthToFirestore(authStore: Record<string, any>
       ...authStore,
       updatedAt: new Date().toISOString(),
     });
-    await db.collection('settings_private').doc('admin_auth').set(clean);
-    firestoreConnected = true;
-    return true;
+    const ok = await withFirestoreTimeout(
+      db.collection('settings_private').doc('admin_auth').set(clean).then(() => true),
+      3500,
+      false
+    );
+    if (ok) firestoreConnected = true;
+    return ok;
   } catch (err: any) {
     noteFirestoreError('persistAdminAuthToFirestore', err);
     return false;
@@ -906,7 +957,12 @@ export async function fetchAdminSessionsFromFirestore(): Promise<any[] | null> {
   const db = getAdminFirestore();
   if (!db) return null;
   try {
-    const snap = await db.collection('settings_private').doc('admin_sessions').get();
+    const snap = await withFirestoreTimeout(
+      db.collection('settings_private').doc('admin_sessions').get(),
+      3000,
+      null as any
+    );
+    if (!snap) return null;
     firestoreConnected = true;
     if (!snap.exists) return null;
     const data = snap.data();
@@ -922,12 +978,20 @@ export async function persistAdminSessionsToFirestore(sessions: any[]): Promise<
   if (!db || !Array.isArray(sessions)) return false;
   try {
     const cleanSessions = stripUndefinedDeep(sessions.slice(-200));
-    await db.collection('settings_private').doc('admin_sessions').set({
-      sessions: cleanSessions,
-      updatedAt: new Date().toISOString(),
-    });
-    firestoreConnected = true;
-    return true;
+    const ok = await withFirestoreTimeout(
+      db
+        .collection('settings_private')
+        .doc('admin_sessions')
+        .set({
+          sessions: cleanSessions,
+          updatedAt: new Date().toISOString(),
+        })
+        .then(() => true),
+      3500,
+      false
+    );
+    if (ok) firestoreConnected = true;
+    return ok;
   } catch (err: any) {
     noteFirestoreError('persistAdminSessionsToFirestore', err);
     return false;
