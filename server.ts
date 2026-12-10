@@ -1650,7 +1650,7 @@ async function startServer() {
   );
   app.use(express.urlencoded({ extended: true, limit: '25mb' }));
 
-  // Hardened HTTP security headers + CSP Report-Only + safe HTTPS HSTS
+  // Hardened HTTP security headers + enforced CSP + safe HTTPS HSTS
   app.use((req: Request, res: Response, next: express.NextFunction) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
@@ -1659,15 +1659,15 @@ async function startServer() {
       res.setHeader('Strict-Transport-Security', 'max-age=31536000');
     }
     res.setHeader(
-      'Content-Security-Policy-Report-Only',
+      'Content-Security-Policy',
       [
         "default-src 'self'",
         "script-src 'self' 'unsafe-inline' https://checkout.razorpay.com https://www.paypal.com https://www.sandbox.paypal.com https://apis.google.com",
         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
         "font-src 'self' https://fonts.gstatic.com data:",
-        "img-src 'self' data: blob: https://images.unsplash.com https://*.googleusercontent.com https://checkout.razorpay.com https://www.paypalobjects.com",
-        "connect-src 'self' https://api.razorpay.com https://lumberjack.razorpay.com https://api-m.paypal.com https://api-m.sandbox.paypal.com https://firestore.googleapis.com https://identitytoolkit.googleapis.com https://ipapi.co",
-        "frame-src 'self' https://api.razorpay.com https://checkout.razorpay.com https://www.paypal.com https://www.sandbox.paypal.com",
+        "img-src 'self' data: blob: https:",
+        "connect-src 'self' https://api.razorpay.com https://lumberjack.razorpay.com https://api-m.paypal.com https://api-m.sandbox.paypal.com https://firestore.googleapis.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://www.googleapis.com https://firebasestorage.googleapis.com https://ipapi.co",
+        "frame-src 'self' https://api.razorpay.com https://checkout.razorpay.com https://www.paypal.com https://www.sandbox.paypal.com https://*.firebaseapp.com https://accounts.google.com",
         "object-src 'none'",
         "base-uri 'self'",
         'report-uri /api/csp-report',
@@ -1857,21 +1857,51 @@ async function startServer() {
       .split(',')[0]
       .trim();
 
-  // Safe non-sensitive status endpoint (NEVER exposes setup tokens or triggers open public password setup)
+  const checkDistributedAttemptLimit = async (
+    bucketKey: string,
+    maxRequests: number,
+    windowMs: number
+  ): Promise<{ allowed: boolean; retryAfterSec: number }> => {
+    if (!isServerFirestoreEnabled()) {
+      return { allowed: true, retryAfterSec: 0 };
+    }
+    const dist = await checkDistributedRateLimitInFirestore(bucketKey, maxRequests, windowMs);
+    if (!dist || dist.allowed) {
+      return { allowed: true, retryAfterSec: 0 };
+    }
+    return {
+      allowed: false,
+      retryAfterSec: Math.max(1, Math.ceil((dist.resetAt - Date.now()) / 1000)),
+    };
+  };
+
+  // Safe non-sensitive status endpoint (NEVER exposes setup tokens or passwords)
   app.get('/api/admin/auth-status', async (_req: Request, res: Response) => {
     await ensureAdminAuthHydrated();
     const envPasswordConfigured = Boolean((process.env.ADMIN_MASTER_PASSWORD || '').trim());
     const hasConfiguredPassword = Boolean(
       serverAdminAuthStore.passwordInitialized && serverAdminAuthStore.superAdminPasswordHash
     );
+    const envSetupTokenConfigured = (process.env.ADMIN_INITIAL_SETUP_TOKEN || '').trim().length >= 16;
+    const storedSetup = serverAdminAuthStore.setupAuthorization;
+    const hasActiveStoredToken = Boolean(
+      storedSetup &&
+        !storedSetup.consumed &&
+        storedSetup.targetAccountId === serverAdminAuthStore.superAdminAccountId &&
+        Date.now() <= Number(storedSetup.expiresAt || 0)
+    );
+    const setupTokenRequired = envSetupTokenConfigured || hasActiveStoredToken;
+    const configured = envPasswordConfigured || hasConfiguredPassword;
     return res.json({
       success: true,
-      configured: envPasswordConfigured || hasConfiguredPassword,
+      configured,
+      claimAvailable: !configured && !setupTokenRequired,
+      setupTokenRequired,
       recoverySupported: !envPasswordConfigured,
     });
   });
 
-  // Token-Authorized, Single-Use, Expiring, Account-Bound First-Time Super Admin Password Setup
+  // First-Time Super Admin Password Setup (Atomically hashes via scrypt and permanently locks once claimed)
   app.post('/api/admin/setup-password', async (req: Request, res: Response) => {
     if (!verifyCsrfOriginOrHeader(req)) {
       return res.status(403).json({
@@ -1885,6 +1915,14 @@ async function startServer() {
     const setupIpRec = adminSetupAttempts[`ip:${clientIp}`];
     if (setupIpRec && now < setupIpRec.resetAt && setupIpRec.count >= 5) {
       const waitMin = Math.max(1, Math.ceil((setupIpRec.resetAt - now) / 60000));
+      return res.status(429).json({
+        success: false,
+        message: `Too many setup attempts. Please wait ${waitMin} minute(s) and try again.`,
+      });
+    }
+    const distSetupLimit = await checkDistributedAttemptLimit(`admin_setup:${clientIp}`, 5, 15 * 60 * 1000);
+    if (!distSetupLimit.allowed) {
+      const waitMin = Math.max(1, Math.ceil(distSetupLimit.retryAfterSec / 60));
       return res.status(429).json({
         success: false,
         message: `Too many setup attempts. Please wait ${waitMin} minute(s) and try again.`,
@@ -1921,14 +1959,6 @@ async function startServer() {
     const headerSetupToken = String(req.headers['x-admin-setup-token'] || '').trim();
     const rawSetupToken = String(bodySetupToken || headerSetupToken || '').trim();
 
-    if (!rawSetupToken || rawSetupToken.length < 16) {
-      recordRateAttempt(adminSetupAttempts, `ip:${clientIp}`, now);
-      return res.status(401).json({
-        success: false,
-        message: 'A valid one-time administrator setup token is required.',
-      });
-    }
-
     // Enforce account binding: reject any attempt to target a different or arbitrary admin account
     const requestedAccountId = String(accountId || '').trim();
     const requestedUsername = String(username || '').trim().toLowerCase();
@@ -1946,57 +1976,74 @@ async function startServer() {
       recordRateAttempt(adminSetupAttempts, `ip:${clientIp}`, now);
       return res.status(403).json({
         success: false,
-        message: 'Setup token is not authorized for the specified account.',
+        message: 'Setup is not authorized for the specified account.',
       });
     }
 
-    const incomingTokenHash = hashSessionSecret(rawSetupToken);
-    if (serverAdminAuthStore.setupConsumedTokens[incomingTokenHash]) {
-      recordRateAttempt(adminSetupAttempts, `ip:${clientIp}`, now);
-      return res.status(403).json({
-        success: false,
-        message: 'This setup token has already been used.',
-      });
-    }
-
-    let tokenAuthorized = false;
-
-    // Path A: Server-issued expiring setupAuthorization record bound to admin-super-1
     const storedSetup = serverAdminAuthStore.setupAuthorization;
-    if (
+    const hasActiveStoredToken = Boolean(
       storedSetup &&
-      !storedSetup.consumed &&
-      storedSetup.targetAccountId === serverAdminAuthStore.superAdminAccountId &&
-      now <= Number(storedSetup.expiresAt || 0) &&
-      timingSafeStringEqual(incomingTokenHash, storedSetup.tokenHash)
-    ) {
-      tokenAuthorized = true;
-    }
-
-    // Path B: Server-provisioned ADMIN_INITIAL_SETUP_TOKEN environment secret (single-use, optional expiry)
+        !storedSetup.consumed &&
+        storedSetup.targetAccountId === serverAdminAuthStore.superAdminAccountId &&
+        now <= Number(storedSetup.expiresAt || 0)
+    );
     const envSetupToken = (process.env.ADMIN_INITIAL_SETUP_TOKEN || '').trim();
-    if (!tokenAuthorized && envSetupToken.length >= 16) {
-      const envExpiryRaw = (process.env.ADMIN_INITIAL_SETUP_TOKEN_EXPIRES_AT || '').trim();
-      let envNotExpired = true;
-      if (envExpiryRaw) {
-        const parsedExpiry = /^\d+$/.test(envExpiryRaw)
-          ? Number(envExpiryRaw)
-          : Date.parse(envExpiryRaw);
-        if (!Number.isNaN(parsedExpiry) && now > parsedExpiry) {
-          envNotExpired = false;
-        }
+    const setupTokenRequired = envSetupToken.length >= 16 || hasActiveStoredToken;
+
+    let incomingTokenHash = '';
+    if (setupTokenRequired) {
+      if (!rawSetupToken || rawSetupToken.length < 16) {
+        recordRateAttempt(adminSetupAttempts, `ip:${clientIp}`, now);
+        return res.status(401).json({
+          success: false,
+          message: 'A valid one-time administrator setup token is required.',
+        });
       }
-      if (envNotExpired && timingSafeStringEqual(rawSetupToken, envSetupToken)) {
+
+      incomingTokenHash = hashSessionSecret(rawSetupToken);
+      if (serverAdminAuthStore.setupConsumedTokens[incomingTokenHash]) {
+        recordRateAttempt(adminSetupAttempts, `ip:${clientIp}`, now);
+        return res.status(403).json({
+          success: false,
+          message: 'This setup token has already been used.',
+        });
+      }
+
+      let tokenAuthorized = false;
+
+      // Path A: Server-issued expiring setupAuthorization record bound to admin-super-1
+      if (
+        hasActiveStoredToken &&
+        storedSetup &&
+        timingSafeStringEqual(incomingTokenHash, storedSetup.tokenHash)
+      ) {
         tokenAuthorized = true;
       }
-    }
 
-    if (!tokenAuthorized) {
-      recordRateAttempt(adminSetupAttempts, `ip:${clientIp}`, now);
-      return res.status(403).json({
-        success: false,
-        message: 'Invalid, expired, or unauthorized administrator setup token.',
-      });
+      // Path B: Server-provisioned ADMIN_INITIAL_SETUP_TOKEN environment secret (single-use, optional expiry)
+      if (!tokenAuthorized && envSetupToken.length >= 16) {
+        const envExpiryRaw = (process.env.ADMIN_INITIAL_SETUP_TOKEN_EXPIRES_AT || '').trim();
+        let envNotExpired = true;
+        if (envExpiryRaw) {
+          const parsedExpiry = /^\d+$/.test(envExpiryRaw)
+            ? Number(envExpiryRaw)
+            : Date.parse(envExpiryRaw);
+          if (!Number.isNaN(parsedExpiry) && now > parsedExpiry) {
+            envNotExpired = false;
+          }
+        }
+        if (envNotExpired && timingSafeStringEqual(rawSetupToken, envSetupToken)) {
+          tokenAuthorized = true;
+        }
+      }
+
+      if (!tokenAuthorized) {
+        recordRateAttempt(adminSetupAttempts, `ip:${clientIp}`, now);
+        return res.status(403).json({
+          success: false,
+          message: 'Invalid, expired, or unauthorized administrator setup token.',
+        });
+      }
     }
 
     const trimmedPass = String(password).trim();
@@ -2020,7 +2067,9 @@ async function startServer() {
     serverAdminAuthStore.passwordInitialized = true;
     serverAdminAuthStore.passwordSetAt = nowIso;
     serverAdminAuthStore.accountStatus = 'active';
-    serverAdminAuthStore.setupConsumedTokens[incomingTokenHash] = nowIso;
+    if (incomingTokenHash) {
+      serverAdminAuthStore.setupConsumedTokens[incomingTokenHash] = nowIso;
+    }
     if (serverAdminAuthStore.setupAuthorization) {
       serverAdminAuthStore.setupAuthorization = {
         ...serverAdminAuthStore.setupAuthorization,
@@ -2066,11 +2115,11 @@ async function startServer() {
         role: 'Super Admin',
         status: 'active',
       },
-      message: 'Super Admin password configured securely. One-time setup token has been invalidated.',
+      message: 'Super Admin password configured securely. Initial setup is now locked.',
     });
   });
 
-  // Admin Login (Strictly verifies credentials — NEVER redirects to unauthenticated password setup)
+  // Admin Login (Strictly verifies credentials — rate-limited in memory and Firestore)
   app.post('/api/admin/login', async (req: Request, res: Response) => {
     const clientIp = getClientIp(req);
     const now = Date.now();
@@ -2080,6 +2129,14 @@ async function startServer() {
       return res.status(429).json({
         success: false,
         message: `Too many failed login attempts. Please wait ${waitMin} minute(s) and try again.`,
+      });
+    }
+    const distIpLimit = await checkDistributedAttemptLimit(`admin_login_ip:${clientIp}`, 20, 15 * 60 * 1000);
+    if (!distIpLimit.allowed) {
+      const waitMin = Math.max(1, Math.ceil(distIpLimit.retryAfterSec / 60));
+      return res.status(429).json({
+        success: false,
+        message: `Too many login attempts from this network. Please wait ${waitMin} minute(s) and try again.`,
       });
     }
 
@@ -2104,6 +2161,14 @@ async function startServer() {
       return res.status(429).json({
         success: false,
         message: `Account temporarily locked due to failed login attempts. Please wait ${waitMin} minute(s).`,
+      });
+    }
+    const distUserLimit = await checkDistributedAttemptLimit(`admin_login_user:${normalizedUser}`, 15, 15 * 60 * 1000);
+    if (!distUserLimit.allowed) {
+      const waitMin = Math.max(1, Math.ceil(distUserLimit.retryAfterSec / 60));
+      return res.status(429).json({
+        success: false,
+        message: `Account temporarily rate-limited. Please wait ${waitMin} minute(s) and try again.`,
       });
     }
 
@@ -4256,8 +4321,35 @@ async function startServer() {
           source: 'customer',
         });
 
+        const safeStr = (v: any, max = 240): string | undefined =>
+          typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : undefined;
+        const incCust = incoming.customer && typeof incoming.customer === 'object' ? incoming.customer : {};
+        const sanitizedCustomer = {
+          name: safeStr(incCust.name, 120) || 'Customer',
+          mobile: safeStr(incCust.mobile, 30) || customerMobile10,
+          ...(safeStr(incCust.phone, 30) ? { phone: safeStr(incCust.phone, 30) } : {}),
+          ...(safeStr(incCust.email, 160) ? { email: safeStr(incCust.email, 160) } : {}),
+          ...(safeStr(incCust.country, 80) ? { country: safeStr(incCust.country, 80) } : {}),
+          ...(safeStr(incCust.house, 200) ? { house: safeStr(incCust.house, 200) } : {}),
+          ...(safeStr(incCust.address, 400) ? { address: safeStr(incCust.address, 400) } : {}),
+          ...(safeStr(incCust.street, 240) ? { street: safeStr(incCust.street, 240) } : {}),
+          city: safeStr(incCust.city, 120) || '',
+          state: safeStr(incCust.state, 120) || '',
+          pincode: safeStr(incCust.pincode, 24) || '',
+          ...(safeStr(incCust.landmark, 200) ? { landmark: safeStr(incCust.landmark, 200) } : {}),
+        };
+
+        const sanitizedCourier = safeStr(incoming.selected_courier_name, 80);
+        const sanitizedCouponCode =
+          appliedCouponRecord?.code ||
+          (safeStr(incoming.couponCode, 40) ? safeStr(incoming.couponCode, 40)!.toUpperCase() : undefined);
+        const sanitizedRzpPaymentId = safeStr(incoming.razorpayPaymentId, 120);
+        const sanitizedRzpOrderId = safeStr(incoming.razorpayOrderId, 120);
+        const sanitizedRzpSignature = safeStr(incoming.razorpaySignature, 256);
+
         savedOrder = {
-          ...incoming,
+          id: String(incoming.id).trim().slice(0, 80),
+          customer: sanitizedCustomer,
           items: authoritativeItems,
           subtotal: authoritativeSubtotal,
           discount: authoritativeDiscount,
@@ -4267,7 +4359,13 @@ async function startServer() {
           deliveryCharge: authoritativeDelivery,
           total: authoritativeTotal,
           ...parcelSpecs,
-          accountMobile: incoming.accountMobile || customerMobile10 || undefined,
+          ...(sanitizedCouponCode ? { couponCode: sanitizedCouponCode } : {}),
+          ...(sanitizedCourier ? { selected_courier_name: sanitizedCourier } : {}),
+          ...(sanitizedRzpPaymentId ? { razorpayPaymentId: sanitizedRzpPaymentId } : {}),
+          ...(sanitizedRzpOrderId ? { razorpayOrderId: sanitizedRzpOrderId } : {}),
+          ...(sanitizedRzpSignature ? { razorpaySignature: sanitizedRzpSignature } : {}),
+          ...(useSyntheticFixture ? { _syntheticWhatsappFixture: true } : {}),
+          accountMobile: safeStr(incoming.accountMobile, 30) || customerMobile10 || undefined,
           paymentMode: mode,
           paymentStatus: authoritativePaymentStatus,
           paymentVerified,
@@ -4280,7 +4378,11 @@ async function startServer() {
           codVerificationStatus: isPrepaidMode ? (paymentVerified ? 'CONFIRMED' : 'UNVERIFIED') : 'UNVERIFIED',
           autoConfirmScheduledAt: prepaid8AmCutoffIso,
           confirmationDeadlineAt: codDeadlineIso,
-          whatsappStatus: isPrepaidMode ? 'Pending' : requiresConfirmation ? 'Pending' : incoming.whatsappStatus,
+          whatsappStatus: isPrepaidMode
+            ? 'Pending'
+            : requiresConfirmation
+            ? 'Pending'
+            : safeStr(incoming.whatsappStatus, 40),
           needsManualFollowUp: false,
           inventoryRestored: false,
           reminder23hSent: false,
@@ -12976,10 +13078,12 @@ async function startServer() {
         .split(',')[0]
         .trim();
     const ipLimit = checkRateLimit(otpIpRateMap, clientIp, 5, 10 * 60 * 1000);
-    if (!ipLimit.allowed) {
+    const distIpLimit = await checkDistributedAttemptLimit(`otp_send_ip:${clientIp}`, 5, 10 * 60 * 1000);
+    if (!ipLimit.allowed || !distIpLimit.allowed) {
+      const waitSec = !ipLimit.allowed ? ipLimit.retryAfterSec : distIpLimit.retryAfterSec;
       return res.status(429).json({
         success: false,
-        message: `Too many OTP requests. Please wait ${Math.ceil(ipLimit.retryAfterSec / 60)} minute(s) and try again.`,
+        message: `Too many OTP requests. Please wait ${Math.max(1, Math.ceil(waitSec / 60))} minute(s) and try again.`,
       });
     }
 
@@ -13011,7 +13115,8 @@ async function startServer() {
     }
 
     const mobileLimit = checkRateLimit(otpMobileRateMap, cleanMobile, 3, 10 * 60 * 1000);
-    if (!mobileLimit.allowed) {
+    const distMobLimit = await checkDistributedAttemptLimit(`otp_send_mob:${cleanMobile}`, 3, 10 * 60 * 1000);
+    if (!mobileLimit.allowed || !distMobLimit.allowed) {
       return res.status(429).json({
         success: false,
         message: `OTP already sent recently to +91 ${cleanMobile}. Please wait a few minutes before requesting again.`,
@@ -13288,6 +13393,14 @@ async function startServer() {
         message: `Too many recovery OTP requests. Please wait ${waitMin} minute(s) and try again.`,
       });
     }
+    const distResetReqLimit = await checkDistributedAttemptLimit(`admin_reset_req:${clientIp}`, 3, 15 * 60 * 1000);
+    if (!distResetReqLimit.allowed) {
+      const waitMin = Math.max(1, Math.ceil(distResetReqLimit.retryAfterSec / 60));
+      return res.status(429).json({
+        success: false,
+        message: `Too many recovery OTP requests. Please wait ${waitMin} minute(s) and try again.`,
+      });
+    }
     const lastIpAt = adminResetCooldownMap.get(`ip:${clientIp}`) || 0;
     if (now - lastIpAt < 60 * 1000) {
       const waitSec = Math.max(1, Math.ceil((60 * 1000 - (now - lastIpAt)) / 1000));
@@ -13431,6 +13544,14 @@ async function startServer() {
         message: `Too many password reset attempts. Please wait ${waitMin} minute(s) and try again.`,
       });
     }
+    const distResetConfirmLimit = await checkDistributedAttemptLimit(`admin_reset_confirm:${clientIp}`, 5, 15 * 60 * 1000);
+    if (!distResetConfirmLimit.allowed) {
+      const waitMin = Math.max(1, Math.ceil(distResetConfirmLimit.retryAfterSec / 60));
+      return res.status(429).json({
+        success: false,
+        message: `Too many password reset attempts. Please wait ${waitMin} minute(s) and try again.`,
+      });
+    }
 
     await ensureAdminAuthHydrated();
 
@@ -13513,13 +13634,14 @@ async function startServer() {
   });
 
   // 5. Verify Real OTP (Strict — Single-Use, Requester-Bound Challenge Token, Rate Limited by IP & Mobile)
-  app.post('/api/otp/verify-otp', (req: Request, res: Response) => {
+  app.post('/api/otp/verify-otp', async (req: Request, res: Response) => {
     const clientIp =
       String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'local')
         .split(',')[0]
         .trim();
     const verifyLimit = checkRateLimit(otpVerifyRateMap, clientIp, 15, 10 * 60 * 1000);
-    if (!verifyLimit.allowed) {
+    const distVerifyIpLimit = await checkDistributedAttemptLimit(`otp_verify_ip:${clientIp}`, 15, 10 * 60 * 1000);
+    if (!verifyLimit.allowed || !distVerifyIpLimit.allowed) {
       return res.status(429).json({
         success: false,
         verified: false,
@@ -13544,7 +13666,8 @@ async function startServer() {
     }
 
     const mobileVerifyLimit = checkRateLimit(otpVerifyMobileRateMap, cleanMobile, 8, 10 * 60 * 1000);
-    if (!mobileVerifyLimit.allowed) {
+    const distVerifyMobLimit = await checkDistributedAttemptLimit(`otp_verify_mob:${cleanMobile}`, 8, 10 * 60 * 1000);
+    if (!mobileVerifyLimit.allowed || !distVerifyMobLimit.allowed) {
       return res.status(429).json({
         success: false,
         verified: false,

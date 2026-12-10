@@ -7455,12 +7455,16 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       // Generate clean printable bulk manifest sheet
       const printWindow = window.open('', '_blank');
       if (printWindow) {
+        const escapeHtml = (val: string) =>
+          String(val || '').replace(/[&<>"']/g, (ch) =>
+            ch === '&' ? '&amp;' : ch === '<' ? '&lt;' : ch === '>' ? '&gt;' : ch === '"' ? '&quot;' : '&#39;'
+          );
         const rows = validAwbs
           .map(
             (awb, idx) => `
             <tr>
               <td style="padding: 8px; border: 1px solid #cbd5e1;">${idx + 1}</td>
-              <td style="padding: 8px; border: 1px solid #cbd5e1; font-family: monospace; font-weight: bold;">${awb}</td>
+              <td style="padding: 8px; border: 1px solid #cbd5e1; font-family: monospace; font-weight: bold;">${escapeHtml(awb)}</td>
               <td style="padding: 8px; border: 1px solid #cbd5e1;">REDMODE B2C Hub, Meerut (250002)</td>
               <td style="padding: 8px; border: 1px solid #cbd5e1;">Booked for Pickup</td>
             </tr>`

@@ -37,6 +37,9 @@ export const AdminLoginGate: React.FC = () => {
   const [successNotice, setSuccessNotice] = useState('');
   const [isLoading, setIsLoading] = useState(false);
 
+  const [setupTokenRequired, setSetupTokenRequired] = useState(true);
+  const [claimAvailable, setClaimAvailable] = useState(false);
+
   // Separate OTP-verified Super Admin Password Reset state
   const [resetIdentifier, setResetIdentifier] = useState('');
   const [resetChallengeId, setResetChallengeId] = useState('');
@@ -55,12 +58,14 @@ export const AdminLoginGate: React.FC = () => {
     }
   }, [adminSavedCredentials.saved, adminSavedCredentials.username]);
 
-  // Only open token-authorized setup mode if an explicit ?setupToken= URL parameter was provided
+  // Check URL ?setupToken= parameter and server auth-status to render first-run setup when unclaimed
   useEffect(() => {
+    let hasUrlToken = false;
     try {
       const params = new URLSearchParams(window.location.search);
       const tokenFromUrl = (params.get('setupToken') || '').trim();
       if (tokenFromUrl.length >= 16) {
+        hasUrlToken = true;
         setSetupToken(tokenFromUrl);
         setMode('setup');
         // Strip sensitive one-time setup token from browser address bar immediately
@@ -72,6 +77,25 @@ export const AdminLoginGate: React.FC = () => {
     } catch {
       // Ignore history/URL parsing errors in restricted contexts
     }
+
+    let cancelled = false;
+    fetch('/api/admin/auth-status', { method: 'GET', credentials: 'include' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (cancelled || !data?.success) return;
+        const tokenReq = Boolean(data.setupTokenRequired);
+        const canClaim = Boolean(data.claimAvailable);
+        setSetupTokenRequired(tokenReq);
+        setClaimAvailable(canClaim);
+        if (!hasUrlToken && data.configured === false && canClaim) {
+          setMode('setup');
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const switchMode = (nextMode: AdminGateMode) => {
@@ -106,7 +130,7 @@ export const AdminLoginGate: React.FC = () => {
     const trimmedPass = password.trim();
     const trimmedConfirm = confirmPassword.trim();
 
-    if (trimmedToken.length < 16) {
+    if (setupTokenRequired && trimmedToken.length < 16) {
       setError('A valid one-time administrator setup token is required.');
       return;
     }
@@ -269,14 +293,18 @@ export const AdminLoginGate: React.FC = () => {
           </div>
           <h1 className="text-xl font-semibold text-zinc-900 tracking-tight">
             {mode === 'setup'
-              ? 'Authorized First-Time Setup'
+              ? setupTokenRequired
+                ? 'Authorized First-Time Setup'
+                : 'First-Time Super Admin Setup'
               : mode === 'reset'
               ? 'Super Admin Password Recovery'
               : 'Enterprise Admin Portal'}
           </h1>
           {mode === 'setup' && (
             <p className="text-xs text-zinc-500 mt-1">
-              Requires a valid one-time server setup token. Setup locks permanently once initialized.
+              {setupTokenRequired
+                ? 'Requires a valid one-time server setup token. Setup locks permanently once initialized.'
+                : 'No admin password is configured yet on this preview server. Create your Super Admin password to claim access.'}
             </p>
           )}
           {mode === 'reset' && (
@@ -298,35 +326,39 @@ export const AdminLoginGate: React.FC = () => {
             <div className="p-3 bg-zinc-50 border border-zinc-200 rounded-xl text-xs text-zinc-700 flex items-start gap-2.5">
               <ShieldCheck className="w-4 h-4 text-zinc-700 shrink-0 mt-0.5" />
               <span>
-                First-time setup is restricted to the authorized Super Admin account using a single-use server setup token.
+                {setupTokenRequired
+                  ? 'First-time setup is restricted to the authorized Super Admin account using a single-use server setup token.'
+                  : 'Your new password will be hashed on the server for Super Admin (username: admin), and first-time setup will lock automatically once saved.'}
               </span>
             </div>
 
-            <div>
-              <label
-                htmlFor="setup-admin-token"
-                className="block text-xs font-medium text-zinc-800 mb-1.5"
-              >
-                One-Time Setup Token
-              </label>
-              <div className="relative">
-                <KeyRound className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                <input
-                  id="setup-admin-token"
-                  type="password"
-                  value={setupToken}
-                  onChange={(e) => {
-                    setSetupToken(e.target.value);
-                    if (error) setError('');
-                  }}
-                  required
-                  autoComplete="off"
-                  placeholder="Paste server-issued setup token"
-                  className="w-full pl-10 pr-3.5 py-2.5 rounded-xl border border-zinc-200 text-sm text-zinc-900 placeholder:text-zinc-400 focus:outline-none focus:border-[#D91E2A] focus:ring-2 focus:ring-[#D91E2A]/15 transition-all bg-white"
-                  autoFocus={!setupToken}
-                />
+            {setupTokenRequired && (
+              <div>
+                <label
+                  htmlFor="setup-admin-token"
+                  className="block text-xs font-medium text-zinc-800 mb-1.5"
+                >
+                  One-Time Setup Token
+                </label>
+                <div className="relative">
+                  <KeyRound className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    id="setup-admin-token"
+                    type="password"
+                    value={setupToken}
+                    onChange={(e) => {
+                      setSetupToken(e.target.value);
+                      if (error) setError('');
+                    }}
+                    required
+                    autoComplete="off"
+                    placeholder="Paste server-issued setup token"
+                    className="w-full pl-10 pr-3.5 py-2.5 rounded-xl border border-zinc-200 text-sm text-zinc-900 placeholder:text-zinc-400 focus:outline-none focus:border-[#D91E2A] focus:ring-2 focus:ring-[#D91E2A]/15 transition-all bg-white"
+                    autoFocus={!setupToken}
+                  />
+                </div>
               </div>
-            </div>
+            )}
 
             <div>
               <label
@@ -350,7 +382,7 @@ export const AdminLoginGate: React.FC = () => {
                   autoComplete="new-password"
                   placeholder="Choose a strong password"
                   className="w-full pl-10 pr-10 py-2.5 rounded-xl border border-zinc-200 text-sm text-zinc-900 placeholder:text-zinc-400 focus:outline-none focus:border-[#D91E2A] focus:ring-2 focus:ring-[#D91E2A]/15 transition-all bg-white"
-                  autoFocus={Boolean(setupToken)}
+                  autoFocus={!setupTokenRequired || Boolean(setupToken)}
                 />
                 <button
                   type="button"
@@ -394,7 +426,13 @@ export const AdminLoginGate: React.FC = () => {
               disabled={isLoading}
               className="w-full py-3 px-4 mt-1 bg-[#D91E2A] hover:bg-[#B91822] active:scale-[0.99] disabled:opacity-60 text-white text-sm font-semibold rounded-xl shadow-xs transition-all flex items-center justify-center cursor-pointer"
             >
-              <span>{isLoading ? 'Verifying Token & Saving...' : 'Complete Authorized Setup \u2192'}</span>
+              <span>
+                {isLoading
+                  ? 'Saving & Signing In...'
+                  : setupTokenRequired
+                  ? 'Complete Authorized Setup \u2192'
+                  : 'Set Password & Sign In \u2192'}
+              </span>
             </button>
 
             <button
@@ -690,6 +728,16 @@ export const AdminLoginGate: React.FC = () => {
                 {isLoading ? 'Signing in...' : 'Sign In to Admin Dashboard \u2192'}
               </span>
             </button>
+
+            {claimAvailable && !setupTokenRequired && (
+              <button
+                type="button"
+                onClick={() => switchMode('setup')}
+                className="w-full py-1.5 text-xs font-medium text-[#D91E2A] hover:underline transition-colors cursor-pointer"
+              >
+                First-time setup: Create Super Admin password
+              </button>
+            )}
           </form>
         )}
 
