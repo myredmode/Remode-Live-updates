@@ -315,7 +315,12 @@ const StoreContent: React.FC = () => {
     (pathname: string) => {
       if (typeof window === 'undefined') return;
 
-      const decodedPath = decodeURIComponent(pathname);
+      let decodedPath = pathname;
+      try {
+        decodedPath = decodeURIComponent(pathname);
+      } catch {
+        decodedPath = pathname;
+      }
       const segments = decodedPath
         .toLowerCase()
         .replace(/^\/+|\/+$/g, '')

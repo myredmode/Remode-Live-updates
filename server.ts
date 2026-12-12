@@ -45,7 +45,14 @@ import {
   persistAdminSessionsToFirestore,
   getFirestoreStoreStatus,
   verifyFirebaseIdToken,
+  flushFirestoreOutbox,
+  getFirestoreOutboxPendingCount,
+  setFirestoreTestFaultMode,
 } from './server/firestoreStore.ts';
+import {
+  attachRequestLoggingMiddleware,
+  logStructured,
+} from './server/logger.ts';
 import {
   assertSafeExternalHttpUrl,
   isKnownPlaceholderSecretHash,
@@ -105,6 +112,29 @@ const AUTH_DATA_DIR = process.env.REDMODE_DATA_DIR
   ? path.resolve(process.env.REDMODE_DATA_DIR)
   : path.join(__dirname, 'data');
 const ADMIN_AUTH_STORE_PATH = path.join(AUTH_DATA_DIR, 'admin-auth.json');
+
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+async function fetchWithTimeout(
+  url: Parameters<typeof fetch>[0],
+  init: RequestInit = {},
+  timeoutMs = 15000
+): Promise<globalThis.Response> {
+  if (init.signal) {
+    return fetch(url, init);
+  }
+  const signal =
+    typeof AbortSignal !== 'undefined' && typeof (AbortSignal as any).timeout === 'function'
+      ? (AbortSignal as any).timeout(timeoutMs)
+      : undefined;
+  return fetch(url, signal ? { ...init, signal } : init);
+}
 
 interface ServerStaffAccount {
   id: string;
@@ -1559,9 +1589,69 @@ async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
 
+  let serverReady = false;
+  let isShuttingDown = false;
+
+  // Wrap Express route/middleware registration so synchronous throws and async rejections
+  // in Express 4 routes automatically forward to the centralized 4-arg error handler.
+  const wrapExpressHandler = (fn: any): any => {
+    if (Array.isArray(fn)) return fn.map(wrapExpressHandler);
+    if (typeof fn !== 'function' || fn.length === 4 || (fn as any).__rmWrapped) return fn;
+    const wrapped = function (this: any, req: Request, res: Response, next: express.NextFunction) {
+      try {
+        const result = fn.call(this, req, res, next);
+        if (result && typeof result.then === 'function') {
+          result.catch((err: any) => {
+            if (!res.headersSent) {
+              next(err);
+            } else {
+              logStructured('ERROR', 'express_post_headers_rejection', {
+                requestId: (req as any).requestId,
+                method: req.method,
+                path: req.path,
+                error: err?.message || String(err),
+              });
+            }
+          });
+        }
+        return result;
+      } catch (err: any) {
+        if (!res.headersSent) {
+          return next(err);
+        }
+        logStructured('ERROR', 'express_post_headers_error', {
+          requestId: (req as any).requestId,
+          method: req.method,
+          path: req.path,
+          error: err?.message || String(err),
+        });
+      }
+    };
+    (wrapped as any).__rmWrapped = true;
+    return wrapped;
+  };
+
+  for (const method of ['use', 'get', 'post', 'put', 'patch', 'delete'] as const) {
+    const orig = (app as any)[method].bind(app);
+    (app as any)[method] = (...args: any[]) => {
+      if (method === 'get' && args.length === 1 && typeof args[0] === 'string') {
+        return orig(...args);
+      }
+      return orig(...args.map((arg) => wrapExpressHandler(arg)));
+    };
+  }
+
+  app.use(attachRequestLoggingMiddleware);
+
   // Canonical host & HTTPS enforcement (https://redmode.in only; preserves localhost, *.run.app & internal probes)
   app.use((req: Request, res: Response, next: express.NextFunction) => {
-    if (req.path === '/api/health') {
+    if (
+      req.path === '/api/health' ||
+      req.path === '/health/live' ||
+      req.path === '/health/ready' ||
+      req.path === '/_healthz' ||
+      req.path === '/healthz'
+    ) {
       return next();
     }
     const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
@@ -1591,19 +1681,24 @@ async function startServer() {
 
     return next();
   });
-  
+
   // Port binding:
-  // - Standalone Production Google Cloud Run (Docker sets REDMODE_STANDALONE_CLOUD_RUN=true): honor Cloud Run's PORT (8080).
-  // - AI Studio Preview container: Nginx listens on 8080 and proxies to localhost:3000, so bind 3000 when PORT=8080.
-  let PORT = process.env.REDMODE_STANDALONE_CLOUD_RUN === 'true' ? Number(process.env.PORT) || 8080 : 3000;
-  if (
-    process.env.REDMODE_STANDALONE_CLOUD_RUN !== 'true' &&
-    process.env.PORT &&
-    process.env.PORT !== '8080'
-  ) {
-    const parsed = Number(process.env.PORT);
-    if (!isNaN(parsed) && parsed > 0) PORT = parsed;
-  }
+  // - Cloud Run production services (K_SERVICE not matching AI Studio preview `ais-(dev|pre)-*`, or
+  //   REDMODE_STANDALONE_CLOUD_RUN=true, or NODE_ENV=production): honor Cloud Run's PORT (default 8080).
+  // - AI Studio Preview container (`ais-dev-*` / `ais-pre-*`): Nginx listens on 8080 and proxies to 3000.
+  const kServiceName = String(process.env.K_SERVICE || '').trim();
+  const isAiStudioPreview = /^ais-(dev|pre)-/i.test(kServiceName);
+  const envPortNum = Number(process.env.PORT || 0);
+  const shouldHonorEnvPort =
+    process.env.REDMODE_STANDALONE_CLOUD_RUN === 'true' ||
+    (!isAiStudioPreview && (Boolean(kServiceName) || process.env.NODE_ENV === 'production'));
+  let PORT = shouldHonorEnvPort
+    ? Number.isFinite(envPortNum) && envPortNum > 0
+      ? envPortNum
+      : 8080
+    : Number.isFinite(envPortNum) && envPortNum > 0 && envPortNum !== 8080
+      ? envPortNum
+      : 3000;
   for (let i = 0; i < process.argv.length; i++) {
     if (process.argv[i] === '--port' && process.argv[i + 1]) {
       const parsed = parseInt(process.argv[i + 1], 10);
@@ -1822,22 +1917,119 @@ async function startServer() {
     }
   });
 
-  // Health check endpoints for Cloud Run & load balancer probes
-  app.get('/api/health', (req: Request, res: Response) => {
+  // Health & Readiness check endpoints for Cloud Run & load balancer probes
+  const computeReadinessSnapshot = () => {
     const fsStatus = getFirestoreStoreStatus();
-    res.json({
-      status: 'ok',
-      time: new Date().toISOString(),
-      firestoreConnected: fsStatus.connected,
-      standaloneCloudRun: process.env.REDMODE_STANDALONE_CLOUD_RUN === 'true',
+    const outboxPendingCount = getFirestoreOutboxPendingCount();
+    const appRootCheck = process.cwd();
+    const staticAssetsReady =
+      fs.existsSync(path.resolve(appRootCheck, 'dist', 'index.html')) ||
+      fs.existsSync(path.resolve(__dirname, 'dist', 'index.html')) ||
+      fs.existsSync(path.resolve(appRootCheck, 'index.html'));
+    const mode = fsStatus.enabled
+      ? fsStatus.connected
+        ? 'full'
+        : 'degraded_cache'
+      : 'local_cache';
+    return {
+      ready: serverReady && !isShuttingDown && staticAssetsReady,
+      shuttingDown: isShuttingDown,
+      mode,
+      staticAssetsReady,
+      outboxPendingCount,
+      firestore: {
+        enabled: fsStatus.enabled,
+        connected: fsStatus.connected,
+        circuitState: fsStatus.circuitState,
+        inBackoff: fsStatus.inBackoff,
+        reason: fsStatus.backoffReason,
+      },
+      uptimeSec: Math.round(process.uptime()),
+      timestamp: new Date().toISOString(),
+    };
+  };
+
+  app.get('/health/live', (_req: Request, res: Response) => {
+    if (isShuttingDown) {
+      return res.status(503).json({
+        status: 'shutting_down',
+        uptimeSec: Math.round(process.uptime()),
+        timestamp: new Date().toISOString(),
+      });
+    }
+    return res.status(200).json({
+      status: 'alive',
+      uptimeSec: Math.round(process.uptime()),
+      timestamp: new Date().toISOString(),
     });
   });
-  app.get('/_healthz', (req: Request, res: Response) => {
-    res.status(200).send('OK');
+
+  app.get('/health/ready', (_req: Request, res: Response) => {
+    const snap = computeReadinessSnapshot();
+    return res.status(snap.ready ? 200 : 503).json({
+      status: snap.ready ? 'ready' : 'not_ready',
+      ...snap,
+    });
   });
-  app.get('/healthz', (req: Request, res: Response) => {
-    res.status(200).send('OK');
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    const snap = computeReadinessSnapshot();
+    return res.status(isShuttingDown ? 503 : 200).json({
+      status: isShuttingDown ? 'shutting_down' : 'ok',
+      time: snap.timestamp,
+      ready: snap.ready,
+      mode: snap.mode,
+      firestoreConnected: snap.firestore.connected,
+      firestoreCircuitState: snap.firestore.circuitState,
+      firestoreInBackoff: snap.firestore.inBackoff,
+      outboxPendingCount: snap.outboxPendingCount,
+      staticAssetsReady: snap.staticAssetsReady,
+      uptimeSec: snap.uptimeSec,
+      standaloneCloudRun: process.env.REDMODE_STANDALONE_CLOUD_RUN === 'true',
+      revision: process.env.K_REVISION || null,
+    });
   });
+
+  app.get('/_healthz', (_req: Request, res: Response) => {
+    return res.status(isShuttingDown ? 503 : 200).send(isShuttingDown ? 'SHUTTING_DOWN' : 'OK');
+  });
+  app.get('/healthz', (_req: Request, res: Response) => {
+    return res.status(isShuttingDown ? 503 : 200).send(isShuttingDown ? 'SHUTTING_DOWN' : 'OK');
+  });
+
+  if (process.env.ALLOW_LOCAL_TEST_ENDPOINTS === 'true') {
+    app.post('/api/test/firestore-fault', (req: Request, res: Response) => {
+      const mode = String(req.body?.mode || 'none');
+      if (mode !== 'none' && mode !== 'quota_exhausted' && mode !== 'unavailable') {
+        return res.status(400).json({ success: false, message: 'Invalid fault mode.' });
+      }
+      setFirestoreTestFaultMode(mode);
+      return res.json({
+        success: true,
+        mode,
+        firestore: getFirestoreStoreStatus(),
+        outboxPendingCount: getFirestoreOutboxPendingCount(),
+      });
+    });
+
+    app.post('/api/test/flush-outbox', async (_req: Request, res: Response) => {
+      const result = await flushFirestoreOutbox();
+      return res.json({
+        success: true,
+        ...result,
+        outboxPendingCount: getFirestoreOutboxPendingCount(),
+        firestore: getFirestoreStoreStatus(),
+      });
+    });
+
+    app.get('/api/test/outbox-status', (_req: Request, res: Response) => {
+      return res.json({
+        success: true,
+        outboxPendingCount: getFirestoreOutboxPendingCount(),
+        firestore: getFirestoreStoreStatus(),
+      });
+    });
+  }
 
   // Brute-force login & setup rate limiters
   const adminLoginAttempts: Record<string, { count: number; resetAt: number }> = {};
@@ -2917,23 +3109,54 @@ async function startServer() {
     return copy;
   };
 
+  // In-memory write-through caches validated by file mtime+size so 5MB+ JSON files
+  // are never re-parsed or re-read synchronously per HTTP request.
+  const arrayDiskCache = new Map<string, { mtimeMs: number; size: number; data: any[] }>();
+  const objectDiskCache = new Map<string, { mtimeMs: number; size: number; data: Record<string, any> }>();
+
   const readJsonArrayOrFallback = (filePath: string, fallback: any[]): any[] => {
     try {
       if (fs.existsSync(filePath)) {
+        const st = fs.statSync(filePath);
+        const cached = arrayDiskCache.get(filePath);
+        if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+          return cached.data.slice();
+        }
         const parsed = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
-        if (Array.isArray(parsed)) return parsed;
+        if (Array.isArray(parsed)) {
+          arrayDiskCache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, data: parsed });
+          return parsed.slice();
+        }
+      } else {
+        arrayDiskCache.delete(filePath);
       }
-    } catch {}
+    } catch {
+      const cached = arrayDiskCache.get(filePath);
+      if (cached) return cached.data.slice();
+    }
     return fallback;
   };
 
   const readJsonObjectOrFallback = <T extends Record<string, any>>(filePath: string, fallback: T): T => {
     try {
       if (fs.existsSync(filePath)) {
+        const st = fs.statSync(filePath);
+        const cached = objectDiskCache.get(filePath);
+        if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+          return { ...cached.data } as T;
+        }
         const parsed = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed as T;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          objectDiskCache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, data: parsed });
+          return { ...parsed } as T;
+        }
+      } else {
+        objectDiskCache.delete(filePath);
       }
-    } catch {}
+    } catch {
+      const cached = objectDiskCache.get(filePath);
+      if (cached) return { ...cached.data } as T;
+    }
     return fallback;
   };
 
@@ -2947,16 +3170,29 @@ async function startServer() {
   };
 
   const writeJsonAtomic = (targetPath: string, data: any) => {
-    const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
+    if (!fs.existsSync(dataDir)) {
+      fs.mkdirSync(dataDir, { recursive: true });
+    }
+    const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
     fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf-8');
     fs.renameSync(tmpPath, targetPath);
+    try {
+      const st = fs.statSync(targetPath);
+      if (Array.isArray(data)) {
+        arrayDiskCache.set(targetPath, { mtimeMs: st.mtimeMs, size: st.size, data: data.slice() });
+      } else if (data && typeof data === 'object') {
+        objectDiskCache.set(targetPath, { mtimeMs: st.mtimeMs, size: st.size, data: { ...data } });
+      }
+    } catch {}
   };
 
   const writeServerProducts = (list: any[]) => {
     try {
       writeJsonAtomic(productsDbPath, list);
     } catch (e) {
-      console.error('Failed writing products.json:', e);
+      logStructured('ERROR', 'write_products_disk_failed', {
+        error: (e as any)?.message || String(e),
+      });
     }
   };
 
@@ -4662,7 +4898,7 @@ async function startServer() {
   // Pre-Dispatch Customer Order Modification (Address, Size & Color with Atomic Variant Stock Swap)
   app.patch('/api/orders/:id/customer-update', async (req: Request, res: Response) => {
     try {
-      const orderId = decodeURIComponent(String(req.params.id || '')).trim();
+      const orderId = safeDecodeURIComponent(String(req.params.id || '')).trim();
       const { customer: incomingAddress, items: incomingItems } = req.body || {};
 
       const normalizePhone10 = (v: any) => {
@@ -4980,7 +5216,7 @@ async function startServer() {
 
   // Customer Order Cancellation Endpoint (OTP-Verified Owner or Admin + Once-Only Atomic Stock Restore)
   app.post('/api/customer/orders/:id/cancel', async (req: Request, res: Response) => {
-    const orderId = decodeURIComponent(String(req.params.id || '')).trim();
+    const orderId = safeDecodeURIComponent(String(req.params.id || '')).trim();
     const { reason = 'Cancelled by customer from storefront' } = req.body || {};
     const verifiedAdmin = extractVerifiedAdminFromRequest(req);
     const verifiedCustomer = extractVerifiedCustomerFromRequest(req);
@@ -5346,6 +5582,33 @@ async function startServer() {
     return res.json({ success: true, notification: entry });
   });
 
+  // Debounce non-critical product view count persistence to avoid synchronous 5MB+ disk writes per analytics event
+  const pendingProductViews = new Map<string, number>();
+  let productViewsFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  const flushPendingProductViews = () => {
+    if (productViewsFlushTimer) {
+      clearTimeout(productViewsFlushTimer);
+      productViewsFlushTimer = null;
+    }
+    if (pendingProductViews.size === 0) return;
+    const snapshot = new Map(pendingProductViews);
+    pendingProductViews.clear();
+    try {
+      const prods = readServerProducts();
+      let changed = false;
+      for (const [prodId, delta] of snapshot.entries()) {
+        const idx = prods.findIndex((p) => p.id === prodId);
+        if (idx >= 0) {
+          prods[idx] = { ...prods[idx], views: Number(prods[idx].views || 0) + delta };
+          changed = true;
+        }
+      }
+      if (changed) {
+        writeServerProducts(prods);
+      }
+    } catch {}
+  };
+
   app.post('/api/analytics/event', (req: Request, res: Response) => {
     const clientIp = getClientIp(req);
     const lim = checkRateLimit(publicFormRateMap, `ana:${clientIp}`, 120, 60 * 1000);
@@ -5375,11 +5638,15 @@ async function startServer() {
       device: evt.device && typeof evt.device === 'object' ? evt.device : null,
     };
     if (safeEvt.productId) {
-      const prods = readServerProducts();
-      const idx = prods.findIndex((p) => p.id === safeEvt.productId);
-      if (idx >= 0) {
-        prods[idx] = { ...prods[idx], views: Number(prods[idx].views || 0) + 1 };
-        writeServerProducts(prods);
+      pendingProductViews.set(
+        safeEvt.productId,
+        (pendingProductViews.get(safeEvt.productId) || 0) + 1
+      );
+      if (!productViewsFlushTimer) {
+        productViewsFlushTimer = setTimeout(flushPendingProductViews, 15_000);
+        if (typeof (productViewsFlushTimer as any).unref === 'function') {
+          (productViewsFlushTimer as any).unref();
+        }
       }
     }
     if (isServerFirestoreEnabled()) {
@@ -5915,7 +6182,7 @@ async function startServer() {
 
     try {
       const authHeader = 'Basic ' + Buffer.from(`${keyId}:${keySecret}`).toString('base64');
-      const rzpRes = await fetch(`${rzpApiBase}/v1/orders`, {
+      const rzpRes = await fetchWithTimeout(`${rzpApiBase}/v1/orders`, {
         method: 'POST',
         headers: {
           Authorization: authHeader,
@@ -6026,10 +6293,10 @@ async function startServer() {
 
       const authHeader = 'Basic ' + Buffer.from(`${keyId}:${keySecret}`).toString('base64');
       const [paymentCheckRes, orderCheckRes] = await Promise.all([
-        fetch(`${rzpApiBase}/v1/payments/${encodeURIComponent(String(razorpay_payment_id))}`, {
+        fetchWithTimeout(`${rzpApiBase}/v1/payments/${encodeURIComponent(String(razorpay_payment_id))}`, {
           headers: { Authorization: authHeader },
         }),
-        fetch(`${rzpApiBase}/v1/orders/${encodeURIComponent(String(razorpay_order_id))}`, {
+        fetchWithTimeout(`${rzpApiBase}/v1/orders/${encodeURIComponent(String(razorpay_order_id))}`, {
           headers: { Authorization: authHeader },
         }),
       ]);
@@ -6406,7 +6673,7 @@ async function startServer() {
             ? 'https://api-m.paypal.com'
             : 'https://api-m.sandbox.paypal.com';
         const authBasic = Buffer.from(`${ppCreds.clientId}:${ppCreds.clientSecret}`).toString('base64');
-        const tokRes = await fetch(`${paypalBase}/v1/oauth2/token`, {
+        const tokRes = await fetchWithTimeout(`${paypalBase}/v1/oauth2/token`, {
           method: 'POST',
           headers: {
             Authorization: `Basic ${authBasic}`,
@@ -6416,7 +6683,7 @@ async function startServer() {
         });
         const tokData: any = await tokRes.json().catch(() => ({}));
         if (tokRes.ok && tokData?.access_token) {
-          const verifyRes = await fetch(`${paypalBase}/v1/notifications/verify-webhook-signature`, {
+          const verifyRes = await fetchWithTimeout(`${paypalBase}/v1/notifications/verify-webhook-signature`, {
             method: 'POST',
             headers: {
               Authorization: `Bearer ${tokData.access_token}`,
@@ -6604,7 +6871,7 @@ async function startServer() {
 
     try {
       const authHeader = 'Basic ' + Buffer.from(`${finalKeyId}:${finalKeySecret}`).toString('base64');
-      const testRes = await fetch('https://api.razorpay.com/v1/payments?count=1', {
+      const testRes = await fetchWithTimeout('https://api.razorpay.com/v1/payments?count=1', {
         headers: {
           Authorization: authHeader,
           'Content-Type': 'application/json',
@@ -6675,7 +6942,7 @@ async function startServer() {
         ? 'https://api-m.paypal.com/v1/oauth2/token'
         : 'https://api-m.sandbox.paypal.com/v1/oauth2/token';
 
-      const tokenRes = await fetch(oauthUrl, {
+      const tokenRes = await fetchWithTimeout(oauthUrl, {
         method: 'POST',
         headers: {
           Authorization: authHeader,
@@ -6691,7 +6958,7 @@ async function startServer() {
           const altUrl = isLive
             ? 'https://api-m.sandbox.paypal.com/v1/oauth2/token'
             : 'https://api-m.paypal.com/v1/oauth2/token';
-          const altRes = await fetch(altUrl, {
+          const altRes = await fetchWithTimeout(altUrl, {
             method: 'POST',
             headers: {
               Authorization: authHeader,
@@ -6809,7 +7076,7 @@ async function startServer() {
     try {
       const authHeader = 'Basic ' + Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
 
-      const tokenRes = await fetch(`${baseUrl}/v1/oauth2/token`, {
+      const tokenRes = await fetchWithTimeout(`${baseUrl}/v1/oauth2/token`, {
         method: 'POST',
         headers: {
           Authorization: authHeader,
@@ -6829,7 +7096,7 @@ async function startServer() {
       const tokenData: any = await tokenRes.json();
       const accessToken = tokenData.access_token;
 
-      const orderRes = await fetch(`${baseUrl}/v2/checkout/orders`, {
+      const orderRes = await fetchWithTimeout(`${baseUrl}/v2/checkout/orders`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${accessToken}`,
@@ -6934,7 +7201,7 @@ async function startServer() {
     try {
       const authHeader = 'Basic ' + Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
 
-      const tokenRes = await fetch(`${baseUrl}/v1/oauth2/token`, {
+      const tokenRes = await fetchWithTimeout(`${baseUrl}/v1/oauth2/token`, {
         method: 'POST',
         headers: {
           Authorization: authHeader,
@@ -6952,7 +7219,7 @@ async function startServer() {
       }
 
       const tokenData: any = await tokenRes.json();
-      const captureRes = await fetch(
+      const captureRes = await fetchWithTimeout(
         `${baseUrl}/v2/checkout/orders/${encodeURIComponent(orderId)}/capture`,
         {
           method: 'POST',
@@ -7079,7 +7346,7 @@ async function startServer() {
     if (provider === 'razorpay') {
       try {
         const authHeader = 'Basic ' + Buffer.from(`${key}:${secret}`).toString('base64');
-        const testRes = await fetch('https://api.razorpay.com/v1/payments?count=1', {
+        const testRes = await fetchWithTimeout('https://api.razorpay.com/v1/payments?count=1', {
           headers: { Authorization: authHeader, 'Content-Type': 'application/json' },
         });
         if (testRes.ok) {
@@ -7119,7 +7386,7 @@ async function startServer() {
         const url = isLive
           ? 'https://api-m.paypal.com/v1/oauth2/token'
           : 'https://api-m.sandbox.paypal.com/v1/oauth2/token';
-        const resTok = await fetch(url, {
+        const resTok = await fetchWithTimeout(url, {
           method: 'POST',
           headers: { Authorization: authHeader, 'Content-Type': 'application/x-www-form-urlencoded' },
           body: 'grant_type=client_credentials',
@@ -7136,7 +7403,7 @@ async function startServer() {
           const altUrl = isLive
             ? 'https://api-m.sandbox.paypal.com/v1/oauth2/token'
             : 'https://api-m.paypal.com/v1/oauth2/token';
-          const altRes = await fetch(altUrl, {
+          const altRes = await fetchWithTimeout(altUrl, {
             method: 'POST',
             headers: { Authorization: authHeader, 'Content-Type': 'application/x-www-form-urlencoded' },
             body: 'grant_type=client_credentials',
@@ -7166,7 +7433,7 @@ async function startServer() {
         return res.status(400).json({ success: false, message: 'Stripe Secret Key (sk_...) is required.' });
       }
       try {
-        const stripeRes = await fetch('https://api.stripe.com/v1/balance', {
+        const stripeRes = await fetchWithTimeout('https://api.stripe.com/v1/balance', {
           headers: { Authorization: `Bearer ${secret}` },
         });
         if (stripeRes.ok) {
@@ -7249,14 +7516,14 @@ async function startServer() {
 
     try {
       const [pinRes, rateRes] = await Promise.all([
-        fetch(`${dCfg.baseUrl}/c/api/pin-codes/json/?filter_codes=${dCfg.pickupPincode}`, {
+        fetchWithTimeout(`${dCfg.baseUrl}/c/api/pin-codes/json/?filter_codes=${dCfg.pickupPincode}`, {
           headers: {
             Authorization: `Token ${dCfg.apiToken}`,
             Accept: 'application/json',
             'Content-Type': 'application/json',
           },
         }),
-        fetch(
+        fetchWithTimeout(
           `${dCfg.baseUrl}/api/kinko/v1/invoice/charges/.json?md=S&ss=DTO&d_pin=${dCfg.pickupPincode}&o_pin=${dCfg.pickupPincode}&cgm=500`,
           {
             headers: {
@@ -7331,7 +7598,7 @@ async function startServer() {
     }
 
     try {
-      const response = await fetch(
+      const response = await fetchWithTimeout(
         `${dCfg.baseUrl}/waybill/api/bulk/json/?count=1&client=${encodeURIComponent(dCfg.clientName)}`,
         {
           headers: {
@@ -7451,7 +7718,7 @@ async function startServer() {
       // 1. Try Delhivery Pincode serviceability API if token is configured
       const token = getEffectiveDelhiveryToken();
       const delhiveryRes = token
-        ? await fetch(`https://track.delhivery.com/c/api/pin-codes/json/?filter_codes=${pincode}`, {
+        ? await fetchWithTimeout(`https://track.delhivery.com/c/api/pin-codes/json/?filter_codes=${pincode}`, {
             headers: {
               Authorization: `Token ${token}`,
               'Content-Type': 'application/json',
@@ -7504,7 +7771,7 @@ async function startServer() {
       // 2. Fallback to Postal Pincode public directory
       let postalConfirmedInvalid = false;
       try {
-        const postalRes = await fetch(`https://api.postalpincode.in/pincode/${pincode}`);
+        const postalRes = await fetchWithTimeout(`https://api.postalpincode.in/pincode/${pincode}`);
         if (postalRes.ok) {
           const pData: any = await postalRes.json();
           if (Array.isArray(pData) && pData[0]?.Status === 'Success' && pData[0]?.PostOffice?.length > 0) {
@@ -8308,7 +8575,7 @@ async function startServer() {
 
     try {
       const metaEndpoint = `${policy.apiEndpoint}/${creds.phoneNumberId}/messages`;
-      const metaRes = await fetch(metaEndpoint, {
+      const metaRes = await fetchWithTimeout(metaEndpoint, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${creds.token}`,
@@ -8690,7 +8957,7 @@ async function startServer() {
     waLifecycleInFlight.add(lockKey);
     try {
       const metaEndpoint = `${policy.apiEndpoint}/${creds.phoneNumberId}/messages`;
-      const metaRes = await fetch(metaEndpoint, {
+      const metaRes = await fetchWithTimeout(metaEndpoint, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${creds.token}`,
@@ -8856,7 +9123,7 @@ async function startServer() {
     }
 
     try {
-      const metaRes = await fetch(`${policy.apiEndpoint}/${creds.phoneNumberId}/messages`, {
+      const metaRes = await fetchWithTimeout(`${policy.apiEndpoint}/${creds.phoneNumberId}/messages`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${creds.token}`,
@@ -11213,7 +11480,7 @@ async function startServer() {
         const awb = String(order.awb_number || order.shipmozo?.awb || '').trim();
         summary.checked++;
         try {
-          const trackRes = await fetch(
+          const trackRes = await fetchWithTimeout(
             `${dCfg.baseUrl}/api/v1/packages/json/?waybill=${encodeURIComponent(awb)}&token=${encodeURIComponent(dCfg.apiToken)}`,
             { headers: { Accept: 'application/json' } }
           );
@@ -11329,15 +11596,29 @@ async function startServer() {
   }
 
   // Run once 5s after boot (handles Cloud Run overnight cold starts cleanly), every 60s for OMS lifecycle, and every 15m for Delhivery tracking sync
-  setTimeout(() => {
-    void runWhatsAppAutomationTick().catch(() => {});
+  const waBootTimer = setTimeout(() => {
+    void runWhatsAppAutomationTick().catch((err) => {
+      logStructured('WARNING', 'whatsapp_boot_tick_failed', { error: err?.message || String(err) });
+    });
   }, 5 * 1000);
-  setInterval(() => {
-    void runWhatsAppAutomationTick().catch(() => {});
+  const waLifecycleInterval = setInterval(() => {
+    void runWhatsAppAutomationTick().catch((err) => {
+      logStructured('WARNING', 'whatsapp_lifecycle_tick_failed', { error: err?.message || String(err) });
+    });
   }, 60 * 1000);
-  setInterval(() => {
-    void runCourierTrackingSyncTick().catch(() => {});
+  const courierSyncInterval = setInterval(() => {
+    void runCourierTrackingSyncTick().catch((err) => {
+      logStructured('WARNING', 'courier_sync_tick_failed', { error: err?.message || String(err) });
+    });
   }, 15 * 60 * 1000);
+  const outboxFlushInterval = setInterval(() => {
+    if (getFirestoreOutboxPendingCount() > 0 && isServerFirestoreEnabled()) {
+      void flushFirestoreOutbox().catch(() => {});
+    }
+  }, 60 * 1000);
+  for (const t of [waBootTimer, waLifecycleInterval, courierSyncInterval, outboxFlushInterval]) {
+    if (typeof (t as any).unref === 'function') (t as any).unref();
+  }
 
   // Authenticated External Cron Endpoint for Google Cloud Scheduler (0 8 * * * & */15 * * * * Asia/Kolkata)
   app.post('/api/cron/order-lifecycle', async (req: Request, res: Response) => {
@@ -11403,7 +11684,7 @@ async function startServer() {
     }
 
     try {
-      const metaRes = await fetch(
+      const metaRes = await fetchWithTimeout(
         `https://graph.facebook.com/v21.0/${phoneNumberId}?fields=id,verified_name,display_phone_number,quality_rating,code_verification_status,account_mode,status,name_status`,
         {
           headers: { Authorization: `Bearer ${token}` },
@@ -11513,7 +11794,7 @@ async function startServer() {
         });
       }
 
-      const metaRes = await fetch(`https://graph.facebook.com/v21.0/${phoneNumberId}/messages`, {
+      const metaRes = await fetchWithTimeout(`https://graph.facebook.com/v21.0/${phoneNumberId}/messages`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${token}`,
@@ -11686,7 +11967,7 @@ async function startServer() {
   });
 
   app.post('/api/admin/whatsapp/send-confirmation/:orderId', requireStaffOrAdmin, async (req: Request, res: Response) => {
-    const orderId = decodeURIComponent(String(req.params.orderId || ''));
+    const orderId = safeDecodeURIComponent(String(req.params.orderId || ''));
     const order = readServerOrders().find((o) => normalizeWaOrderId(o?.id) === normalizeWaOrderId(orderId));
     if (!order) {
       return res.status(404).json({ success: false, message: 'Order not found.' });
@@ -11758,7 +12039,7 @@ async function startServer() {
     const timeout = setTimeout(() => controller.abort(), 7000);
     try {
       const checkUrl = `${policy.apiEndpoint}/${creds.phoneNumberId}?fields=verified_name,display_phone_number,quality_rating`;
-      const metaRes = await fetch(checkUrl, {
+      const metaRes = await fetchWithTimeout(checkUrl, {
         method: 'GET',
         headers: { Authorization: `Bearer ${creds.token}` },
         signal: controller.signal,
@@ -11825,7 +12106,7 @@ async function startServer() {
 
   // 2. Manual Order Confirmation by Authorized Admin (Works 100% independently of Meta API)
   app.post('/api/admin/orders/:orderId/confirm-manual', requireStaffOrAdmin, async (req: Request, res: Response) => {
-    const orderId = decodeURIComponent(String(req.params.orderId || ''));
+    const orderId = safeDecodeURIComponent(String(req.params.orderId || ''));
     const { adminConfirmedCustomerContact, note, confirmationSource } = req.body || {};
 
     if (adminConfirmedCustomerContact !== true) {
@@ -12056,7 +12337,7 @@ async function startServer() {
       let savedLabelUrl: string | undefined = targetOrder.label_url_or_data;
       if (dCfg.apiToken) {
         try {
-          const slipRes = await fetch(
+          const slipRes = await fetchWithTimeout(
             `${dCfg.baseUrl}/api/p/packing_slip?wbns=${encodeURIComponent(awb)}&pdf=true&pdf_size=4R`,
             { headers: { Authorization: `Token ${dCfg.apiToken}`, Accept: 'application/json' } }
           );
@@ -12145,7 +12426,7 @@ async function startServer() {
   }
 
   app.post('/api/admin/orders/:orderId/generate-label', requireStaffOrAdmin, async (req: Request, res: Response) => {
-    const orderId = decodeURIComponent(String(req.params.orderId || ''));
+    const orderId = safeDecodeURIComponent(String(req.params.orderId || ''));
     const adminUser = (req as any).adminUser || {};
     const result = await generateShippingLabelAndMoveToRtd({
       orderId,
@@ -12303,7 +12584,7 @@ async function startServer() {
 
   // 2D. Update RTD Packing & Dispatch Status (Audit-Logged)
   app.patch('/api/admin/orders/:orderId/rtd-status', requireStaffOrAdmin, async (req: Request, res: Response) => {
-    const orderId = decodeURIComponent(String(req.params.orderId || ''));
+    const orderId = safeDecodeURIComponent(String(req.params.orderId || ''));
     const { packingStatus, dispatchStatus } = req.body || {};
     const adminUser = (req as any).adminUser || {};
     const adminName = String(adminUser.name || adminUser.email || 'Admin');
@@ -12407,7 +12688,7 @@ async function startServer() {
 
   // 3. Atomic Admin Order Cancellation (Restores stock exactly once, blocks Delhivery)
   app.post('/api/admin/orders/:orderId/cancel', requireStaffOrAdmin, async (req: Request, res: Response) => {
-    const orderId = decodeURIComponent(String(req.params.orderId || ''));
+    const orderId = safeDecodeURIComponent(String(req.params.orderId || ''));
     const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 240) : undefined;
     const allowedCategories = [
       'customer_requested',
@@ -12454,7 +12735,7 @@ async function startServer() {
 
   // 4. Safe Manual Retry of WhatsApp Confirmation for an Upcoming Order
   app.post('/api/admin/orders/:orderId/retry-whatsapp', requireStaffOrAdmin, async (req: Request, res: Response) => {
-    const orderId = decodeURIComponent(String(req.params.orderId || ''));
+    const orderId = safeDecodeURIComponent(String(req.params.orderId || ''));
     const order = readServerOrders().find((o) => normalizeWaOrderId(o?.id) === normalizeWaOrderId(orderId));
     if (!order) {
       return res.status(404).json({ success: false, message: 'Order not found.' });
@@ -12505,7 +12786,7 @@ async function startServer() {
 
   // 5. Explicitly Mark / Unmark an Upcoming Order for Manual Follow-Up
   app.post('/api/admin/orders/:orderId/mark-followup', requireStaffOrAdmin, (req: Request, res: Response) => {
-    const orderId = decodeURIComponent(String(req.params.orderId || ''));
+    const orderId = safeDecodeURIComponent(String(req.params.orderId || ''));
     const flagged = req.body?.needsManualFollowUp !== false;
     const reason =
       typeof req.body?.reason === 'string' && req.body.reason.trim()
@@ -12679,7 +12960,7 @@ async function startServer() {
   const DEFAULT_TWOFACTOR_KEY = (process.env.TWOFACTOR_API_KEY || '').trim();
 
   // Clean expired OTPs and replay/attempt caches every 5 minutes
-  setInterval(() => {
+  const otpCleanupInterval = setInterval(() => {
     const now = Date.now();
     for (const [phone, record] of Object.entries(activeOtpStore)) {
       if (record.expiresAt < now) {
@@ -12699,6 +12980,9 @@ async function startServer() {
       if (exp < now) revokedCustomerTokenIds.delete(jti);
     }
   }, 5 * 60 * 1000);
+  if (typeof (otpCleanupInterval as any).unref === 'function') {
+    (otpCleanupInterval as any).unref();
+  }
 
   // Dynamic SMS & OTP Gateway Configuration Cache (Initialized strictly from private data/integrations-config.json)
   let dynamicSmsConfig: any = readServerIntegrations().smsSettings || null;
@@ -12740,7 +13024,7 @@ async function startServer() {
       const tfAllowed = !hasExplicitGws || Boolean(gw && gw.enabled !== false);
       const tfKey = tfAllowed ? (cleanCred(gw?.apiKey) || DEFAULT_TWOFACTOR_KEY) : '';
       if (tfKey) {
-        const bRes = await fetch(`https://2factor.in/API/V1/${tfKey}/BAL/SMS`);
+        const bRes = await fetchWithTimeout(`https://2factor.in/API/V1/${tfKey}/BAL/SMS`);
         const bData: any = await bRes.json().catch(() => ({}));
         if (bData?.Status === 'Success' && bData?.Details) {
           twoFactorBalance = String(Math.floor(Number(bData.Details) || 0));
@@ -12782,7 +13066,7 @@ async function startServer() {
       return res.status(400).json({ success: false, connected: false, message: 'Fast2SMS API key not found.' });
     }
     try {
-      const wRes = await fetch('https://www.fast2sms.com/dev/wallet', {
+      const wRes = await fetchWithTimeout('https://www.fast2sms.com/dev/wallet', {
         method: 'POST',
         headers: { authorization: fastKey },
       });
@@ -12872,7 +13156,7 @@ async function startServer() {
 
     for (const langCode of langCandidates) {
       // 1. Official Meta Authentication Template with Copy Code button (url button index 0)
-      let waRes = await fetch(`https://graph.facebook.com/v21.0/${waPhoneId}/messages`, {
+      let waRes = await fetchWithTimeout(`https://graph.facebook.com/v21.0/${waPhoneId}/messages`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${waToken}`,
@@ -12916,7 +13200,7 @@ async function startServer() {
       // 2. Fallback to Body-only Template if Authentication template was created without Copy Code button
       const errCode = Number(lastData?.error?.code || 0);
       if (errCode !== 132001) {
-        waRes = await fetch(`https://graph.facebook.com/v21.0/${waPhoneId}/messages`, {
+        waRes = await fetchWithTimeout(`https://graph.facebook.com/v21.0/${waPhoneId}/messages`, {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${waToken}`,
@@ -13055,10 +13339,10 @@ async function startServer() {
       }
       try {
         // Use AUTOGEN2 first so 2Factor uses its pre-approved default OTP template AND returns the exact 6-digit OTP in tfData.OTP
-        let tfRes = await fetch(`https://2factor.in/API/V1/${tfKey}/SMS/+91${cleanMobile}/AUTOGEN2`);
+        let tfRes = await fetchWithTimeout(`https://2factor.in/API/V1/${tfKey}/SMS/+91${cleanMobile}/AUTOGEN2`);
         let tfData: any = await tfRes.json().catch(() => ({}));
         if (!tfRes.ok || tfData.Status !== 'Success') {
-          tfRes = await fetch(`https://2factor.in/API/V1/${tfKey}/SMS/+91${cleanMobile}/${testOtp}`);
+          tfRes = await fetchWithTimeout(`https://2factor.in/API/V1/${tfKey}/SMS/+91${cleanMobile}/${testOtp}`);
           tfData = await tfRes.json().catch(() => ({}));
         }
         if (tfRes.ok && tfData.Status === 'Success') {
@@ -13103,7 +13387,7 @@ async function startServer() {
         });
       }
       try {
-        let fastRes = await fetch('https://www.fast2sms.com/dev/bulkV2', {
+        let fastRes = await fetchWithTimeout('https://www.fast2sms.com/dev/bulkV2', {
           method: 'POST',
           headers: {
             'authorization': fastKey,
@@ -13119,7 +13403,7 @@ async function startServer() {
 
         // Fallback to Quick SMS route ('q') if OTP route requires website verification on Fast2SMS
         if (fastData.return !== true) {
-          fastRes = await fetch('https://www.fast2sms.com/dev/bulkV2', {
+          fastRes = await fetchWithTimeout('https://www.fast2sms.com/dev/bulkV2', {
             method: 'POST',
             headers: {
               'authorization': fastKey,
@@ -13168,7 +13452,7 @@ async function startServer() {
       }
       try {
         const url = `https://control.msg91.com/api/v5/otp?mobile=91${cleanMobile}&otp=${testOtp}${templateId ? `&template_id=${encodeURIComponent(templateId)}` : ''}`;
-        const msgRes = await fetch(url, {
+        const msgRes = await fetchWithTimeout(url, {
           method: 'POST',
           headers: {
             'authkey': msgKey,
@@ -13313,10 +13597,10 @@ async function startServer() {
       if (twoFactorKey && twoFactorKey.length >= 8) {
         try {
           // Use AUTOGEN2 first so 2Factor uses its pre-approved OTP template and returns the exact 6-digit OTP in tfData.OTP
-          let tfRes = await fetch(`https://2factor.in/API/V1/${twoFactorKey}/SMS/+91${cleanMobile}/AUTOGEN2`);
+          let tfRes = await fetchWithTimeout(`https://2factor.in/API/V1/${twoFactorKey}/SMS/+91${cleanMobile}/AUTOGEN2`);
           let tfData: any = await tfRes.json().catch(() => ({}));
           if (!tfRes.ok || tfData.Status !== 'Success') {
-            tfRes = await fetch(`https://2factor.in/API/V1/${twoFactorKey}/SMS/+91${cleanMobile}/${generatedOtp}`);
+            tfRes = await fetchWithTimeout(`https://2factor.in/API/V1/${twoFactorKey}/SMS/+91${cleanMobile}/${generatedOtp}`);
             tfData = await tfRes.json().catch(() => ({}));
           }
           if (tfRes.ok && tfData.Status === 'Success') {
@@ -13351,7 +13635,7 @@ async function startServer() {
       const fast2SmsKey = (fastGw?.apiKey || process.env.FAST2SMS_API_KEY || '').trim();
       if (fast2SmsKey && fast2SmsKey.length >= 8) {
         try {
-          let fastRes = await fetch('https://www.fast2sms.com/dev/bulkV2', {
+          let fastRes = await fetchWithTimeout('https://www.fast2sms.com/dev/bulkV2', {
             method: 'POST',
             headers: {
               'authorization': fast2SmsKey,
@@ -13365,7 +13649,7 @@ async function startServer() {
           });
           let fastData: any = await fastRes.json().catch(() => ({}));
           if (fastData.return !== true) {
-            fastRes = await fetch('https://www.fast2sms.com/dev/bulkV2', {
+            fastRes = await fetchWithTimeout('https://www.fast2sms.com/dev/bulkV2', {
               method: 'POST',
               headers: {
                 'authorization': fast2SmsKey,
@@ -13404,7 +13688,7 @@ async function startServer() {
       if (msgKey && msgKey.length >= 8) {
         try {
           const url = `https://control.msg91.com/api/v5/otp?mobile=91${cleanMobile}&otp=${generatedOtp}${templateId ? `&template_id=${encodeURIComponent(templateId)}` : ''}`;
-          const msgRes = await fetch(url, {
+          const msgRes = await fetchWithTimeout(url, {
             method: 'POST',
             headers: {
               'authkey': msgKey,
@@ -13611,7 +13895,7 @@ async function startServer() {
       const twoFactorKey = (tfGw?.apiKey || DEFAULT_TWOFACTOR_KEY).trim();
       if (twoFactorKey.length < 8) return false;
       try {
-        const tfRes = await fetch(`https://2factor.in/API/V1/${twoFactorKey}/SMS/+91${registeredMobileDigits}/${generatedOtp}`);
+        const tfRes = await fetchWithTimeout(`https://2factor.in/API/V1/${twoFactorKey}/SMS/+91${registeredMobileDigits}/${generatedOtp}`);
         const tfData: any = await tfRes.json().catch(() => ({}));
         if (tfRes.ok && tfData.Status === 'Success') {
           deliverySuccess = true;
@@ -14068,7 +14352,7 @@ async function startServer() {
         }
 
         const [response, kinkoRes] = await Promise.all([
-          fetch(`${baseHost}/c/api/pin-codes/json/?filter_codes=${cleanPin}`, {
+          fetchWithTimeout(`${baseHost}/c/api/pin-codes/json/?filter_codes=${cleanPin}`, {
             redirect: 'error',
             headers: {
               Authorization: `Token ${token}`,
@@ -14076,7 +14360,7 @@ async function startServer() {
               'Content-Type': 'application/json',
             },
           }),
-          fetch(
+          fetchWithTimeout(
             `${baseHost}/api/kinko/v1/invoice/charges/.json?md=S&ss=DTO&d_pin=${cleanPin}&o_pin=${cleanPin}&cgm=500`,
             {
               redirect: 'error',
@@ -14156,7 +14440,7 @@ async function startServer() {
       if (provider === 'shiprocket') {
         const cleanToken = (apiKey || '').trim();
         if (cleanToken.split('.').length === 3) {
-          const srRes = await fetch('https://apiv2.shiprocket.in/v1/external/settings/company/pickup', {
+          const srRes = await fetchWithTimeout('https://apiv2.shiprocket.in/v1/external/settings/company/pickup', {
             headers: { Authorization: `Bearer ${cleanToken}` },
           });
           if (!srRes.ok) {
@@ -14171,7 +14455,7 @@ async function startServer() {
           });
         }
         if (clientId && apiSecret) {
-          const authRes = await fetch('https://apiv2.shiprocket.in/v1/external/auth/login', {
+          const authRes = await fetchWithTimeout('https://apiv2.shiprocket.in/v1/external/auth/login', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ email: clientId, password: apiSecret }),
@@ -14220,7 +14504,7 @@ async function startServer() {
           });
         }
         try {
-          const testRes = await fetch(customUrl.toString(), {
+          const testRes = await fetchWithTimeout(customUrl.toString(), {
             method: 'HEAD',
             redirect: 'error',
             headers: apiKey ? { 'Authorization': `Bearer ${apiKey.trim()}` } : {},
@@ -14692,7 +14976,7 @@ async function startServer() {
       };
 
       const formBody = `format=json&data=${encodeURIComponent(JSON.stringify(shipmentPayload))}`;
-      const cmuRes = await fetch(`${dCfg.baseUrl}/api/cmu/create.json`, {
+      const cmuRes = await fetchWithTimeout(`${dCfg.baseUrl}/api/cmu/create.json`, {
         method: 'POST',
         headers: {
           Authorization: `Token ${dCfg.apiToken}`,
@@ -14901,7 +15185,7 @@ async function startServer() {
     // 1. Try Official Delhivery Packing Slip API (returns official PDF link or official barcode + sort code)
     if (dCfg.apiToken) {
       try {
-        const slipRes = await fetch(
+        const slipRes = await fetchWithTimeout(
           `${dCfg.baseUrl}/api/p/packing_slip?wbns=${encodeURIComponent(awb)}&pdf=true&pdf_size=4R`,
           {
             headers: {
@@ -14934,7 +15218,7 @@ async function startServer() {
             }
             const pdfLink = typeof slipPkg.pdf_download_link === 'string' ? slipPkg.pdf_download_link.trim() : '';
             if (pdfLink && isSafeDelhiveryLabelUrl(pdfLink)) {
-              const pdfRes = await fetch(pdfLink);
+              const pdfRes = await fetchWithTimeout(pdfLink);
               if (pdfRes.ok) {
                 const pdfBuf = Buffer.from(await pdfRes.arrayBuffer());
                 if (pdfBuf.length > 200) {
@@ -15035,7 +15319,7 @@ async function startServer() {
     const pkgCount = Math.max(1, Number(expectedPackageCount) || 1);
 
     try {
-      const pickupRes = await fetch(`${dCfg.baseUrl}/fm/request/new/`, {
+      const pickupRes = await fetchWithTimeout(`${dCfg.baseUrl}/fm/request/new/`, {
         method: 'POST',
         headers: {
           Authorization: `Token ${dCfg.apiToken}`,
@@ -15104,7 +15388,7 @@ async function startServer() {
 
     try {
       const response = token
-        ? await fetch(`${dCfg.baseUrl}/api/v1/packages/json/?waybill=${encodeURIComponent(awb)}&token=${encodeURIComponent(token)}`, {
+        ? await fetchWithTimeout(`${dCfg.baseUrl}/api/v1/packages/json/?waybill=${encodeURIComponent(awb)}&token=${encodeURIComponent(token)}`, {
             headers: {
               'Content-Type': 'application/json',
             },
@@ -15279,20 +15563,59 @@ async function startServer() {
     }
   }
 
+  const htmlFileCache = new Map<string, { mtimeMs: number; size: number; html: string }>();
+  const readCachedHtmlFile = (filePath: string): string | null => {
+    try {
+      if (!fs.existsSync(filePath)) {
+        htmlFileCache.delete(filePath);
+        return null;
+      }
+      const st = fs.statSync(filePath);
+      const cached = htmlFileCache.get(filePath);
+      if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+        return cached.html;
+      }
+      const html = fs.readFileSync(filePath, 'utf-8');
+      htmlFileCache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, html });
+      return html;
+    } catch {
+      return htmlFileCache.get(filePath)?.html || null;
+    }
+  };
+
+  const FALLBACK_SPA_HTML =
+    '<!DOCTYPE html><html><head><meta charset="UTF-8"><title>REDMODE</title></head><body><div id="root"></div></body></html>';
+
+  const getCachedFallbackHtml = (): string => {
+    const indexPath = path.join(distPath, 'index.html');
+    const rootHtml = path.resolve(appRoot, 'index.html');
+    return readCachedHtmlFile(indexPath) || readCachedHtmlFile(rootHtml) || FALLBACK_SPA_HTML;
+  };
+
   const hasDist = fs.existsSync(path.join(distPath, 'index.html'));
   const sendRouteAwareSeoHtml = (req: Request, res: Response, rawHtml: string) => {
-    const baseUrl = resolveRequestBaseUrl(req);
-    const seoPayload = buildRouteSeoMetadata({
-      pathname: req.path || '/',
-      baseUrl,
-      products: readServerProducts(),
-    });
-    const patchedHtml = injectSeoIntoHtml(rawHtml, seoPayload);
-    if (seoPayload.robots === 'noindex, nofollow') {
-      res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+    try {
+      const baseUrl = resolveRequestBaseUrl(req);
+      const seoPayload = buildRouteSeoMetadata({
+        pathname: req.path || '/',
+        baseUrl,
+        products: readServerProducts(),
+      });
+      const patchedHtml = injectSeoIntoHtml(rawHtml, seoPayload);
+      if (seoPayload.robots === 'noindex, nofollow') {
+        res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+      }
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      return res.status(200).send(patchedHtml);
+    } catch (err: any) {
+      logStructured('WARNING', 'seo_html_fallback_served', {
+        requestId: (req as any).requestId,
+        path: req.path,
+        error: err?.message || String(err),
+      });
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      return res.status(200).send(rawHtml);
     }
-    res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    return res.status(200).send(patchedHtml);
   };
 
   if (hasDist) {
@@ -15302,18 +15625,7 @@ async function startServer() {
       if (req.path.startsWith('/api/')) {
         return res.status(404).json({ success: false, message: 'API endpoint not found.' });
       }
-      const indexPath = path.join(distPath, 'index.html');
-      const rootHtml = path.resolve(appRoot, 'index.html');
-      const targetFile = fs.existsSync(indexPath) ? indexPath : fs.existsSync(rootHtml) ? rootHtml : '';
-      if (targetFile) {
-        try {
-          const rawHtml = fs.readFileSync(targetFile, 'utf-8');
-          return sendRouteAwareSeoHtml(req, res, rawHtml);
-        } catch {}
-      }
-      const fallbackHtml =
-        '<!DOCTYPE html><html><head><meta charset="UTF-8"><title>REDMODE</title></head><body><div id="root"></div></body></html>';
-      return sendRouteAwareSeoHtml(req, res, fallbackHtml);
+      return sendRouteAwareSeoHtml(req, res, getCachedFallbackHtml());
     });
   } else {
     try {
@@ -15338,8 +15650,8 @@ async function startServer() {
         ) {
           try {
             const rootHtmlPath = path.resolve(appRoot, 'index.html');
-            if (fs.existsSync(rootHtmlPath)) {
-              const template = fs.readFileSync(rootHtmlPath, 'utf-8');
+            const template = readCachedHtmlFile(rootHtmlPath);
+            if (template) {
               const transformed = await vite.transformIndexHtml(req.originalUrl, template);
               return sendRouteAwareSeoHtml(req, res, transformed);
             }
@@ -15349,32 +15661,116 @@ async function startServer() {
       });
       app.use(vite.middlewares);
     } catch (viteErr) {
-      console.warn('Vite middleware could not be loaded, falling back to static root:', viteErr);
+      logStructured('WARNING', 'vite_middleware_fallback', {
+        error: (viteErr as any)?.message || String(viteErr),
+      });
       const rootHtml = path.resolve(appRoot, 'index.html');
       app.use(express.static(appRoot, { index: false }));
       app.get('*', (req: Request, res: Response) => {
         if (req.path.startsWith('/api/')) {
           return res.status(404).json({ success: false, message: 'API endpoint not found.' });
         }
-        if (fs.existsSync(rootHtml)) {
-          try {
-            return sendRouteAwareSeoHtml(req, res, fs.readFileSync(rootHtml, 'utf-8'));
-          } catch {}
-        }
-        const fallbackHtml =
-          '<!DOCTYPE html><html><head><meta charset="UTF-8"><title>REDMODE</title></head><body><div id="root"></div></body></html>';
-        return sendRouteAwareSeoHtml(req, res, fallbackHtml);
+        const rawHtml = readCachedHtmlFile(rootHtml) || FALLBACK_SPA_HTML;
+        return sendRouteAwareSeoHtml(req, res, rawHtml);
       });
     }
   }
 
+  // Centralized 4-argument Express error middleware (catches JSON SyntaxErrors, async rejections, etc.)
+  app.use((err: any, req: Request, res: Response, _next: express.NextFunction) => {
+    if (res.headersSent) {
+      return;
+    }
+    const status = Number(err?.statusCode || err?.status || 0);
+    const httpStatus = status >= 400 && status < 600 ? status : 500;
+    const requestId = (req as any).requestId || 'unknown';
+    logStructured(httpStatus >= 500 ? 'ERROR' : 'WARNING', 'http_unhandled_route_error', {
+      requestId,
+      method: req.method,
+      path: req.path,
+      statusCode: httpStatus,
+      error: err?.message || String(err),
+    });
+
+    if (req.path.startsWith('/api/')) {
+      return res.status(httpStatus).json({
+        success: false,
+        error: httpStatus === 400 ? 'BAD_REQUEST' : 'INTERNAL_SERVER_ERROR',
+        message:
+          httpStatus < 500
+            ? err?.message || 'Invalid request payload.'
+            : 'An unexpected server error occurred. Please try again.',
+        requestId,
+      });
+    }
+
+    if (req.method === 'GET' && httpStatus >= 500) {
+      try {
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        return res.status(200).send(getCachedFallbackHtml());
+      } catch {}
+    }
+
+    return res
+      .status(httpStatus)
+      .send(httpStatus === 400 ? 'Bad Request' : 'Temporary Server Error — Please refresh in a moment.');
+  });
+
+  // Startup environment validation summary (boolean presence only, never secret values or PII)
+  const integrationsStartup = readServerIntegrations();
+  logStructured('INFO', 'server_environment_validated', {
+    nodeEnv: process.env.NODE_ENV || 'development',
+    port: PORT,
+    host: HOST,
+    hasDist,
+    isCloudRun: Boolean(kServiceName) || process.env.REDMODE_STANDALONE_CLOUD_RUN === 'true',
+    isAiStudioPreview,
+    firestoreEnabled: isServerFirestoreEnabled(),
+    secretsConfigured: {
+      adminJwtSecret: Boolean((process.env.ADMIN_JWT_SECRET || '').trim()),
+      adminMasterPassword: Boolean((process.env.ADMIN_MASTER_PASSWORD || '').trim()),
+      otpSecret: Boolean((process.env.OTP_SECRET || '').trim()),
+      cronSecret: Boolean((process.env.CRON_SECRET || '').trim()),
+    },
+    optionalIntegrationsConfigured: {
+      whatsapp: Boolean(
+        cleanCred(
+          integrationsStartup?.whatsappToken ||
+            process.env.WHATSAPP_CLOUD_TOKEN ||
+            process.env.WHATSAPP_ACCESS_TOKEN
+        ) &&
+          cleanCred(
+            integrationsStartup?.whatsappPhoneId || process.env.WHATSAPP_PHONE_NUMBER_ID
+          )
+      ),
+      delhivery: Boolean(
+        cleanCred(integrationsStartup?.delhiveryApiToken || process.env.DELHIVERY_API_TOKEN)
+      ),
+      razorpay: Boolean(
+        cleanCred(integrationsStartup?.razorpayKeyId || process.env.RAZORPAY_KEY_ID)
+      ),
+      paypal: Boolean(
+        cleanCred(integrationsStartup?.paypalClientId || process.env.PAYPAL_CLIENT_ID)
+      ),
+    },
+  });
+
   // Bind HTTP port immediately so Cloud Run / container startup probes pass in <1 second
   const server = app.listen(PORT, HOST, () => {
-    console.log(`REDMODE Server running on http://${HOST}:${PORT}`);
+    serverReady = true;
+    logStructured('INFO', 'server_listening', {
+      host: HOST,
+      port: PORT,
+      hasDist,
+      outboxPending: getFirestoreOutboxPendingCount(),
+    });
   });
 
   server.on('error', (err: any) => {
-    console.error('Server error:', err);
+    logStructured('CRITICAL', 'http_server_error', {
+      error: err?.message || String(err),
+      code: err?.code,
+    });
   });
 
   // Hydrate server caches from Firebase Firestore asynchronously after binding port
@@ -15473,36 +15869,82 @@ async function startServer() {
               writeJsonAtomic(webhookLogsDbPath, hydrated.webhookLogs.slice(0, 150));
             } catch {}
           }
+          if (getFirestoreOutboxPendingCount() > 0) {
+            void flushFirestoreOutbox().catch(() => {});
+          }
         } else {
           adminAuthHydratedOnce = true;
         }
       } catch (bootErr: any) {
         adminAuthHydratedOnce = true;
-        console.warn('[Firestore Admin] Startup hydration skipped:', bootErr?.message || bootErr);
+        logStructured('WARNING', 'startup_hydration_skipped', {
+          error: bootErr?.message || String(bootErr),
+        });
       }
     })();
   }
 
-  const shutdown = () => {
-    console.log('Received termination signal, shutting down server gracefully...');
-    server.close(() => {
-      console.log('Server stopped cleanly.');
-      process.exit(0);
+  const shutdown = (signal: string) => {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+    serverReady = false;
+    logStructured('INFO', 'server_shutdown_started', {
+      signal,
+      outboxPending: getFirestoreOutboxPendingCount(),
     });
+
+    clearInterval(adminSessionCleanupTimer);
+    clearTimeout(waBootTimer);
+    clearInterval(waLifecycleInterval);
+    clearInterval(courierSyncInterval);
+    clearInterval(outboxFlushInterval);
+    clearInterval(otpCleanupInterval);
+    flushPendingProductViews();
+
+    const forceExitTimer = setTimeout(() => {
+      logStructured('WARNING', 'server_shutdown_force_exit', { signal });
+      process.exit(0);
+    }, 8000);
+    if (typeof (forceExitTimer as any).unref === 'function') {
+      (forceExitTimer as any).unref();
+    }
+
+    const closeHttpServer = () => {
+      server.close(() => {
+        logStructured('INFO', 'server_stopped_cleanly', { signal });
+        process.exit(0);
+      });
+    };
+
+    if (getFirestoreOutboxPendingCount() > 0 && isServerFirestoreEnabled()) {
+      Promise.race([
+        flushFirestoreOutbox().catch(() => {}),
+        new Promise((resolve) => setTimeout(resolve, 2500)),
+      ]).finally(closeHttpServer);
+    } else {
+      closeHttpServer();
+    }
   };
 
-  process.on('SIGTERM', shutdown);
-  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
 process.on('uncaughtException', (err) => {
-  console.error('Uncaught Exception:', err);
+  logStructured('CRITICAL', 'process_uncaught_exception', {
+    error: err?.message || String(err),
+    name: err?.name,
+  });
 });
 
-process.on('unhandledRejection', (reason) => {
-  console.error('Unhandled Rejection:', reason);
+process.on('unhandledRejection', (reason: any) => {
+  logStructured('CRITICAL', 'process_unhandled_rejection', {
+    error: reason?.message || String(reason),
+  });
 });
 
 startServer().catch((err) => {
-  console.error('Failed to start server:', err);
+  logStructured('CRITICAL', 'server_start_failed', {
+    error: err?.message || String(err),
+  });
 });

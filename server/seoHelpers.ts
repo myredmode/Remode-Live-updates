@@ -138,8 +138,16 @@ function getProductSlug(product: any): string {
   return String(product?.seo?.urlSlug || product?.slug || product?.id || '').trim();
 }
 
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
 function findMatchingProductBySlugOrId(products: any[], slugOrId: string): any | null {
-  const target = decodeURIComponent(String(slugOrId || '').trim()).toLowerCase();
+  const target = safeDecodeURIComponent(String(slugOrId || '').trim()).toLowerCase();
   if (!target) return null;
   return (
     products.find((p) => {
@@ -187,7 +195,7 @@ export function buildRouteSeoMetadata(params: {
   products: any[];
 }): ServerSeoPayload {
   const { pathname, baseUrl, products } = params;
-  const cleanPath = (decodeURIComponent(pathname || '/').split('?')[0] || '/').replace(/\/+$/, '') || '/';
+  const cleanPath = (safeDecodeURIComponent(pathname || '/').split('?')[0] || '/').replace(/\/+$/, '') || '/';
   const segments = cleanPath.replace(/^\/+/, '').split('/').filter(Boolean);
   const first = (segments[0] || '').toLowerCase();
   const second = segments[1] || '';
