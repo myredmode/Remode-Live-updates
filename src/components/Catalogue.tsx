@@ -505,7 +505,7 @@ export const Catalogue: React.FC = () => {
                     setSubcategoriesShowcaseCategorySlug(null);
                     window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
                   }}
-                  className="relative w-full h-[52vh] min-h-[380px] overflow-hidden bg-zinc-950 cursor-pointer select-none border-b border-zinc-900/40"
+                  className="relative w-full h-[76svh] min-h-[540px] max-h-[820px] overflow-hidden bg-zinc-950 cursor-pointer select-none group border-b border-zinc-900/40 active:scale-[0.992] transition-transform duration-150"
                   role="button"
                   tabIndex={0}
                   aria-label={`Explore ${sub.name}`}
@@ -514,7 +514,7 @@ export const Catalogue: React.FC = () => {
                     <img
                       src={imageUrl}
                       alt={sub.name}
-                      className="w-full h-full object-cover object-top"
+                      className="w-full h-full object-cover object-[50%_24%] scale-[1.18] origin-[50%_25%] transition-transform duration-1000 ease-out group-hover:scale-[1.22]"
                       loading={idx === 0 ? 'eager' : 'lazy'}
                     />
                   ) : (
