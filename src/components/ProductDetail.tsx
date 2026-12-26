@@ -7,7 +7,6 @@ import {
   ShoppingBag,
   Search,
   ChevronLeft,
-  ChevronDown,
   X,
   Truck,
   RotateCcw,
@@ -15,6 +14,7 @@ import {
 } from 'lucide-react';
 import { SizeChartModal } from './pdp/SizeChartModal';
 import { RelatedProducts } from './pdp/RelatedProducts';
+import { ProductInfoTabs } from './ProductInfoTabs';
 import { Product, ColorVariant } from '../types';
 
 // Color hex mapping for swatches
@@ -125,9 +125,6 @@ export const ProductDetail: React.FC = () => {
   const product =
     products.find((p) => p.id === selectedProductId || p.slug === selectedProductId) ||
     products[0];
-
-  // Accordion state for MORE INFO
-  const [isMoreInfoOpen, setIsMoreInfoOpen] = useState<boolean>(true);
 
   // Selected Color state
   const [selectedColor, setSelectedColor] = useState<string>(() => {
@@ -245,7 +242,6 @@ export const ProductDetail: React.FC = () => {
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const [isQuickSizeDrawerOpen, setIsQuickSizeDrawerOpen] = useState<boolean>(false);
   const [quickActionType, setQuickActionType] = useState<'cart' | 'buy'>('cart');
-  const [activeTab, setActiveTab] = useState<'description' | 'fabric' | 'manufacturer'>('description');
   const [activeSlideIndex, setActiveSlideIndex] = useState<number>(0);
   const [scrollProgress, setScrollProgress] = useState<number>(0);
   const [isTitleExpanded, setIsTitleExpanded] = useState<boolean>(false);
@@ -1171,154 +1167,13 @@ export const ProductDetail: React.FC = () => {
               </div>
             )}
 
-            {/* Row 7: MORE INFO (Dropdown / Accordion - click toggles full product details) */}
-            <div className="pt-2 border-t border-zinc-200">
-              <button
-                type="button"
-                onClick={() => setIsMoreInfoOpen((prev) => !prev)}
-                className="w-full py-3.5 flex items-center justify-between text-xs font-bold uppercase tracking-wider text-zinc-950 hover:text-black transition cursor-pointer select-none"
-              >
-                <span>MORE INFO</span>
-                <ChevronDown
-                  className={`w-4 h-4 transition-transform duration-200 text-zinc-700 ${
-                    isMoreInfoOpen ? 'rotate-180' : ''
-                  }`}
-                />
-              </button>
-
-              {isMoreInfoOpen && (
-                <div className="pt-1 pb-4 animate-in fade-in slide-in-from-top-1 duration-200">
-                  {/* Tab Navigation (DESCRIPTION, FABRIC & CARE, MANUFACTURER) */}
-                  <div className="flex items-center gap-4 sm:gap-6 border-b border-zinc-200 pb-2 overflow-x-auto no-scrollbar">
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab('description')}
-                      className={`text-[11px] sm:text-xs font-bold uppercase tracking-wider transition cursor-pointer pb-2 whitespace-nowrap relative ${
-                        activeTab === 'description'
-                          ? 'text-zinc-950 after:absolute after:bottom-[-9px] after:left-0 after:right-0 after:h-0.5 after:bg-zinc-950'
-                          : 'text-zinc-400 hover:text-zinc-700'
-                      }`}
-                    >
-                      DESCRIPTION
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab('fabric')}
-                      className={`text-[11px] sm:text-xs font-bold uppercase tracking-wider transition cursor-pointer pb-2 whitespace-nowrap relative ${
-                        activeTab === 'fabric'
-                          ? 'text-zinc-950 after:absolute after:bottom-[-9px] after:left-0 after:right-0 after:h-0.5 after:bg-zinc-950'
-                          : 'text-zinc-400 hover:text-zinc-700'
-                      }`}
-                    >
-                      FABRIC & CARE
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab('manufacturer')}
-                      className={`text-[11px] sm:text-xs font-bold uppercase tracking-wider transition cursor-pointer pb-2 whitespace-nowrap relative ${
-                        activeTab === 'manufacturer'
-                          ? 'text-zinc-950 after:absolute after:bottom-[-9px] after:left-0 after:right-0 after:h-0.5 after:bg-zinc-950'
-                          : 'text-zinc-400 hover:text-zinc-700'
-                      }`}
-                    >
-                      MANUFACTURER DETAILS
-                    </button>
-                  </div>
-
-                  {/* Tab Content */}
-                  <div className="pt-4 text-xs text-zinc-600 leading-relaxed font-sans">
-                    {activeTab === 'description' && (
-                      <div className="space-y-3">
-                        <p className="whitespace-pre-line text-zinc-700">
-                          {effectiveDescription ||
-                            `Elevate your ethnic wardrobe with this exclusive designer creation from REDMODE. Crafted from premium breathable pure fabric, it combines rich craftsmanship with modern comfort. Designed for versatile festive, office, and casual celebrations.`}
-                        </p>
-                        {product.highlights && product.highlights.length > 0 && (
-                          <div className="pt-2 border-t border-zinc-100 space-y-1.5">
-                            <span className="font-semibold text-zinc-900 text-[11px] uppercase tracking-wider block">
-                              Product Highlights
-                            </span>
-                            <ul className="space-y-1 text-xs text-zinc-700">
-                              {product.highlights.map((bullet, idx) => (
-                                <li key={idx} className="flex items-start gap-2">
-                                  <span className="text-emerald-600 font-bold leading-5">•</span>
-                                  <span>{bullet}</span>
-                                </li>
-                              ))}
-                            </ul>
-                          </div>
-                        )}
-                        <div className="grid grid-cols-2 gap-2 pt-2 text-[11px] text-zinc-600 border-t border-zinc-100">
-                          <div>
-                            <span className="font-semibold text-zinc-900">Fabric: </span>
-                            {product.material || product.fabric || '100% Pure Premium Cotton'}
-                          </div>
-                          <div>
-                            <span className="font-semibold text-zinc-900">Fit: </span>
-                            {product.fit || 'Regular Comfort Fit'}
-                          </div>
-                          <div>
-                            <span className="font-semibold text-zinc-900">Occasion: </span>
-                            Festive & Daily Luxury
-                          </div>
-                          <div>
-                            <span className="font-semibold text-zinc-900">Care: </span>
-                            Hand Wash / Gentle Machine Wash
-                          </div>
-                        </div>
-                      </div>
-                    )}
-
-                    {activeTab === 'fabric' && (
-                      <div className="space-y-2 text-zinc-700">
-                        <p>• <strong>Material:</strong> {product.fabric || '100% Cotton / Premium Viscose'}</p>
-                        <p>• <strong>Feel:</strong> Ultra-soft on skin, breathable for all-day comfort.</p>
-                        <p>• <strong>Washing Instructions:</strong> Cold water gentle wash with mild detergent. Do not bleach. Dry in shade.</p>
-                      </div>
-                    )}
-
-                    {activeTab === 'manufacturer' && (
-                      <div className="space-y-2 text-[11px] text-zinc-700">
-                        <div className="flex justify-between py-1 border-b border-zinc-100">
-                          <span className="text-zinc-500">Company Name</span>
-                          <span className="font-medium text-zinc-900">RedMode</span>
-                        </div>
-                        <div className="flex justify-between py-1 border-b border-zinc-100">
-                          <span className="text-zinc-500">Country of Origin</span>
-                          <span className="font-medium text-zinc-900">India</span>
-                        </div>
-                        <div className="flex justify-between py-1 border-b border-zinc-100">
-                          <span className="text-zinc-500">Commodity</span>
-                          <span className="font-medium text-zinc-900">Ethnic Apparel</span>
-                        </div>
-                        <div className="flex justify-between py-1 border-b border-zinc-100">
-                          <span className="text-zinc-500">Net Quantity</span>
-                          <span className="font-medium text-zinc-900">1 Unit</span>
-                        </div>
-                        <div className="flex justify-between gap-4 py-1 border-b border-zinc-100">
-                          <span className="text-zinc-500 shrink-0">Manufactured &amp; Marketed By</span>
-                          <span className="font-medium text-zinc-900 text-right">
-                            RedMode, 1807 Zakir Hussain Colony, Meerut, Uttar Pradesh, 250002, India
-                          </span>
-                        </div>
-                        <div className="flex justify-between py-1 border-b border-zinc-100">
-                          <span className="text-zinc-500">Contact Number</span>
-                          <span className="font-medium text-zinc-900 text-right">7302797464</span>
-                        </div>
-                        <div className="flex justify-between py-1">
-                          <span className="text-zinc-500">Email</span>
-                          <span className="font-medium text-zinc-900 text-right">
-                            MyRedMode@gmail.com
-                          </span>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                </div>
-              )}
-            </div>
+            {/* Row 7: MORE INFORMATION (4-Tab Editorial Section on Desktop / Accordion on Mobile) */}
+            <ProductInfoTabs
+              product={product}
+              activeColor={selectedColor}
+              activeVariantDescription={effectiveDescription}
+              settings={settings}
+            />
           </div>
         </div>
 

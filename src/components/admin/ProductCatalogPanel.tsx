@@ -1290,7 +1290,6 @@ export const ProductCatalogPanel: React.FC<ProductCatalogPanelProps> = ({
                     >
                       <option value="all">All Stock Levels</option>
                       <option value="in-stock">In Stock</option>
-                      <option value="low-stock">Low Stock (&lt; 10 units)</option>
                       <option value="out-of-stock">Out of Stock (0 units)</option>
                     </select>
                   </div>
@@ -1724,8 +1723,6 @@ export const ProductCatalogPanel: React.FC<ProductCatalogPanelProps> = ({
                             className={
                               group.isOutOfStock
                                 ? 'text-rose-600 font-medium'
-                                : group.hasLowStock
-                                ? 'text-amber-600 font-medium'
                                 : 'text-slate-500'
                             }
                           >
@@ -1880,8 +1877,6 @@ export const ProductCatalogPanel: React.FC<ProductCatalogPanelProps> = ({
                                     className={`text-xs font-medium tabular-nums whitespace-nowrap ${
                                       variant.totalStock === 0
                                         ? 'text-rose-600'
-                                        : variant.totalStock < 10
-                                        ? 'text-amber-600'
                                         : 'text-slate-700'
                                     }`}
                                   >
@@ -2094,8 +2089,6 @@ export const ProductCatalogPanel: React.FC<ProductCatalogPanelProps> = ({
                                         className={`text-xs font-medium tabular-nums ${
                                           variant.totalStock === 0
                                             ? 'text-rose-600'
-                                            : variant.totalStock < 10
-                                            ? 'text-amber-600'
                                             : 'text-slate-700'
                                         }`}
                                       >
@@ -2108,15 +2101,12 @@ export const ProductCatalogPanel: React.FC<ProductCatalogPanelProps> = ({
                                       <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 max-w-[660px]">
                                         {variant.sizeEntries.map((szEntry) => {
                                           const isZero = szEntry.stock === 0;
-                                          const isLow = szEntry.stock > 0 && szEntry.stock < 10;
                                           return (
                                             <div
                                               key={szEntry.size}
                                               className={`px-3 py-1.5 rounded-md border flex items-center justify-between text-xs tabular-nums ${
                                                 isZero
                                                   ? 'bg-rose-50/70 border-rose-200 text-rose-700'
-                                                  : isLow
-                                                  ? 'bg-amber-50/70 border-amber-200 text-amber-800'
                                                   : 'bg-white border-slate-200 text-slate-800'
                                               }`}
                                             >
@@ -2130,11 +2120,6 @@ export const ProductCatalogPanel: React.FC<ProductCatalogPanelProps> = ({
                                                 {isZero && (
                                                   <span className="text-[10px] font-medium text-rose-600">
                                                     Out
-                                                  </span>
-                                                )}
-                                                {isLow && (
-                                                  <span className="text-[10px] font-medium text-amber-700">
-                                                    Low
                                                   </span>
                                                 )}
                                               </div>

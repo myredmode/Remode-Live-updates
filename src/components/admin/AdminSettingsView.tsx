@@ -29,7 +29,8 @@ import {
   AlertTriangle,
   ExternalLink,
 } from 'lucide-react';
-import { StoreSettings, AdminProfileSettings, AdminNotificationSettings, AdminUiPreferences } from '../../types';
+import { StoreSettings, AdminProfileSettings, AdminNotificationSettings, AdminUiPreferences, ManufacturerDetails } from '../../types';
+import { getGlobalManufacturerDefaults } from '../../utils/productInfo';
 import { useStore } from '../../context/StoreContext';
 
 interface AdminSettingsViewProps {
@@ -39,7 +40,7 @@ interface AdminSettingsViewProps {
   initialSection?: string;
 }
 
-type SettingsSection = 'store' | 'security' | 'notifications';
+type SettingsSection = 'store' | 'product-defaults' | 'security' | 'notifications';
 
 export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
   settings,
@@ -50,16 +51,67 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
   const { currentAdminUser } = useStore();
   // Current active sub-section tab - default to store & profile combined
   const [activeSection, setActiveSection] = useState<SettingsSection>(() => {
+    if (initialSection === 'product-defaults') return 'product-defaults';
     if (initialSection === 'security') return 'security';
     if (initialSection === 'notifications') return 'notifications';
     return 'store';
   });
 
   useEffect(() => {
-    if (initialSection === 'security' || initialSection === 'notifications' || initialSection === 'store') {
+    if (
+      initialSection === 'security' ||
+      initialSection === 'notifications' ||
+      initialSection === 'store' ||
+      initialSection === 'product-defaults'
+    ) {
       setActiveSection(initialSection as SettingsSection);
     }
   }, [initialSection]);
+
+  const [manufacturerForm, setManufacturerForm] = useState<ManufacturerDetails>(() =>
+    getGlobalManufacturerDefaults(settings)
+  );
+  const [isSavingManufacturer, setIsSavingManufacturer] = useState(false);
+
+  useEffect(() => {
+    setManufacturerForm(getGlobalManufacturerDefaults(settings));
+  }, [settings.manufacturerDefaults, settings.storeAddress, settings.supportEmail]);
+
+  const handleSaveManufacturerDefaults = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setIsSavingManufacturer(true);
+    const cleaned: ManufacturerDetails = {
+      companyName: manufacturerForm.companyName.trim(),
+      manufacturerName: manufacturerForm.manufacturerName.trim(),
+      manufacturerAddress: manufacturerForm.manufacturerAddress.trim(),
+      countryOfOrigin: manufacturerForm.countryOfOrigin.trim(),
+      commodity: (manufacturerForm.commodity || '').trim(),
+      netQuantity: (manufacturerForm.netQuantity || '').trim(),
+      contactNumber: (manufacturerForm.contactNumber || '').trim(),
+      emailAddress: (manufacturerForm.emailAddress || '').trim(),
+    };
+    try {
+      const res = await fetch('/api/admin/product-defaults', {
+        method: 'PUT',
+        headers: buildAdminAuthHeaders(),
+        credentials: 'include',
+        body: JSON.stringify({ manufacturerDefaults: cleaned }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data?.message || `Failed to save defaults (${res.status}).`);
+      }
+      updateSettings({
+        ...settings,
+        manufacturerDefaults: cleaned,
+      });
+      showStatus('Global Manufacturer Details saved. All default-linked products will reflect these details automatically.');
+    } catch (err: any) {
+      showStatus(err?.message || 'Failed to save manufacturer defaults.', 'error');
+    } finally {
+      setIsSavingManufacturer(false);
+    }
+  };
 
   // Success / error banners
   const [statusMessage, setStatusMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
@@ -687,6 +739,19 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
 
         <button
           type="button"
+          onClick={() => setActiveSection('product-defaults')}
+          className={`flex items-center gap-2 px-4 py-2.5 rounded-lg text-xs font-semibold whitespace-nowrap transition cursor-pointer border-b-2 -mb-px ${
+            activeSection === 'product-defaults'
+              ? 'border-slate-900 text-slate-900 bg-slate-50 font-bold'
+              : 'border-transparent text-slate-500 hover:text-slate-900 hover:bg-slate-50/60'
+          }`}
+        >
+          <Building className="w-3.5 h-3.5" />
+          <span>Product Information Defaults</span>
+        </button>
+
+        <button
+          type="button"
           onClick={() => setActiveSection('security')}
           className={`flex items-center gap-2 px-4 py-2.5 rounded-lg text-xs font-semibold whitespace-nowrap transition cursor-pointer border-b-2 -mb-px ${
             activeSection === 'security'
@@ -1293,6 +1358,197 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
       )}
 
       {/* ========================================================= */}
+      {/* SECTION: PRODUCT INFORMATION DEFAULTS                     */}
+      {/* ========================================================= */}
+      {activeSection === 'product-defaults' && (
+        <div className="space-y-6">
+          <form
+            onSubmit={handleSaveManufacturerDefaults}
+            className="bg-white border border-[#E5E5E5] rounded-xl p-6 sm:p-8 space-y-6"
+          >
+            <div className="border-b border-[#E5E5E5] pb-4">
+              <h3 className="text-base font-semibold text-[#222222]">
+                Manufacturer Details
+              </h3>
+              <p className="text-xs text-[#777777] mt-1">
+                Saved once here and automatically inherited by new products and existing products using global defaults. Individual product overrides remain untouched when you update these defaults.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-[#222222] block">
+                  Company Name
+                </label>
+                <input
+                  type="text"
+                  value={manufacturerForm.companyName}
+                  onChange={(e) =>
+                    setManufacturerForm((prev) => ({ ...prev, companyName: e.target.value }))
+                  }
+                  placeholder="e.g. RedMode"
+                  className="w-full h-10 px-3 rounded-lg text-xs text-[#222222] bg-white border border-[#E5E5E5] focus:border-[#222222] outline-none transition"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-[#222222] block">
+                  Manufacturer Name
+                </label>
+                <input
+                  type="text"
+                  value={manufacturerForm.manufacturerName}
+                  onChange={(e) =>
+                    setManufacturerForm((prev) => ({ ...prev, manufacturerName: e.target.value }))
+                  }
+                  placeholder="e.g. RedMode"
+                  className="w-full h-10 px-3 rounded-lg text-xs text-[#222222] bg-white border border-[#E5E5E5] focus:border-[#222222] outline-none transition"
+                />
+              </div>
+
+              <div className="sm:col-span-2 space-y-1.5">
+                <label className="text-xs font-medium text-[#222222] block">
+                  Complete Manufacturer Address
+                </label>
+                <textarea
+                  rows={2}
+                  value={manufacturerForm.manufacturerAddress}
+                  onChange={(e) =>
+                    setManufacturerForm((prev) => ({
+                      ...prev,
+                      manufacturerAddress: e.target.value,
+                    }))
+                  }
+                  placeholder="Full registered address with city, state, postal code, and country"
+                  className="w-full px-3 py-2.5 rounded-lg text-xs text-[#222222] bg-white border border-[#E5E5E5] focus:border-[#222222] outline-none transition resize-y"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-[#222222] block">
+                  Country of Origin
+                </label>
+                <input
+                  type="text"
+                  value={manufacturerForm.countryOfOrigin}
+                  onChange={(e) =>
+                    setManufacturerForm((prev) => ({ ...prev, countryOfOrigin: e.target.value }))
+                  }
+                  placeholder="e.g. India"
+                  className="w-full h-10 px-3 rounded-lg text-xs text-[#222222] bg-white border border-[#E5E5E5] focus:border-[#222222] outline-none transition"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-[#222222] block">
+                  Commodity
+                </label>
+                <input
+                  type="text"
+                  value={manufacturerForm.commodity || ''}
+                  onChange={(e) =>
+                    setManufacturerForm((prev) => ({ ...prev, commodity: e.target.value }))
+                  }
+                  placeholder="e.g. Ethnic Apparel"
+                  className="w-full h-10 px-3 rounded-lg text-xs text-[#222222] bg-white border border-[#E5E5E5] focus:border-[#222222] outline-none transition"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-[#222222] block">
+                  Net Quantity
+                </label>
+                <input
+                  type="text"
+                  value={manufacturerForm.netQuantity || ''}
+                  onChange={(e) =>
+                    setManufacturerForm((prev) => ({ ...prev, netQuantity: e.target.value }))
+                  }
+                  placeholder="e.g. 1 Unit"
+                  className="w-full h-10 px-3 rounded-lg text-xs text-[#222222] bg-white border border-[#E5E5E5] focus:border-[#222222] outline-none transition"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-[#222222] block">
+                  Contact Number
+                </label>
+                <input
+                  type="text"
+                  value={manufacturerForm.contactNumber || ''}
+                  onChange={(e) =>
+                    setManufacturerForm((prev) => ({ ...prev, contactNumber: e.target.value }))
+                  }
+                  placeholder="e.g. 7302797464"
+                  className="w-full h-10 px-3 rounded-lg text-xs text-[#222222] bg-white border border-[#E5E5E5] focus:border-[#222222] outline-none transition"
+                />
+              </div>
+
+              <div className="sm:col-span-2 space-y-1.5">
+                <label className="text-xs font-medium text-[#222222] block">
+                  Email Address
+                </label>
+                <input
+                  type="email"
+                  value={manufacturerForm.emailAddress || ''}
+                  onChange={(e) =>
+                    setManufacturerForm((prev) => ({ ...prev, emailAddress: e.target.value }))
+                  }
+                  placeholder="e.g. MyRedMode@gmail.com"
+                  className="w-full h-10 px-3 rounded-lg text-xs text-[#222222] bg-white border border-[#E5E5E5] focus:border-[#222222] outline-none transition"
+                />
+              </div>
+            </div>
+
+            <div className="pt-4 border-t border-[#E5E5E5] flex items-center justify-end">
+              <button
+                type="submit"
+                disabled={isSavingManufacturer}
+                className="px-6 py-2.5 bg-[#222222] hover:bg-black disabled:opacity-60 text-white text-xs font-semibold rounded-lg transition cursor-pointer"
+              >
+                {isSavingManufacturer ? 'Saving Defaults...' : 'Save Default Details'}
+              </button>
+            </div>
+          </form>
+
+          {/* Read-only Reference to Existing Website Policies */}
+          <div className="bg-[#F7F6F3] border border-[#E5E5E5] rounded-xl p-6 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h4 className="text-sm font-semibold text-[#222222]">
+                Shipping, Return &amp; Exchange Policies
+              </h4>
+              <span className="text-[11px] font-medium text-[#777777]">
+                Using Existing Website Policy
+              </span>
+            </div>
+            <p className="text-xs text-[#777777] leading-relaxed">
+              Product pages automatically link to your existing live Shipping Policy and Return &amp; Exchange Policy. No duplicate policy editor is needed.
+            </p>
+            <div className="flex flex-wrap items-center gap-4 pt-1 text-xs">
+              <a
+                href="/shipping-policy"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 text-[#222222] underline underline-offset-4 hover:opacity-70"
+              >
+                <span>/shipping-policy</span>
+                <ExternalLink className="w-3 h-3" />
+              </a>
+              <a
+                href="/returns-exchange"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 text-[#222222] underline underline-offset-4 hover:opacity-70"
+              >
+                <span>/returns-exchange</span>
+                <ExternalLink className="w-3 h-3" />
+              </a>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================= */}
       {/* SECTION 2: SECURITY                                       */}
       {/* ========================================================= */}
       {activeSection === 'security' && (
@@ -1514,32 +1770,7 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
               </button>
             </div>
 
-            {/* 4. Low Stock */}
-            <div className="py-4 flex items-center justify-between gap-4">
-              <div>
-                <p className="text-xs sm:text-sm font-bold text-slate-900">
-                  Low Stock Inventory Warnings
-                </p>
-                <p className="text-xs text-slate-500 mt-0.5 max-w-xl">
-                  Highlight products with low-stock badges when any color or size stock drops under 5 units.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => handleToggleNotification('lowStock')}
-                className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
-                  notifications.lowStock ? 'bg-slate-900' : 'bg-slate-200'
-                }`}
-              >
-                <span
-                  className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
-                    notifications.lowStock ? 'translate-x-5' : 'translate-x-0'
-                  }`}
-                />
-              </button>
-            </div>
-
-            {/* 5. Email Notifications */}
+            {/* 4. Email Notifications */}
             <div className="py-4 flex items-center justify-between gap-4">
               <div>
                 <p className="text-xs sm:text-sm font-bold text-slate-900">

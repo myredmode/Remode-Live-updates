@@ -645,7 +645,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ onEditProduct }) =
         i.salePrice,
         i.settlementPrice,
         i.stock,
-        i.stock >= 10 ? 'In Stock' : i.stock > 0 ? 'Low Stock' : 'Out of Stock',
+        i.stock > 0 ? 'In Stock' : 'Out of Stock',
       ]),
     ];
     const csvContent = 'data:text/csv;charset=utf-8,' + rows.map((e) => e.join(',')).join('\n');
@@ -777,15 +777,15 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ onEditProduct }) =
         </div>
 
         <div className="bg-white p-3.5 rounded-xl border border-slate-200/80 shadow-xs">
-          <div className="text-xs text-amber-700 font-normal">Low Stock Alert (&lt; 10)</div>
-          <div className="text-base text-amber-600 font-medium mt-0.5">{stats.lowStockCount}</div>
-          <div className="text-[11px] text-slate-400 font-normal mt-0.5">Reorder recommended</div>
+          <div className="text-xs text-slate-500 font-normal">In Stock (&gt; 0)</div>
+          <div className="text-base text-slate-800 font-medium mt-0.5">{stats.totalSkus - stats.outOfStockCount}</div>
+          <div className="text-[11px] text-slate-400 font-normal mt-0.5">Available for purchase</div>
         </div>
 
         <div className="bg-white p-3.5 rounded-xl border border-slate-200/80 shadow-xs">
           <div className="text-xs text-red-700 font-normal">Out of Stock (0)</div>
           <div className="text-base text-red-600 font-medium mt-0.5">{stats.outOfStockCount}</div>
-          <div className="text-[11px] text-slate-400 font-normal mt-0.5">Immediate action needed</div>
+          <div className="text-[11px] text-slate-400 font-normal mt-0.5">Currently unavailable</div>
         </div>
       </div>
 
@@ -907,24 +907,12 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ onEditProduct }) =
             onClick={() => setStockFilter(stockFilter === 'in-stock' ? 'all' : 'in-stock')}
             className={`px-3 py-1 rounded-lg text-xs font-semibold transition cursor-pointer ${
               stockFilter === 'in-stock'
-                ? 'bg-emerald-700 text-white ring-2 ring-emerald-500/30'
+                ? 'bg-slate-900 text-white'
                 : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
             }`}
-            title={stockFilter === 'in-stock' ? 'Click to deselect (back to All)' : 'Filter In Stock 10+'}
+            title={stockFilter === 'in-stock' ? 'Click to deselect (back to All)' : 'Filter In Stock'}
           >
-            In Stock 10+ ({stats.healthyCount})
-          </button>
-          <button
-            type="button"
-            onClick={() => setStockFilter(stockFilter === 'low' ? 'all' : 'low')}
-            className={`px-3 py-1 rounded-lg text-xs font-semibold transition cursor-pointer ${
-              stockFilter === 'low'
-                ? 'bg-amber-600 text-white ring-2 ring-amber-500/30'
-                : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-            }`}
-            title={stockFilter === 'low' ? 'Click to deselect (back to All)' : 'Filter Low Stock < 10'}
-          >
-            Low Stock &lt; 10 ({stats.lowStockCount})
+            In Stock ({stats.totalSkus - stats.outOfStockCount})
           </button>
           <button
             type="button"
@@ -1463,7 +1451,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ onEditProduct }) =
                                   setEditStockValue(item.stock.toString());
                                 }}
                                 className={`font-mono text-sm font-normal hover:underline cursor-pointer ${
-                                  item.stock >= 10 ? 'text-slate-800' : 'text-red-600'
+                                  item.stock > 0 ? 'text-slate-800' : 'text-red-600'
                                 }`}
                                 title="Click to update stock directly"
                               >
@@ -1482,19 +1470,12 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ onEditProduct }) =
                               </button>
                             </div>
 
-                            {/* Stock status (Low stock / Out of stock indicator only, DoH removed) */}
+                            {/* Stock status (Out of stock indicator only; no low-stock alerts for 1, 2, 3+ units) */}
                             {isOutOfStock ? (
                               <div className="flex items-center gap-1.5 text-[10px]">
                                 <span className="inline-flex items-center gap-1 font-normal text-red-600">
                                   <span className="w-1.5 h-1.5 rounded-full bg-red-600" />
                                   <span>Out of stock</span>
-                                </span>
-                              </div>
-                            ) : isLowStock ? (
-                              <div className="flex items-center gap-1.5 text-[10px]">
-                                <span className="inline-flex items-center gap-1 font-normal text-amber-600">
-                                  <span className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse" />
-                                  <span>Low stock</span>
                                 </span>
                               </div>
                             ) : null}
@@ -1540,12 +1521,12 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ onEditProduct }) =
           </span>
           <div className="flex items-center gap-4">
             <span className="flex items-center gap-1.5">
-              <span className="w-2 h-2 rounded-full bg-black" />
-              <span>10+ units: Healthy</span>
+              <span className="w-2 h-2 rounded-full bg-zinc-900" />
+              <span>1+ units: In Stock</span>
             </span>
             <span className="flex items-center gap-1.5">
               <span className="w-2 h-2 rounded-full bg-red-600" />
-              <span>&lt; 10 units: Low Stock</span>
+              <span>0 units: Out of Stock</span>
             </span>
           </div>
         </div>

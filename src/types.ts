@@ -89,6 +89,7 @@ export interface Product {
   brand?: string;
   sku?: string;
   material?: string;
+  fabric?: string;
   fit?: string;
   pattern?: string;
   color?: string;
@@ -96,11 +97,22 @@ export interface Product {
   occasion?: string;
   countryOfOrigin?: string;
   highlights?: string[];
+  // Structured Product Information System (backward-compatible)
+  stock?: number;
+  productAttributes?: ProductAttributeItem[];
+  sizeAndFit?: string;
+  fabricCare?: ProductFabricCare;
+  manufacturerDetailsMode?: 'default' | 'custom';
+  manufacturerDetails?: Partial<ManufacturerDetails>;
   rating?: number;
   reviewCount?: number;
   reviews?: ProductReview[];
   offers?: ProductOffer[];
   // Special Badges & Tags (Marked via Admin Panel for Menu Highlights & Filters)
+  featured?: boolean;
+  trending?: boolean;
+  newArrival?: boolean;
+  bestseller?: boolean;
   isNewArrival?: boolean;
   isNewLaunch?: boolean;
   isBestseller?: boolean;
@@ -116,6 +128,31 @@ export interface Product {
   packed_height_cm?: number;
   packed_weight_kg?: number;
   updatedAt?: string;
+}
+
+export interface ProductAttributeItem {
+  label: string;
+  value: string;
+}
+
+export interface ProductFabricCare {
+  fabricType?: string;
+  fabricComposition?: string;
+  fabricFeel?: string;
+  washCare?: string;
+  ironingInstructions?: string;
+  additionalCare?: string;
+}
+
+export interface ManufacturerDetails {
+  companyName: string;
+  manufacturerName: string;
+  manufacturerAddress: string;
+  countryOfOrigin: string;
+  commodity?: string;
+  netQuantity?: string;
+  contactNumber?: string;
+  emailAddress?: string;
 }
 
 export interface Subcategory {
@@ -781,6 +818,7 @@ export interface MenuHighlightItem {
 
 export interface StoreSettings {
   businessName: string;
+  brandName?: string;
   storeName?: string;
   tagline?: string;
   logoText: string;
@@ -800,8 +838,10 @@ export interface StoreSettings {
   gstRate?: number;
   shippingCharges: number;
   shippingFee?: number;
+  freeShippingThreshold?: number;
   codCharges: number;
   codFee?: number;
+  codFreeThreshold?: number;
   autoDiscountThreshold: number; // ₹999
   autoDiscountPercent: number; // 10%
   prepaidDiscountAmount?: number; // Flat ₹ OFF on domestic Prepaid orders (default ₹50)
@@ -810,6 +850,7 @@ export interface StoreSettings {
   deliveryEstimate: string;
   returnPolicyText: string;
   contactInfo: string;
+  manufacturerDefaults?: ManufacturerDetails;
   adminPassword?: string;
   adminUsername?: string;
   delhiverySettings?: DelhiverySettings;

@@ -3977,19 +3977,65 @@ async function startServer() {
     return next;
   };
 
+  const sanitizeProductInfoOnServer = (product: any): any => {
+    if (!product || typeof product !== 'object') return product;
+    const next = { ...product };
+    if (Array.isArray(next.productAttributes)) {
+      next.productAttributes = next.productAttributes
+        .map((item: any) => ({
+          label: String(item?.label || '').trim(),
+          value: String(item?.value || '').trim(),
+        }))
+        .filter((item: any) => item.label.length > 0 && item.value.length > 0);
+    }
+    if (next.sizeAndFit !== undefined) {
+      next.sizeAndFit = typeof next.sizeAndFit === 'string' ? next.sizeAndFit.trim() : '';
+    }
+    if (next.fabricCare && typeof next.fabricCare === 'object' && !Array.isArray(next.fabricCare)) {
+      const fc = next.fabricCare;
+      next.fabricCare = {
+        fabricType: typeof fc.fabricType === 'string' ? fc.fabricType.trim() : '',
+        fabricComposition: typeof fc.fabricComposition === 'string' ? fc.fabricComposition.trim() : '',
+        fabricFeel: typeof fc.fabricFeel === 'string' ? fc.fabricFeel.trim() : '',
+        washCare: typeof fc.washCare === 'string' ? fc.washCare.trim() : '',
+        ironingInstructions: typeof fc.ironingInstructions === 'string' ? fc.ironingInstructions.trim() : '',
+        additionalCare: typeof fc.additionalCare === 'string' ? fc.additionalCare.trim() : '',
+      };
+    }
+    if (next.manufacturerDetailsMode === 'default') {
+      delete next.manufacturerDetails;
+    } else if (next.manufacturerDetailsMode === 'custom' && next.manufacturerDetails && typeof next.manufacturerDetails === 'object') {
+      const m = next.manufacturerDetails;
+      const cleanStr = (v: any) => (typeof v === 'string' ? v.trim() : '');
+      next.manufacturerDetails = {
+        companyName: cleanStr(m.companyName),
+        manufacturerName: cleanStr(m.manufacturerName),
+        manufacturerAddress: cleanStr(m.manufacturerAddress),
+        countryOfOrigin: cleanStr(m.countryOfOrigin),
+        commodity: cleanStr(m.commodity),
+        netQuantity: cleanStr(m.netQuantity),
+        contactNumber: cleanStr(m.contactNumber),
+        emailAddress: cleanStr(m.emailAddress),
+      };
+    }
+    return next;
+  };
+
   app.post('/api/products', requireStaffOrAdmin, (req: Request, res: Response) => {
     try {
       const rawProduct = req.body?.product || req.body;
       if (!rawProduct || (!rawProduct.name && !rawProduct.title)) {
         return res.status(400).json({ success: false, message: 'Product name is required.' });
       }
-      const normalized = sanitizeProductStockOnServer(
-        normalizeProductImagesOnServer({
-          ...rawProduct,
-          id: rawProduct.id || `prod-${Date.now()}`,
-          name: rawProduct.name || rawProduct.title,
-          updatedAt: rawProduct.updatedAt || new Date().toISOString(),
-        })
+      const normalized = sanitizeProductInfoOnServer(
+        sanitizeProductStockOnServer(
+          normalizeProductImagesOnServer({
+            ...rawProduct,
+            id: rawProduct.id || `prod-${Date.now()}`,
+            name: rawProduct.name || rawProduct.title,
+            updatedAt: rawProduct.updatedAt || new Date().toISOString(),
+          })
+        )
       );
       const existing = readServerProducts();
       const idx = existing.findIndex((p) => p.id === normalized.id);
@@ -4031,12 +4077,14 @@ async function startServer() {
     try {
       const id = req.params.id;
       const updates = req.body?.product || req.body || {};
-      const normalized = sanitizeProductStockOnServer(
-        normalizeProductImagesOnServer({
-          ...updates,
-          id,
-          updatedAt: updates.updatedAt || new Date().toISOString(),
-        })
+      const normalized = sanitizeProductInfoOnServer(
+        sanitizeProductStockOnServer(
+          normalizeProductImagesOnServer({
+            ...updates,
+            id,
+            updatedAt: updates.updatedAt || new Date().toISOString(),
+          })
+        )
       );
       const existing = readServerProducts();
       const idx = existing.findIndex((p) => p.id === id);
@@ -4051,7 +4099,11 @@ async function startServer() {
             } catch {}
           }
         });
-        existing[idx] = { ...existing[idx], ...normalized };
+        const mergedProd = { ...existing[idx], ...normalized };
+        if (normalized.manufacturerDetailsMode === 'default') {
+          delete mergedProd.manufacturerDetails;
+        }
+        existing[idx] = mergedProd;
       } else {
         existing.unshift(normalized);
       }
@@ -5751,6 +5803,35 @@ async function startServer() {
       return res.json({ success: true, settings: publicCopy });
     } catch (err: any) {
       return res.status(500).json({ success: false, message: err?.message || 'Failed updating settings.' });
+    }
+  });
+
+  app.put('/api/admin/product-defaults', requireStaffOrAdmin, async (req: Request, res: Response) => {
+    try {
+      const raw = req.body?.manufacturerDefaults || req.body || {};
+      const cleanStr = (v: any) => (typeof v === 'string' ? v.trim() : '');
+      const manufacturerDefaults = {
+        companyName: cleanStr(raw.companyName),
+        manufacturerName: cleanStr(raw.manufacturerName),
+        manufacturerAddress: cleanStr(raw.manufacturerAddress),
+        countryOfOrigin: cleanStr(raw.countryOfOrigin),
+        commodity: cleanStr(raw.commodity),
+        netQuantity: cleanStr(raw.netQuantity),
+        contactNumber: cleanStr(raw.contactNumber),
+        emailAddress: cleanStr(raw.emailAddress),
+      };
+      const merged = {
+        ...readServerStoreSettings(),
+        manufacturerDefaults,
+      };
+      writeServerStoreSettings(merged);
+      const publicCopy = sanitizeSettingsForPublicClient(merged);
+      if (isServerFirestoreEnabled()) {
+        await persistPublicStoreSettingsToFirestore(publicCopy);
+      }
+      return res.json({ success: true, manufacturerDefaults, settings: publicCopy });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, message: err?.message || 'Failed updating manufacturer defaults.' });
     }
   });
 

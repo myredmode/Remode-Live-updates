@@ -338,7 +338,7 @@ export const Header: React.FC<HeaderProps> = ({ onOpenLogin, onOpenSearch }) => 
           onClick={handleCopyOffer}
           className={`${
             showOnDesktop ? 'w-full' : 'md:hidden w-full'
-          } bg-white text-zinc-950 py-1.5 px-3 text-[10px] sm:text-[11px] font-semibold tracking-[0.14em] uppercase overflow-hidden cursor-pointer select-none border-b border-zinc-200/90 transition hover:bg-zinc-50 group relative z-50 shadow-2xs`}
+          } bg-white text-zinc-950 py-1.5 px-3 text-[10px] sm:text-[11px] font-semibold tracking-[0.14em] uppercase overflow-hidden cursor-pointer select-none border-b border-zinc-200/90 transition hover:bg-zinc-50 group relative z-40 shadow-2xs`}
           title={`Tap to copy code ${announcementCouponCode}`}
         >
           {copiedOffer ? (
@@ -374,7 +374,7 @@ export const Header: React.FC<HeaderProps> = ({ onOpenLogin, onOpenSearch }) => 
       )}
 
       {!shouldHideTopHeader && (
-        <header className={`sticky top-0 z-50 bg-white border-b border-zinc-200 transition-all font-sans ${isBrowsingSubcategoriesScreen ? 'hidden md:block' : ''}`}>
+        <header className={`sticky top-0 left-0 right-0 w-full shrink-0 z-[45] bg-white border-b border-zinc-200 transition-colors font-sans ${isBrowsingSubcategoriesScreen ? 'hidden md:block' : ''}`}>
           {isHomePage && (
             /* ========================================================= */
             /* MOBILE HOME PAGE TOP: SLEEK COMPACT LOGO IN CENTER        */

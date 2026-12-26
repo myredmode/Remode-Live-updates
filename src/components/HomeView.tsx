@@ -15,34 +15,10 @@ export const HomeView: React.FC = () => {
     formatPrice,
   } = useStore();
 
+  // Homepage banners are strictly isolated from product galleries.
+  // Only render an image explicitly configured for the category banner via banner/category management.
   const resolveCategoryDisplayImage = (cat: Category): string => {
-    const custom = (cat.imageUrl || cat.bannerUrl || '').trim();
-    if (custom) return custom;
-
-    const catSlug = (cat.slug || '').toLowerCase();
-    const catName = (cat.name || '').toLowerCase();
-    const isReal = (url?: string) =>
-      Boolean(url && typeof url === 'string' && !url.includes('images.unsplash.com') && !url.startsWith('/uploads/'));
-
-    const match = products.find((p) => {
-      if (p.published === false) return false;
-      const pCat = (p.category || '').toLowerCase().replace(/\s+/g, '-');
-      const pName = (p.name || '').toLowerCase();
-      const matchesCat =
-        pCat === catSlug ||
-        pCat.includes(catSlug) ||
-        catSlug.includes(pCat) ||
-        (catSlug === 'kurti' && pCat.includes('kurti') && !pCat.includes('set')) ||
-        ((catSlug === 'trouser' || catSlug === 'bottom') && (pCat.includes('trouser') || pCat.includes('bottom') || pName.includes('trouser'))) ||
-        (catSlug === 'kurti-set' && (pCat.includes('set') || pName.includes('kurti set'))) ||
-        (catSlug === 'jewellery' && (pCat.includes('jewel') || pName.includes('jewel')));
-      if (!matchesCat) return false;
-      return isReal(p.mainImage) || (Array.isArray(p.images) && p.images.some(isReal));
-    });
-
-    if (!match) return '';
-    if (isReal(match.mainImage)) return match.mainImage;
-    return (match.images || []).find(isReal) || '';
+    return (cat.imageUrl || cat.bannerUrl || '').trim();
   };
 
   // ONLY MAIN CATEGORIES on Home (KURTI, TROUSER, KURTI SETS, JEWELLERY, etc.)

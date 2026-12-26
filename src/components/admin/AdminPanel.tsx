@@ -1763,17 +1763,6 @@ export const AdminPanel: React.FC = () => {
                                 <Boxes className="w-3.5 h-3.5" />
                                 <span>Inventory &amp; Stock</span>
                               </span>
-                              {lowStockCount > 0 && (
-                                <span
-                                  className={`text-[9px] px-1.5 py-0.2 rounded font-bold ${
-                                    activeTab === 'inventory'
-                                      ? 'bg-rose-500 text-white'
-                                      : 'bg-rose-100 text-rose-700'
-                                  }`}
-                                >
-                                  {lowStockCount} low
-                                </span>
-                              )}
                             </button>
                           )}
                           {can('view_products') && (
@@ -2143,7 +2132,7 @@ export const AdminPanel: React.FC = () => {
                         const quickNavs = [
                           { id: 'orders', title: 'Orders & Fulfillment', desc: 'Manage orders, print slips & tracking', icon: Package, tab: 'finances' as ActiveTab },
                           { id: 'catalog', title: 'Catalog & Products', desc: 'Browse products, sizes & inventory', icon: Layers, tab: 'catalog' as ActiveTab },
-                          { id: 'inventory', title: 'Inventory & Stock', desc: 'Update size stock & view low-stock items', icon: Boxes, tab: 'inventory' as ActiveTab },
+                          { id: 'inventory', title: 'Inventory & Stock', desc: 'Update size & variant stock levels', icon: Boxes, tab: 'inventory' as ActiveTab },
                           { id: 'categories', title: 'Categories & Banners', desc: 'Manage categories & homepage visuals', icon: Layers, tab: 'categories-banners' as ActiveTab },
                           { id: 'customers', title: 'Customers & CRM', desc: 'Customer profiles, numbers & history', icon: Users, tab: 'customers' as ActiveTab },
                           { id: 'settings', title: 'Store Settings', desc: 'Logistics partners, payments & policies', icon: Settings, tab: 'settings' as ActiveTab },
@@ -2833,11 +2822,6 @@ export const AdminPanel: React.FC = () => {
                       <span className="text-sm font-bold text-slate-900">{activeProductsCount}</span>
                     </div>
 
-                    <div className="flex items-center justify-between py-2.5">
-                      <span className="text-xs font-medium text-slate-600">Low stock (&lt;10)</span>
-                      <span className="text-sm font-bold text-slate-900">{lowStockCount}</span>
-                    </div>
-
                     <div className="flex items-center justify-between py-2.5 last:pb-0">
                       <span className="text-xs font-medium text-slate-600">Sold out</span>
                       <span className="text-sm font-bold text-slate-900">{soldOutCount}</span>
@@ -2944,6 +2928,13 @@ export const AdminPanel: React.FC = () => {
               initialSelectedColorIndex={editingColorIndex}
               categories={categories}
               existingProducts={products}
+              settings={settings}
+              onSaveManufacturerDefaults={(defaults) => {
+                handleUpdateSettingsWithAudit({
+                  ...settings,
+                  manufacturerDefaults: defaults,
+                });
+              }}
               onSave={async (productData) => {
                 await handleSaveProduct(productData);
                 setActiveTab('catalog');

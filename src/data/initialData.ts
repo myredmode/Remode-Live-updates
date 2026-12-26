@@ -1330,6 +1330,16 @@ export const INITIAL_SETTINGS: StoreSettings = {
   deliveryEstimate: '3-5 Business Days (PAN India Delivery)',
   returnPolicyText: 'We offer an easy 7-day return and exchange policy. Free reverse pickup on size exchanges.',
   contactInfo: '1807 Zakir Hussain Colony, Meerut, Uttar Pradesh, 250002, India',
+  manufacturerDefaults: {
+    companyName: 'RedMode',
+    manufacturerName: 'RedMode',
+    manufacturerAddress: '1807 Zakir Hussain Colony, Meerut, Uttar Pradesh, 250002, India',
+    countryOfOrigin: 'India',
+    commodity: 'Ethnic Apparel',
+    netQuantity: '1 Unit',
+    contactNumber: '7302797464',
+    emailAddress: 'MyRedMode@gmail.com',
+  },
   adminUsername: 'admin',
   delhiverySettings: {
     enabled: true,

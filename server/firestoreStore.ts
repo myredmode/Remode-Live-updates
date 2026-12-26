@@ -314,20 +314,24 @@ function noteFirestoreError(context: string, err: any) {
   if (now - lastLogWarningAtMs > 15_000) {
     lastLogWarningAtMs = now;
     const isExpectedPreviewIamError = isPreview && info.category === 'permanent_auth';
-    const severity =
-      info.category === 'quota' ? 'ERROR' : isExpectedPreviewIamError ? 'INFO' : 'WARNING';
-    const event = isExpectedPreviewIamError
-      ? 'firestore_preview_iam_unavailable'
-      : 'firestore_operation_degraded';
-    logStructured(severity, event, {
-      context,
-      category: info.category,
-      circuitState,
-      consecutiveFailures,
-      backoffSeconds: Math.max(1, Math.round((firestoreBackoffUntilMs - now) / 1000)),
-      error: info.message,
-      outboxPending: getFirestoreOutboxPendingCount(),
-    });
+    if (isExpectedPreviewIamError) {
+      logStructured('INFO', 'firestore_preview_cache_mode', {
+        context,
+        circuitState,
+        backoffSeconds: Math.max(1, Math.round((firestoreBackoffUntilMs - now) / 1000)),
+        outboxPending: getFirestoreOutboxPendingCount(),
+      });
+    } else {
+      logStructured(info.category === 'quota' ? 'ERROR' : 'WARNING', 'firestore_operation_degraded', {
+        context,
+        category: info.category,
+        circuitState,
+        consecutiveFailures,
+        backoffSeconds: Math.max(1, Math.round((firestoreBackoffUntilMs - now) / 1000)),
+        error: info.message,
+        outboxPending: getFirestoreOutboxPendingCount(),
+      });
+    }
   }
 }
 

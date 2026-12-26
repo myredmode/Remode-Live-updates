@@ -1,5 +1,13 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { Product, ColorVariant, Category } from '../../types';
+import {
+  Product,
+  ColorVariant,
+  Category,
+  StoreSettings,
+  ProductAttributeItem,
+  ProductFabricCare,
+  ManufacturerDetails,
+} from '../../types';
 import {
   ArrowLeft,
   Check,
@@ -24,6 +32,8 @@ import {
   X,
   ChevronDown,
   ChevronUp,
+  ChevronLeft,
+  ChevronRight,
   RotateCcw,
   Sparkle,
   Link,
@@ -32,6 +42,9 @@ import {
   ListPlus,
   ListChecks,
   Edit3,
+  Globe,
+  Lock,
+  ExternalLink,
 } from 'lucide-react';
 import { ColorEditorModal, ColorDef } from './ColorEditorModal';
 import { DeleteColorModal } from './DeleteColorModal';
@@ -46,12 +59,24 @@ import {
 } from './colorData';
 import { uploadImageFile } from '../../utils/imageUpload';
 import { useUploadedImages } from '../../utils/userUploadedImages';
+import {
+  buildShippingSummaryHighlights,
+  getGlobalManufacturerDefaults,
+  getSuggestedAttributeLabels,
+  normalizeFabricCare,
+  normalizeProductAttributes,
+  sanitizeManufacturerDetails,
+} from '../../utils/productInfo';
+import { ShippingPolicyContent } from '../ShippingPolicy';
+import { ReturnsExchangeContent } from '../ReturnsExchange';
 
 interface AddProductPageProps {
   initialProduct?: Product | null;
   initialSelectedColorIndex?: number;
   categories: Category[];
   existingProducts?: Product[];
+  settings?: Partial<StoreSettings> | null;
+  onSaveManufacturerDefaults?: (defaults: ManufacturerDetails) => Promise<void> | void;
   onSave: (productData: any) => Promise<boolean | void> | boolean | void;
   onCancel: () => void;
 }
@@ -137,6 +162,8 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
   initialSelectedColorIndex = 0,
   categories,
   existingProducts = [],
+  settings,
+  onSaveManufacturerDefaults,
   onSave,
   onCancel,
 }) => {
@@ -254,67 +281,133 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
   const [isFestive, setIsFestive] = useState(Boolean((initialProduct as any)?.isFestive));
   const [offerTag, setOfferTag] = useState(initialProduct?.offerTag || '');
 
-  // Shipping & Returns (Collapsible — autofilled with editable defaults)
-  const [isShippingOpen, setIsShippingOpen] = useState(true);
-  const [dispatchTime, setDispatchTime] = useState(
-    initialProduct?.deliveryInfo || 'Shipping within 24–48 Hours'
-  );
-  const [returnWindow, setReturnWindow] = useState(
-    initialProduct?.returnPolicy || '7-Day Easy Exchange Available'
-  );
-  const [isCodAvailable, setIsCodAvailable] = useState(true);
+  // Product Information — 4-Tab Editor State (Single Source of Truth)
+  type AdminInfoTabKey = 'description' | 'fabric' | 'manufacturer' | 'shipping';
+  const [activeInfoTab, setActiveInfoTab] = useState<AdminInfoTabKey>('description');
+  const [isPolicyPreviewExpanded, setIsPolicyPreviewExpanded] = useState(false);
 
-  // SEO & Search (Collapsible)
-  const [isSeoOpen, setIsSeoOpen] = useState(false);
+  const [productAttributes, setProductAttributes] = useState<ProductAttributeItem[]>(() => {
+    if (!initialProduct) return [];
+    return normalizeProductAttributes(initialProduct, initialProduct.color || null);
+  });
+  const [sizeAndFit, setSizeAndFit] = useState<string>(initialProduct?.sizeAndFit || '');
+
+  const [fabricCare, setFabricCare] = useState<ProductFabricCare>(() => {
+    if (!initialProduct) {
+      return {
+        fabricType: '',
+        fabricComposition: '',
+        fabricFeel: '',
+        washCare: '',
+        ironingInstructions: '',
+        additionalCare: '',
+      };
+    }
+    const normalized = normalizeFabricCare(initialProduct);
+    return {
+      fabricType: normalized.fabricType || '',
+      fabricComposition: normalized.fabricComposition || '',
+      fabricFeel: normalized.fabricFeel || '',
+      washCare: normalized.washCare || '',
+      ironingInstructions: normalized.ironingInstructions || '',
+      additionalCare: normalized.additionalCare || '',
+    };
+  });
+
+  const globalManufacturerDefaults = useMemo(
+    () => getGlobalManufacturerDefaults(settings),
+    [settings]
+  );
+
+  const [manufacturerMode, setManufacturerMode] = useState<'default' | 'custom'>(() =>
+    initialProduct?.manufacturerDetailsMode === 'custom' ? 'custom' : 'default'
+  );
+  const [manufacturerDetails, setManufacturerDetails] = useState<ManufacturerDetails>(() => {
+    const base = getGlobalManufacturerDefaults(settings);
+    if (initialProduct?.manufacturerDetailsMode === 'custom' && initialProduct.manufacturerDetails) {
+      return {
+        companyName: initialProduct.manufacturerDetails.companyName ?? base.companyName,
+        manufacturerName:
+          initialProduct.manufacturerDetails.manufacturerName ?? base.manufacturerName,
+        manufacturerAddress:
+          initialProduct.manufacturerDetails.manufacturerAddress ?? base.manufacturerAddress,
+        countryOfOrigin:
+          initialProduct.manufacturerDetails.countryOfOrigin ?? base.countryOfOrigin,
+        commodity: initialProduct.manufacturerDetails.commodity ?? base.commodity,
+        netQuantity: initialProduct.manufacturerDetails.netQuantity ?? base.netQuantity,
+        contactNumber: initialProduct.manufacturerDetails.contactNumber ?? base.contactNumber,
+        emailAddress: initialProduct.manufacturerDetails.emailAddress ?? base.emailAddress,
+      };
+    }
+    return base;
+  });
+  const [isSavingGlobalManufacturer, setIsSavingGlobalManufacturer] = useState(false);
+
+  // Keep inherited manufacturer fields synced with live global defaults when in 'default' mode
+  useEffect(() => {
+    if (manufacturerMode === 'default') {
+      setManufacturerDetails(globalManufacturerDefaults);
+    }
+  }, [globalManufacturerDefaults, manufacturerMode]);
+
+  // SEO & Search (Open by default with live preview; never overwrite manually typed slug)
+  const [isSeoOpen, setIsSeoOpen] = useState(true);
   const [seoTitle, setSeoTitle] = useState(initialProduct?.seo?.title || '');
   const [metaDescription, setMetaDescription] = useState(initialProduct?.seo?.metaDescription || '');
   const [urlSlug, setUrlSlug] = useState(initialProduct?.slug || '');
+  const [isSlugManuallyEdited, setIsSlugManuallyEdited] = useState<boolean>(
+    Boolean(initialProduct?.slug)
+  );
 
-  // Advanced Details (Collapsible — Women Dresses dropdowns)
+  // Advanced Details (Collapsible — legacy metadata preserved cleanly)
   const [isAdvancedOpen, setIsAdvancedOpen] = useState(false);
   const [material, setMaterial] = useState(initialProduct?.material || '');
   const [fit, setFit] = useState(initialProduct?.fit || '');
   const [barcode, setBarcode] = useState((initialProduct as any)?.barcode || '');
   const [hsnCode, setHsnCode] = useState((initialProduct as any)?.hsnCode || '6204');
 
-  // Unassigned media buffer ONLY when no color variation exists yet
-  const hasInitialColorSetup = Boolean(
-    initialProduct &&
-      ((initialProduct.colorOptions && initialProduct.colorOptions.length > 0) ||
-        initialProduct.color)
-  );
-  const [unassignedPrimaryImage, setUnassignedPrimaryImage] = useState<string>(
-    !initialProduct || hasInitialColorSetup ? '' : initialProduct.mainImage || ''
-  );
-  const [unassignedGalleryImages, setUnassignedGalleryImages] = useState<string[]>(
-    !initialProduct || hasInitialColorSetup
-      ? []
-      : initialProduct.images && initialProduct.images.length > 0
-      ? initialProduct.images
-      : initialProduct.mainImage
-      ? [initialProduct.mainImage]
-      : []
-  );
+  // Main Product Gallery state (independent from colour-specific photos; preserves existing main gallery on edit)
+  const [unassignedPrimaryImage, setUnassignedPrimaryImage] = useState<string>(() => {
+    if (!initialProduct) return '';
+    return initialProduct.mainImage || '';
+  });
+  const [unassignedGalleryImages, setUnassignedGalleryImages] = useState<string[]>(() => {
+    if (!initialProduct) return [];
+    if (initialProduct.images && initialProduct.images.length > 0) {
+      const unique = Array.from(
+        new Set(
+          [initialProduct.mainImage, ...initialProduct.images].filter(
+            (u): u is string => Boolean(u && typeof u === 'string')
+          )
+        )
+      );
+      return unique;
+    }
+    return initialProduct.mainImage ? [initialProduct.mainImage] : [];
+  });
 
-  // Color Definitions & Color-Specific Media (Empty for new products — no default "Sage Green")
+  // Color Definitions & Color-Specific Media (preserves exact variant IDs & colour image mappings without duplicating main gallery)
   const [colors, setColors] = useState<ColorDef[]>(() => {
     if (!initialProduct) {
       return [];
     }
     if (initialProduct.colorOptions && initialProduct.colorOptions.length > 0) {
-      return initialProduct.colorOptions.map((c, idx) => ({
-        id: `col-${idx}`,
-        name: c.name || `Color ${idx + 1}`,
-        hex: c.hex || '#10b981',
-        code: (c as any).code || c.name.slice(0, 2).toUpperCase(),
-        primaryImage: c.image || initialProduct.mainImage || '',
-        galleryImages:
+      return initialProduct.colorOptions.map((c, idx) => {
+        const mappedGallery =
           c.images && c.images.length > 0
-            ? c.images
-            : c.image || initialProduct.mainImage
-            ? [c.image || initialProduct.mainImage]
-            : [],
-      }));
+            ? Array.from(new Set(c.images.filter(Boolean)))
+            : c.image
+            ? [c.image]
+            : [];
+        return {
+          id: `col-${idx}`,
+          name: c.name || `Color ${idx + 1}`,
+          hex: c.hex || '#10b981',
+          code: (c as any).code || c.name.slice(0, 2).toUpperCase(),
+          primaryImage: c.image || mappedGallery[0] || '',
+          galleryImages: mappedGallery,
+        };
+      });
     }
     if (initialProduct.color) {
       return [
@@ -349,6 +442,7 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
   const [showImageModal, setShowImageModal] = useState(false);
   const [inputImageUrl, setInputImageUrl] = useState('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const mainFileInputRef = useRef<HTMLInputElement | null>(null);
   const { images: uploadedImages, addImage: saveToLibrary, removeImage: removeFromLibrary } = useUploadedImages();
 
   // Toast feedback
@@ -396,13 +490,13 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
     return `${cleanParent}-${cleanColor}-${cleanSize}`;
   };
 
-  // Variants Matrix: Color × Size
+  // Variants Matrix: Color × Size (Hydrates synthetic 'Standard' rows when product has no colors so stock never drops to 0)
   const [variants, setVariants] = useState<VariantRow[]>(() => {
     if (!initialProduct) {
       return [];
     }
     const initialRows: VariantRow[] = [];
-    const colorsList =
+    const rawColorsList =
       initialProduct.colorOptions && initialProduct.colorOptions.length > 0
         ? initialProduct.colorOptions
         : initialProduct.color
@@ -426,21 +520,48 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
       initialProduct.sku ||
       `RM-${(initialProduct.category || 'PRD').slice(0, 3).toUpperCase()}-${skuSequence}`;
 
-    colorsList.forEach((c, cIdx) => {
-      const cCode = (c as any).code || c.name.slice(0, 2).toUpperCase();
+    const hasExplicitStockMap =
+      initialProduct.stockBySize && Object.keys(initialProduct.stockBySize).length > 0;
+    const fallbackTotalStock = Math.max(0, Number(initialProduct.stock) || 0);
+
+    const effectiveColorsList =
+      rawColorsList.length > 0
+        ? rawColorsList
+        : hasExplicitStockMap || fallbackTotalStock > 0 || currentSizes.length > 0
+        ? [
+            {
+              name: 'Standard',
+              hex: '#94a3b8',
+              code: 'STD',
+              stockBySize:
+                hasExplicitStockMap
+                  ? initialProduct.stockBySize || {}
+                  : currentSizes.length === 0
+                  ? { 'Free size': fallbackTotalStock }
+                  : {},
+            },
+          ]
+        : [];
+
+    effectiveColorsList.forEach((c, cIdx) => {
+      const cCode = (c as any).code || (c.name === 'Standard' ? 'STD' : c.name.slice(0, 2).toUpperCase());
       if (currentSizes.length === 0) {
-        const key = `var_${cIdx}_freesize`;
+        const key = `var_col-${cIdx}_freesize`;
         const existingStock =
           c.stockBySize?.['Free size'] !== undefined
             ? c.stockBySize['Free size']
             : initialProduct.stockBySize?.['Free size'] !== undefined
             ? initialProduct.stockBySize['Free size']
+            : cIdx === 0 && !hasExplicitStockMap
+            ? fallbackTotalStock
             : 0;
         const existingSku =
           (c as any).skuBySize?.['Free size'] ||
           initialProduct.skuBySize?.['Free size'] ||
           generateSku(parent, cCode, 'FS');
-        const isInactive = initialProduct.inactiveRowKeys?.includes(key);
+        const isInactive =
+          initialProduct.inactiveRowKeys?.includes(key) ||
+          initialProduct.inactiveRowKeys?.includes(`var_${cIdx}_freesize`);
 
         initialRows.push({
           key,
@@ -450,24 +571,28 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
           colorCode: cCode,
           size: 'Free size',
           sku: existingSku,
-          stock: Number(existingStock) || 0,
+          stock: Math.max(0, Number(existingStock) || 0),
           priceOverride: '',
           active: !isInactive,
         });
       } else {
-        currentSizes.forEach((sz) => {
-          const key = `var_${cIdx}_${sz}`;
+        currentSizes.forEach((sz, sIdx) => {
+          const key = `var_col-${cIdx}_${sz}`;
           const existingStock =
             c.stockBySize?.[sz] !== undefined
               ? c.stockBySize[sz]
               : initialProduct.stockBySize?.[sz] !== undefined
               ? initialProduct.stockBySize[sz]
+              : cIdx === 0 && sIdx === 0 && !hasExplicitStockMap
+              ? fallbackTotalStock
               : 0;
           const existingSku =
             (c as any).skuBySize?.[sz] ||
             initialProduct.skuBySize?.[sz] ||
             generateSku(parent, cCode, sz);
-          const isInactive = initialProduct.inactiveRowKeys?.includes(key);
+          const isInactive =
+            initialProduct.inactiveRowKeys?.includes(key) ||
+            initialProduct.inactiveRowKeys?.includes(`var_${cIdx}_${sz}`);
 
           initialRows.push({
             key,
@@ -477,7 +602,7 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
             colorCode: cCode,
             size: sz,
             sku: existingSku,
-            stock: Number(existingStock) || 0,
+            stock: Math.max(0, Number(existingStock) || 0),
             priceOverride: '',
             active: !isInactive,
           });
@@ -487,6 +612,20 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
 
     return initialRows;
   });
+
+  // Ref holding latest typed Total Stock so newly created variant rows inherit it instead of zeroing
+  const totalStockInputRef = useRef<string>(
+    initialProduct
+      ? String(
+          initialProduct.stock !== undefined
+            ? Math.max(0, Number(initialProduct.stock) || 0)
+            : Object.values(initialProduct.stockBySize || {}).reduce<number>(
+                (s, v) => s + Math.max(0, Number(v) || 0),
+                0
+              )
+        )
+      : ''
+  );
 
   // Re-sync variants whenever colors or sizes change, preserving existing entered values
   useEffect(() => {
@@ -583,6 +722,23 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
         }
       });
 
+      // Preserve any typed Total Stock when newly generating rows from scratch (prevents 1 -> 0 bug)
+      const prevSum = prevVariants.reduce((s, v) => (v.active ? s + (Number(v.stock) || 0) : s), 0);
+      const nextSum = newRows.reduce((s, v) => (v.active ? s + (Number(v.stock) || 0) : s), 0);
+      const typedTotal = Math.max(0, parseInt(totalStockInputRef.current, 10) || 0);
+      if (prevSum === 0 && nextSum === 0 && typedTotal > 0 && newRows.length > 0) {
+        const activeRows = newRows.filter((r) => r.active);
+        const count = activeRows.length;
+        if (count > 0) {
+          const base = Math.floor(typedTotal / count);
+          let rem = typedTotal % count;
+          activeRows.forEach((row) => {
+            row.stock = base + (rem > 0 ? 1 : 0);
+            if (rem > 0) rem--;
+          });
+        }
+      }
+
       return newRows;
     });
   }, [colors, selectedSizes, parentSku, isEditing, skuSequence, unassignedPrimaryImage, unassignedGalleryImages]);
@@ -673,9 +829,9 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
     return Array.from(new Set(pool));
   }, [colors, activeColorIndex, category, subcategory, kurtiType, typeStyle, material, fancyNameSeed]);
 
-  // Handle URL slug auto generation from product name
+  // Handle URL slug auto generation from product name (NEVER overwrite manually entered slug)
   useEffect(() => {
-    if (!urlSlug || urlSlug === initialProduct?.slug || !isEditing) {
+    if (!isSlugManuallyEdited && !isEditing) {
       const generated = name
         .toLowerCase()
         .trim()
@@ -683,7 +839,7 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
         .replace(/^-+|-+$/g, '');
       setUrlSlug(generated);
     }
-  }, [name, isEditing]);
+  }, [name, isEditing, isSlugManuallyEdited]);
 
   // Validation Errors
   const [errors, setErrors] = useState<Record<string, string>>({});
@@ -722,16 +878,21 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
     return variants.reduce((sum, v) => (v.active ? sum + (Number(v.stock) || 0) : sum), 0);
   }, [variants]);
 
-  // Active color or fallback to unassigned media slot when no color is chosen yet
+  // Active color strictly drives Colour-Wise Product Photos; Main Product Gallery stays independent
   const activeColor: ColorDef | undefined = colors[activeColorIndex] || colors[0];
-  const currentPrimaryImage = activeColor ? activeColor.primaryImage : unassignedPrimaryImage;
-  const currentGalleryImages = activeColor ? activeColor.galleryImages : unassignedGalleryImages;
+  const currentPrimaryImage = activeColor ? activeColor.primaryImage : '';
+  const currentGalleryImages = activeColor ? activeColor.galleryImages || [] : [];
+  const hasAnyProductMedia = Boolean(
+    unassignedPrimaryImage ||
+      unassignedGalleryImages.length > 0 ||
+      colors.some((c) => c.primaryImage || (c.galleryImages && c.galleryImages.length > 0))
+  );
 
   // Completion Status Calculations
   const completionStats = useMemo(() => {
     const checks = [
       { name: 'General Information', valid: Boolean(name.trim()) },
-      { name: 'Product Media', valid: Boolean(currentPrimaryImage || currentGalleryImages.length > 0) },
+      { name: 'Product Media', valid: hasAnyProductMedia },
       { name: 'Pricing & MRP', valid: Boolean(numericBasePrice > 0 && numericMrp >= numericBasePrice) },
       { name: 'Category Selected', valid: Boolean(category.trim()) },
       { name: 'Variants & SKUs', valid: Boolean(duplicateSkus.length === 0 && (variants.length > 0 || Boolean(parentSku.trim()))) },
@@ -741,7 +902,7 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
     const completed = checks.filter((c) => c.valid).length;
     const remaining = checks.length - completed;
     return { checks, completed, total: checks.length, remaining };
-  }, [name, currentPrimaryImage, currentGalleryImages, numericBasePrice, numericMrp, category, variants, duplicateSkus, parentSku, urlSlug]);
+  }, [name, hasAnyProductMedia, numericBasePrice, numericMrp, category, variants, duplicateSkus, parentSku, urlSlug]);
 
   // Browser Back & Popstate Handling
   useEffect(() => {
@@ -812,19 +973,8 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
       );
       showToast(`Updated color "${savedColor.name}"`);
     } else {
-      const colorWithInheritedMedia: ColorDef =
-        colors.length === 0 && (!savedColor.galleryImages || savedColor.galleryImages.length === 0) && unassignedGalleryImages.length > 0
-          ? {
-              ...savedColor,
-              primaryImage: savedColor.primaryImage || unassignedPrimaryImage || unassignedGalleryImages[0] || '',
-              galleryImages: unassignedGalleryImages,
-            }
-          : savedColor;
-      if (colors.length === 0) {
-        setUnassignedGalleryImages([]);
-        setUnassignedPrimaryImage('');
-      }
-      setColors((prev) => [...prev, colorWithInheritedMedia]);
+      // Do NOT auto-duplicate main gallery images into newly added colour variants
+      setColors((prev) => [...prev, savedColor]);
       setActiveColorIndex(colors.length);
       showToast(`Added color "${savedColor.name}" (${savedColor.code})`);
     }
@@ -849,11 +999,10 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
     const remainingColorUrls = new Set(
       updated.flatMap((c) => [c.primaryImage, ...(c.galleryImages || [])]).filter(Boolean)
     );
+    const remainingMainUrls = new Set([unassignedPrimaryImage, ...unassignedGalleryImages].filter(Boolean));
     [col.primaryImage, ...(col.galleryImages || [])].forEach((u) => {
-      if (u && !remainingColorUrls.has(u)) {
+      if (u && !remainingColorUrls.has(u) && !remainingMainUrls.has(u)) {
         removeFromLibrary(u);
-        setUnassignedGalleryImages((prev) => prev.filter((img) => img !== u));
-        setUnassignedPrimaryImage((curr) => (curr === u ? '' : curr));
       }
     });
     setColors(updated);
@@ -920,21 +1069,35 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
     showToast(`Updated stock to ${amount} for all active variants`);
   };
 
-  // Direct Total Stock input management: empty for new products, allows smooth typing (0, 1, 10, 100, 250, 1000)
+  // Direct Total Stock input management: preserves exact typed values (0, 1, 2, 3, 10, 100, etc.)
   const isTotalStockFocused = useRef(false);
-  const [totalStockInput, setTotalStockInput] = useState<string>(() =>
-    initialProduct ? String(totalStock) : ''
-  );
+  const [totalStockInput, setTotalStockInput] = useState<string>(() => {
+    if (!initialProduct) return '';
+    if (variants.length > 0) {
+      return String(
+        variants.reduce((sum, v) => (v.active ? sum + (Number(v.stock) || 0) : sum), 0)
+      );
+    }
+    if (initialProduct.stock !== undefined && initialProduct.stock !== null) {
+      return String(Math.max(0, Number(initialProduct.stock) || 0));
+    }
+    const mapSum = Object.values(initialProduct.stockBySize || {}).reduce<number>(
+      (sum, v) => sum + Math.max(0, Number(v) || 0),
+      0
+    );
+    return String(mapSum);
+  });
 
   useEffect(() => {
-    if (!isTotalStockFocused.current) {
-      if (variants.length > 0 && totalStock > 0) {
-        setTotalStockInput(String(totalStock));
-      } else if (initialProduct) {
-        setTotalStockInput(String(totalStock));
-      }
+    totalStockInputRef.current = totalStockInput;
+  }, [totalStockInput]);
+
+  useEffect(() => {
+    if (!isTotalStockFocused.current && variants.length > 0) {
+      setTotalStockInput(String(totalStock));
+      totalStockInputRef.current = String(totalStock);
     }
-  }, [totalStock, variants.length, initialProduct]);
+  }, [totalStock, variants.length]);
 
   const applyTotalStockDistribution = (total: number) => {
     setIsDirty(true);
@@ -1075,16 +1238,49 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
     showToast('All variant SKUs regenerated');
   };
 
-  // Active color gallery updates: works whether colors are added or still in unassigned state
-  const setPrimaryImageForActiveColor = (imgUrl: string) => {
+  // Main Product Gallery helpers (isolated from colour-specific photos)
+  const setMainGalleryCover = (imgUrl: string) => {
     if (!imgUrl) return;
     setIsDirty(true);
-    if (colors.length === 0) {
-      setUnassignedPrimaryImage(imgUrl);
-      setUnassignedGalleryImages((prev) => [imgUrl, ...prev.filter((i) => i !== imgUrl)]);
-      showToast('Cover photo set as main!');
-      return;
+    setUnassignedPrimaryImage(imgUrl);
+    setUnassignedGalleryImages((prev) => [imgUrl, ...prev.filter((i) => i !== imgUrl)]);
+    showToast('Main gallery cover updated');
+  };
+
+  const removeImageFromMainGallery = (imgUrl: string) => {
+    if (!imgUrl) return;
+    setIsDirty(true);
+    const stillUsedByColor = colors.some(
+      (c) => c.primaryImage === imgUrl || (c.galleryImages || []).includes(imgUrl)
+    );
+    if (!stillUsedByColor) {
+      removeFromLibrary(imgUrl);
     }
+    setUnassignedGalleryImages((prev) => {
+      const remaining = prev.filter((img) => img !== imgUrl);
+      setUnassignedPrimaryImage((curr) => (curr === imgUrl ? remaining[0] || '' : curr));
+      return remaining;
+    });
+    showToast('Removed from main gallery');
+  };
+
+  const moveImageInMainGallery = (index: number, direction: 'left' | 'right') => {
+    const targetIdx = direction === 'left' ? index - 1 : index + 1;
+    setIsDirty(true);
+    setUnassignedGalleryImages((prev) => {
+      if (targetIdx < 0 || targetIdx >= prev.length) return prev;
+      const next = [...prev];
+      const [moved] = next.splice(index, 1);
+      next.splice(targetIdx, 0, moved);
+      if (next[0]) setUnassignedPrimaryImage(next[0]);
+      return next;
+    });
+  };
+
+  // Colour-Wise Product Photo helpers (affect ONLY the selected colour variant)
+  const setPrimaryImageForActiveColor = (imgUrl: string) => {
+    if (!imgUrl || !activeColor) return;
+    setIsDirty(true);
     setColors((prev) =>
       prev.map((col, idx) => {
         if (idx !== activeColorIndex) return col;
@@ -1096,7 +1292,7 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
         };
       })
     );
-    showToast('Cover photo set as main!');
+    showToast(`Cover photo updated for ${activeColor.name}`);
   };
 
   const isSampleOrEphemeralUrl = (img?: string): boolean => {
@@ -1109,17 +1305,8 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
 
   const addImageToActiveColor = (imgUrl: string) => {
     const cleanUrl = imgUrl.trim();
-    if (!cleanUrl) return;
+    if (!cleanUrl || !activeColor) return;
     setIsDirty(true);
-    if (colors.length === 0) {
-      setUnassignedGalleryImages((prev) => {
-        const cleaned = prev.filter((img) => !isSampleOrEphemeralUrl(img) && img !== cleanUrl);
-        return [cleanUrl, ...cleaned];
-      });
-      setUnassignedPrimaryImage(cleanUrl);
-      showToast('Photo added as main cover!');
-      return;
-    }
     setColors((prev) =>
       prev.map((col, idx) => {
         if (idx !== activeColorIndex) return col;
@@ -1134,45 +1321,194 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
         };
       })
     );
-    showToast('Photo added as main cover!');
+    showToast(`Photo added to ${activeColor.name}`);
   };
 
   const removeImageFromActiveColor = (imgUrl: string) => {
-    if (!imgUrl) return;
+    if (!imgUrl || !activeColor) return;
     setIsDirty(true);
-    // Permanently remove from local uploaded image library and unassigned buffer as well
-    removeFromLibrary(imgUrl);
-    setUnassignedGalleryImages((prev) => {
-      const remaining = prev.filter((img) => img !== imgUrl);
-      setUnassignedPrimaryImage((curr) => (curr === imgUrl ? remaining[0] || '' : curr));
-      return remaining;
-    });
-
-    if (colors.length > 0) {
-      setColors((prev) =>
-        prev.map((col, idx) => {
-          if (idx !== activeColorIndex) return col;
-          const remaining = (col.galleryImages || []).filter((img) => img !== imgUrl);
-          return {
-            ...col,
-            galleryImages: remaining,
-            primaryImage:
-              col.primaryImage === imgUrl
-                ? remaining[0] || ''
-                : col.primaryImage,
-          };
-        })
-      );
+    const stillUsedInMain =
+      unassignedPrimaryImage === imgUrl || unassignedGalleryImages.includes(imgUrl);
+    const stillUsedInOtherColor = colors.some(
+      (c, idx) =>
+        idx !== activeColorIndex &&
+        (c.primaryImage === imgUrl || (c.galleryImages || []).includes(imgUrl))
+    );
+    if (!stillUsedInMain && !stillUsedInOtherColor) {
+      removeFromLibrary(imgUrl);
     }
-    showToast('Photo permanently deleted');
+
+    setColors((prev) =>
+      prev.map((col, idx) => {
+        if (idx !== activeColorIndex) return col;
+        const remaining = (col.galleryImages || []).filter((img) => img !== imgUrl);
+        return {
+          ...col,
+          galleryImages: remaining,
+          primaryImage: col.primaryImage === imgUrl ? remaining[0] || '' : col.primaryImage,
+        };
+      })
+    );
+    showToast(`Removed photo from ${activeColor.name}`);
   };
 
-  // Direct native File Upload Handler
+  const moveImageInActiveGallery = (index: number, direction: 'left' | 'right') => {
+    if (!activeColor) return;
+    const targetIdx = direction === 'left' ? index - 1 : index + 1;
+    setIsDirty(true);
+    setColors((prev) =>
+      prev.map((col, idx) => {
+        if (idx !== activeColorIndex) return col;
+        const current = [...(col.galleryImages || [])];
+        if (targetIdx < 0 || targetIdx >= current.length) return col;
+        const [moved] = current.splice(index, 1);
+        current.splice(targetIdx, 0, moved);
+        return {
+          ...col,
+          galleryImages: current,
+          primaryImage: current[0] || col.primaryImage,
+        };
+      })
+    );
+  };
+
+  // Product Information helpers (Attributes, Fabric & Care, Manufacturer Defaults)
+  const suggestedAttrLabels = useMemo(
+    () => getSuggestedAttributeLabels(category),
+    [category]
+  );
+
+  const handleAddAttributeRow = (defaultLabel = '') => {
+    setProductAttributes((prev) => [...prev, { label: defaultLabel, value: '' }]);
+    setIsDirty(true);
+  };
+
+  const handleUpdateAttributeRow = (index: number, field: 'label' | 'value', val: string) => {
+    setProductAttributes((prev) => {
+      const next = [...prev];
+      next[index] = { ...next[index], [field]: val };
+      return next;
+    });
+    setIsDirty(true);
+  };
+
+  const handleRemoveAttributeRow = (index: number) => {
+    setProductAttributes((prev) => prev.filter((_, i) => i !== index));
+    setIsDirty(true);
+  };
+
+  const handleFabricCareChange = (field: keyof ProductFabricCare, val: string) => {
+    setFabricCare((prev) => ({ ...prev, [field]: val }));
+    if (field === 'fabricType') {
+      setMaterial(val);
+    }
+    setIsDirty(true);
+  };
+
+  const handleManufacturerFieldChange = (field: keyof ManufacturerDetails, val: string) => {
+    setManufacturerMode('custom');
+    setManufacturerDetails((prev) => ({ ...prev, [field]: val }));
+    setIsDirty(true);
+  };
+
+  const handleResetManufacturerToDefault = () => {
+    setManufacturerMode('default');
+    setManufacturerDetails(globalManufacturerDefaults);
+    setIsDirty(true);
+    showToast('Reset to global manufacturer defaults');
+  };
+
+  const handleSaveManufacturerAsGlobalDefault = async () => {
+    setIsSavingGlobalManufacturer(true);
+    try {
+      const sanitized = sanitizeManufacturerDetails(manufacturerDetails);
+      const nextDefaults: ManufacturerDetails = {
+        companyName: sanitized.companyName ?? '',
+        manufacturerName: sanitized.manufacturerName ?? '',
+        manufacturerAddress: sanitized.manufacturerAddress ?? '',
+        countryOfOrigin: sanitized.countryOfOrigin ?? '',
+        commodity: sanitized.commodity ?? '',
+        netQuantity: sanitized.netQuantity ?? '',
+        contactNumber: sanitized.contactNumber ?? '',
+        emailAddress: sanitized.emailAddress ?? '',
+      };
+      const res = await fetch('/api/admin/product-defaults', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ manufacturerDefaults: nextDefaults }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data?.error || 'Failed to save global manufacturer defaults.');
+      }
+      if (onSaveManufacturerDefaults) {
+        await Promise.resolve(onSaveManufacturerDefaults(nextDefaults));
+      }
+      setManufacturerDetails(nextDefaults);
+      setManufacturerMode('default');
+      showToast('Saved as global default manufacturer details');
+    } catch (err: any) {
+      showToast(err?.message || 'Could not update global defaults');
+    } finally {
+      setIsSavingGlobalManufacturer(false);
+    }
+  };
+
+  const shippingSummaryHighlights = useMemo(
+    () => buildShippingSummaryHighlights(settings),
+    [settings]
+  );
+
+  // Separate native File Upload Handlers (Main Gallery vs Selected Colour Variant)
   const [isUploadingImage, setIsUploadingImage] = useState(false);
+  const [isUploadingMainImage, setIsUploadingMainImage] = useState(false);
+
+  const handleMainGalleryUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    if (!files || files.length === 0) return;
+
+    setIsUploadingMainImage(true);
+    try {
+      const uploadedUrls: string[] = [];
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        const persistedUrl = await uploadImageFile(file);
+        if (persistedUrl) {
+          uploadedUrls.push(persistedUrl);
+          saveToLibrary(persistedUrl, file.name.replace(/\.[^/.]+$/, ''));
+        }
+      }
+
+      if (uploadedUrls.length > 0) {
+        setIsDirty(true);
+        setUnassignedGalleryImages((prev) => {
+          const cleanPrev = prev.filter(
+            (img) => !isSampleOrEphemeralUrl(img) && !uploadedUrls.includes(img)
+          );
+          return [...uploadedUrls, ...cleanPrev];
+        });
+        setUnassignedPrimaryImage((curr) =>
+          curr && !isSampleOrEphemeralUrl(curr) ? curr : uploadedUrls[0]
+        );
+        showToast(
+          `${uploadedUrls.length} photo${uploadedUrls.length > 1 ? 's' : ''} added to Main Product Gallery`
+        );
+      }
+    } catch (err) {
+      console.error('Failed to upload main gallery images:', err);
+      showToast('Error uploading photos. Please retry.');
+    } finally {
+      setIsUploadingMainImage(false);
+      e.target.value = '';
+    }
+  };
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
-    if (!files || files.length === 0) return;
+    if (!files || files.length === 0 || !activeColor) return;
+    const targetIndex = activeColorIndex;
+    const targetColorName = activeColor.name;
 
     setIsUploadingImage(true);
     try {
@@ -1188,36 +1524,26 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
 
       if (uploadedUrls.length > 0) {
         setIsDirty(true);
-        if (colors.length === 0) {
-          setUnassignedGalleryImages((prev) => {
-            const cleanPrev = prev.filter(
+        setColors((prev) =>
+          prev.map((col, idx) => {
+            if (idx !== targetIndex) return col;
+            const currentGallery = (col.galleryImages || []).filter(
               (img) => !isSampleOrEphemeralUrl(img) && !uploadedUrls.includes(img)
             );
-            return [...uploadedUrls, ...cleanPrev];
-          });
-          // Always make the newly uploaded photo the primary cover image
-          setUnassignedPrimaryImage(uploadedUrls[0]);
-        } else {
-          setColors((prev) =>
-            prev.map((col, idx) => {
-              if (idx !== activeColorIndex) return col;
-              const currentGallery = (col.galleryImages || []).filter(
-                (img) => !isSampleOrEphemeralUrl(img) && !uploadedUrls.includes(img)
-              );
-              const combined = [...uploadedUrls, ...currentGallery];
-              return {
-                ...col,
-                galleryImages: combined,
-                // Always promote the newly uploaded photo to primaryImage so old placeholders are replaced
-                primaryImage: uploadedUrls[0] || combined[0] || '',
-              };
-            })
-          );
-        }
-        showToast(`${uploadedUrls.length} photo${uploadedUrls.length > 1 ? 's' : ''} uploaded & set as main cover!`);
+            const combined = [...uploadedUrls, ...currentGallery];
+            return {
+              ...col,
+              galleryImages: combined,
+              primaryImage: uploadedUrls[0] || combined[0] || '',
+            };
+          })
+        );
+        showToast(
+          `${uploadedUrls.length} photo${uploadedUrls.length > 1 ? 's' : ''} uploaded for ${targetColorName}`
+        );
       }
     } catch (err) {
-      console.error('Failed to upload images:', err);
+      console.error('Failed to upload colour variant images:', err);
       showToast('Error uploading photos. Please retry.');
     } finally {
       setIsUploadingImage(false);
@@ -1268,16 +1594,14 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
       return;
     }
 
-    const candidateCovers = (
-      colors.length > 0
-        ? [
-            activeColor?.primaryImage,
-            colors[0]?.primaryImage,
-            ...(activeColor?.galleryImages || []),
-            ...(colors[0]?.galleryImages || []),
-          ]
-        : [unassignedPrimaryImage, ...unassignedGalleryImages]
-    ).filter(Boolean) as string[];
+    const candidateCovers = [
+      unassignedPrimaryImage,
+      ...unassignedGalleryImages,
+      activeColor?.primaryImage,
+      colors[0]?.primaryImage,
+      ...(activeColor?.galleryImages || []),
+      ...(colors[0]?.galleryImages || []),
+    ].filter(Boolean) as string[];
 
     // Prefer a real uploaded image (data:image/ or non-Unsplash URL) over any sample placeholder
     const mainCover =
@@ -1297,7 +1621,28 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
       );
 
     const typedTotalStock = Math.max(0, parseInt(totalStockInput, 10) || 0);
-    const effectiveTotalStock = totalStock > 0 ? totalStock : typedTotalStock;
+    const activeVariantRows = variants.filter((v) => v.active);
+    const rawVariantSum = activeVariantRows.reduce((sum, v) => sum + Math.max(0, Number(v.stock) || 0), 0);
+
+    // CRITICAL STOCK BUG FIX: Keep BOTH stockBySize AND colorOptions[i].stockBySize in sync
+    // when the admin types a Total Stock (e.g. 1, 2, 3, 10) without editing individual variant rows.
+    const effectiveVariantStockByKey: Record<string, number> = {};
+    variants.forEach((v) => {
+      effectiveVariantStockByKey[v.key] = Math.max(0, Number(v.stock) || 0);
+    });
+    if (activeVariantRows.length > 0 && rawVariantSum === 0 && typedTotalStock > 0) {
+      const base = Math.floor(typedTotalStock / activeVariantRows.length);
+      let rem = typedTotalStock % activeVariantRows.length;
+      activeVariantRows.forEach((v) => {
+        effectiveVariantStockByKey[v.key] = base + (rem > 0 ? 1 : 0);
+        if (rem > 0) rem--;
+      });
+    }
+
+    const effectiveTotalStock =
+      variants.length > 0
+        ? activeVariantRows.reduce((sum, v) => sum + (effectiveVariantStockByKey[v.key] || 0), 0)
+        : typedTotalStock;
 
     // Aggregate stock by size
     const stockBySize: Record<string, number> = {};
@@ -1305,23 +1650,11 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
     if (variants.length > 0) {
       variants.forEach((v) => {
         if (v.active) {
-          stockBySize[v.size] = (stockBySize[v.size] || 0) + (Number(v.stock) || 0);
+          stockBySize[v.size] =
+            (stockBySize[v.size] || 0) + (effectiveVariantStockByKey[v.key] || 0);
           skuBySize[v.size] = v.sku.trim();
         }
       });
-      // If user typed a Total Stock number but variant rows are still 0, distribute typedTotalStock across sizes
-      const sumInMap = Object.values(stockBySize).reduce((a, b) => a + b, 0);
-      if (sumInMap === 0 && typedTotalStock > 0) {
-        const sizeKeys = Object.keys(stockBySize);
-        if (sizeKeys.length > 0) {
-          const base = Math.floor(typedTotalStock / sizeKeys.length);
-          let rem = typedTotalStock % sizeKeys.length;
-          sizeKeys.forEach((sz) => {
-            stockBySize[sz] = base + (rem > 0 ? 1 : 0);
-            if (rem > 0) rem--;
-          });
-        }
-      }
     } else {
       const targetSizes = selectedSizes.length > 0 ? selectedSizes : ['Free size'];
       const base = Math.floor(effectiveTotalStock / targetSizes.length);
@@ -1345,7 +1678,7 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
             const priceMap: Record<string, number> = {};
 
             colorVariants.forEach((v) => {
-              stockMap[v.size] = Number(v.stock) || 0;
+              stockMap[v.size] = v.active ? (effectiveVariantStockByKey[v.key] ?? 0) : 0;
               skuMap[v.size] = v.sku.trim();
               if (v.priceOverride && !isNaN(Number(v.priceOverride))) {
                 priceMap[v.size] = Number(v.priceOverride);
@@ -1364,16 +1697,17 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
             const filteredColorImgs = hasRealColorImg
               ? rawColorImgs.filter((u) => !isSampleOrEphemeralUrl(u))
               : rawColorImgs;
-            const primaryColorImg = filteredColorImgs[0] || mainCover;
+            // Preserve exact colour-mapped images without auto-duplicating main gallery images
+            const primaryColorImg = filteredColorImgs[0] || '';
             const orderedColorGallery = Array.from(
-              new Set([primaryColorImg, ...filteredColorImgs].filter(Boolean))
+              new Set(filteredColorImgs.filter(Boolean))
             );
 
             return {
               name: c.name,
               hex: c.hex,
               image: primaryColorImg,
-              images: orderedColorGallery.length > 0 ? orderedColorGallery : mainCover ? [mainCover] : [],
+              images: orderedColorGallery,
               stockBySize: stockMap,
               skuBySize: skuMap,
               priceBySize: priceMap,
@@ -1386,22 +1720,40 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
 
     const inactiveRowKeys = variants.filter((v) => !v.active).map((v) => v.key);
 
-    const allRawProductImages = Array.from(
-      new Set(
-        (colors.length > 0
-          ? [mainCover, ...colors.flatMap((c) => [c.primaryImage, ...(c.galleryImages || [])])]
-          : [mainCover, ...unassignedGalleryImages]
-        ).filter(Boolean)
-      )
+    // Keep Main Product Gallery isolated from colour-wise images whenever main gallery is populated;
+    // only fall back to colour-mapped images when no main gallery images were uploaded.
+    const mainRawImages = Array.from(
+      new Set([unassignedPrimaryImage, ...unassignedGalleryImages].filter(Boolean))
     );
+    const hasMainGallery = mainRawImages.length > 0;
+    const allRawProductImages = hasMainGallery
+      ? mainRawImages
+      : Array.from(
+          new Set(
+            colors.flatMap((c) => [c.primaryImage, ...(c.galleryImages || [])]).filter(Boolean)
+          )
+        );
     const hasRealProductImg = allRawProductImages.some((u) => !isSampleOrEphemeralUrl(u));
     const finalProductImages = hasRealProductImg
       ? allRawProductImages.filter((u) => !isSampleOrEphemeralUrl(u))
       : allRawProductImages;
 
+    const cleanedAttributes = productAttributes
+      .map((a) => ({ label: a.label.trim(), value: a.value.trim() }))
+      .filter((a) => a.label.length > 0 && a.value.length > 0);
+
+    const cleanedFabricCare: ProductFabricCare = {
+      fabricType: (fabricCare.fabricType || '').trim(),
+      fabricComposition: (fabricCare.fabricComposition || '').trim(),
+      fabricFeel: (fabricCare.fabricFeel || '').trim(),
+      washCare: (fabricCare.washCare || '').trim(),
+      ironingInstructions: (fabricCare.ironingInstructions || '').trim(),
+      additionalCare: (fabricCare.additionalCare || '').trim(),
+    };
+
     const productPayload: Partial<Product> = {
       name: name.trim() || 'Untitled Product',
-      slug: urlSlug.trim() || name.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+      slug: urlSlug.trim() || name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, ''),
       brand: brand.trim() || 'REDMODE',
       sku: effectiveParentSku,
       price: numericBasePrice,
@@ -1416,6 +1768,7 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
       colorOptions: colorOptionsData,
       sizes: selectedSizes.length > 0 ? selectedSizes : ['Free size'],
       defaultSize: selectedSizes.length > 0 ? selectedSizes[0] : 'Free size',
+      stock: effectiveTotalStock,
       stockBySize,
       skuBySize,
       inactiveRowKeys,
@@ -1423,6 +1776,13 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
       mainImage: finalProductImages[0] || mainCover,
       images: finalProductImages,
       description: description.trim(),
+      productAttributes: cleanedAttributes,
+      sizeAndFit: sizeAndFit.trim(),
+      fabricCare: cleanedFabricCare,
+      manufacturerDetailsMode: manufacturerMode,
+      ...(manufacturerMode === 'custom'
+        ? { manufacturerDetails: sanitizeManufacturerDetails(manufacturerDetails) }
+        : { manufacturerDetails: undefined }),
       highlights: highlights.filter((h) => h.trim().length > 0),
       offerTag: offerTag.trim() || (discountPercent > 0 ? `${discountPercent}% OFF` : ''),
       gstRate: Number(gstRate) || 5,
@@ -1436,10 +1796,11 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
       isBestseller: isBestseller,
       trending: isTrending,
       isFestive: isFestive,
-      material: material.trim(),
+      material: cleanedFabricCare.fabricType || material.trim(),
       fit: fit.trim(),
-      deliveryInfo: dispatchTime.trim(),
-      returnPolicy: returnWindow.trim(),
+      // Preserve existing legacy delivery/return policy fields untouched (now driven globally)
+      ...(initialProduct?.deliveryInfo ? { deliveryInfo: initialProduct.deliveryInfo } : {}),
+      ...(initialProduct?.returnPolicy ? { returnPolicy: initialProduct.returnPolicy } : {}),
       barcode: barcode.trim(),
       hsnCode: hsnCode.trim(),
       seo: {
@@ -1482,7 +1843,7 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
   }, [activeCategoryObj, subcategory]);
 
   return (
-    <div className="min-h-screen bg-[#F7F8FA] text-zinc-900 font-sans pb-20">
+    <div className="min-h-screen bg-[#F7F6F3] text-[#222222] font-sans pb-24">
       {/* Toast Notification */}
       {toastMessage && (
         <div className="fixed bottom-6 right-6 z-50 bg-zinc-900 text-white px-4 py-2.5 rounded-lg shadow-lg flex items-center gap-2 text-xs font-medium border border-zinc-800 animate-in fade-in slide-in-from-bottom-3 duration-200">
@@ -1509,7 +1870,15 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
         </div>
       )}
 
-      {/* Hidden native file input */}
+      {/* Hidden native file inputs — separate for Main Product Gallery and Colour-Wise Photos */}
+      <input
+        ref={mainFileInputRef}
+        type="file"
+        accept="image/*"
+        multiple
+        onChange={handleMainGalleryUpload}
+        className="hidden"
+      />
       <input
         ref={fileInputRef}
         type="file"
@@ -1581,22 +1950,26 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
           {/* LEFT COLUMN: MAIN CONTENT (~67% width) */}
           {/* ========================================================= */}
           <div className="lg:col-span-8 space-y-5">
-            {/* 1. GENERAL INFORMATION CARD */}
-            <section className="bg-white rounded-xl border border-zinc-200 p-4 sm:p-5 space-y-4">
-              <div className="border-b border-zinc-100 pb-3">
-                <h2 className="text-sm font-semibold text-zinc-900">General Information</h2>
-                <p className="text-xs text-zinc-500 mt-0.5">
-                  Product title, description, highlights, sizing, and parent SKU.
+            {/* 1. GENERAL INFORMATION CARD (Clean Identity Only — Description moved to 4-Tab Editor) */}
+            <section className="bg-white border border-[#E5E5E5] p-6 sm:p-8 space-y-6">
+              <div className="border-b border-[#E5E5E5] pb-4">
+                <h2 className="text-[15px] font-semibold tracking-[-0.01em] text-[#222222]">
+                  General Information
+                </h2>
+                <p className="text-[12px] text-[#777777] mt-1">
+                  Core product identity, brand label, and parent SKU.
                 </p>
               </div>
 
               {/* Product Name */}
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
-                  <label className="text-xs font-medium text-zinc-700">
+                  <label className="text-[12px] font-medium text-[#222222]">
                     Product Name <span className="text-rose-500">*</span>
                   </label>
-                  {errors.name && <span className="text-[11px] text-rose-600 font-medium">{errors.name}</span>}
+                  {errors.name && (
+                    <span className="text-[11px] text-rose-600 font-medium">{errors.name}</span>
+                  )}
                 </div>
                 <input
                   type="text"
@@ -1606,264 +1979,18 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                     setName(e.target.value);
                     setIsDirty(true);
                   }}
-                  className={`w-full h-9 px-3 rounded-lg text-xs text-zinc-900 bg-white border ${
-                    errors.name ? 'border-rose-400 bg-rose-50/20' : 'border-zinc-200 hover:border-zinc-300'
-                  } focus:border-zinc-900 focus:ring-1 focus:ring-zinc-900/15 outline-none transition placeholder:text-zinc-400`}
+                  className={`w-full h-10 px-3 text-[13px] text-[#222222] bg-white border ${
+                    errors.name
+                      ? 'border-rose-400 bg-rose-50/20'
+                      : 'border-[#E5E5E5] hover:border-[#222222]/40'
+                  } focus:border-[#222222] outline-none transition placeholder:text-[#777777]/60`}
                 />
-              </div>
-
-              {/* Description */}
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium text-zinc-700">Product Description</label>
-                <textarea
-                  rows={3}
-                  placeholder="Write product description, fabric feel, styling notes, and care instructions..."
-                  value={description}
-                  onChange={(e) => {
-                    setDescription(e.target.value);
-                    setIsDirty(true);
-                  }}
-                  className="w-full px-3 py-2.5 rounded-lg text-xs text-zinc-900 bg-white border border-zinc-200 hover:border-zinc-300 focus:border-zinc-900 focus:ring-1 focus:ring-zinc-900/15 outline-none transition leading-relaxed resize-y placeholder:text-zinc-400"
-                />
-              </div>
-
-              {/* Bullet Points / Key Highlights */}
-              <div className="space-y-2.5 pt-3 border-t border-zinc-100">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5">
-                    <ListChecks className="w-3.5 h-3.5 text-zinc-500" />
-                    <label className="text-xs font-medium text-zinc-800">
-                      Product Highlights / Bullet Points
-                    </label>
-                    {highlights.length > 0 && (
-                      <span className="text-[11px] font-medium text-zinc-500 tabular-nums">
-                        · {highlights.length} added
-                      </span>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-3">
-                    <span className="text-[11px] text-zinc-400 hidden sm:inline">Shown on product page</span>
-                    {highlights.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setHighlights([]);
-                          setIsDirty(true);
-                        }}
-                        className="text-[11px] font-medium text-zinc-500 hover:text-rose-600 transition cursor-pointer"
-                      >
-                        Clear all
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                {/* Quick-Select Bullet Point Suggestions */}
-                <div className="p-3 rounded-lg bg-zinc-50 border border-zinc-200/80 space-y-2">
-                  <span className="text-[11px] font-medium text-zinc-500 block">
-                    Quick suggestions (click to toggle)
-                  </span>
-                  <div className="flex flex-wrap gap-1.5">
-                    {suggestedBulletPoints.map((presetBullet) => {
-                      const isAdded = highlights.some(
-                        (h) => h.trim().toLowerCase() === presetBullet.toLowerCase()
-                      );
-                      return (
-                        <button
-                          key={presetBullet}
-                          type="button"
-                          onClick={() => handleToggleBulletPreset(presetBullet)}
-                          className={`px-2.5 py-1 rounded-md text-[11px] font-medium border transition inline-flex items-center gap-1 cursor-pointer ${
-                            isAdded
-                              ? 'bg-zinc-900 text-white border-zinc-900'
-                              : 'bg-white text-zinc-700 border-zinc-200 hover:border-zinc-300 hover:bg-zinc-100/70'
-                          }`}
-                        >
-                          {isAdded ? (
-                            <Check className="w-3 h-3 text-white shrink-0" />
-                          ) : (
-                            <Plus className="w-3 h-3 text-zinc-400 shrink-0" />
-                          )}
-                          <span>{presetBullet}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                {/* Existing Added Bullets List */}
-                {highlights.length > 0 && (
-                  <div className="space-y-1.5">
-                    {highlights.map((bullet, idx) => (
-                      <div key={idx} className="flex items-center gap-2">
-                        <span className="w-5 text-center font-mono text-[11px] text-zinc-400 tabular-nums shrink-0">
-                          {idx + 1}.
-                        </span>
-                        <input
-                          type="text"
-                          value={bullet}
-                          onChange={(e) => handleUpdateHighlight(idx, e.target.value)}
-                          placeholder={`Bullet point #${idx + 1}`}
-                          className="flex-1 h-8 px-3 rounded-lg text-xs text-zinc-900 bg-white border border-zinc-200 hover:border-zinc-300 focus:border-zinc-900 outline-none transition"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveHighlight(idx)}
-                          className="p-1.5 text-zinc-400 hover:text-rose-600 rounded-md hover:bg-rose-50 transition cursor-pointer"
-                          title="Remove bullet point"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                {/* Add New Custom Bullet Field */}
-                <div className="flex items-center gap-2">
-                  <input
-                    type="text"
-                    value={newBulletInput}
-                    onChange={(e) => setNewBulletInput(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        e.preventDefault();
-                        handleAddHighlight();
-                      }
-                    }}
-                    placeholder="Type a custom highlight and press Enter or Add..."
-                    className="flex-1 h-9 px-3 rounded-lg text-xs text-zinc-900 bg-white border border-zinc-200 hover:border-zinc-300 focus:border-zinc-900 outline-none transition placeholder:text-zinc-400"
-                  />
-                  <button
-                    type="button"
-                    onClick={handleAddHighlight}
-                    className="h-9 px-3.5 bg-zinc-900 hover:bg-zinc-800 text-white rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition shrink-0 cursor-pointer"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>Add Bullet</span>
-                  </button>
-                </div>
-              </div>
-
-              {/* Size and Gender Selection Grid */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-3 border-t border-zinc-100">
-                {/* Size Chips */}
-                <div className="space-y-2">
-                  <div>
-                    <label className="text-xs font-medium text-zinc-700 block">Size</label>
-                    <p className="text-[11px] text-zinc-400">Select available sizes</p>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {DEFAULT_SIZES.map((sz) => {
-                      const isSelected = selectedSizes.includes(sz);
-                      return (
-                        <button
-                          key={sz}
-                          type="button"
-                          onClick={() => handleToggleSize(sz)}
-                          className={`min-w-[2.5rem] h-9 px-2.5 rounded-lg text-xs font-medium border flex items-center justify-center transition cursor-pointer ${
-                            isSelected
-                              ? 'bg-zinc-900 text-white border-zinc-900 font-semibold'
-                              : 'bg-white text-zinc-700 border-zinc-200 hover:border-zinc-400 hover:bg-zinc-50'
-                          }`}
-                        >
-                          {sz}
-                        </button>
-                      );
-                    })}
-
-                    {/* Custom Size Pills if added */}
-                    {selectedSizes
-                      .filter((s) => !DEFAULT_SIZES.includes(s))
-                      .map((customSz) => (
-                        <button
-                          key={customSz}
-                          type="button"
-                          onClick={() => handleToggleSize(customSz)}
-                          className="h-9 px-2.5 rounded-lg text-xs font-semibold border flex items-center gap-1 bg-zinc-900 text-white border-zinc-900 cursor-pointer"
-                        >
-                          <span>{customSz}</span>
-                          <X className="w-3 h-3 text-zinc-300" />
-                        </button>
-                      ))}
-
-                    {/* + Add Size button */}
-                    {showAddSizeInput ? (
-                      <div className="flex items-center gap-1">
-                        <input
-                          type="text"
-                          placeholder="4XL"
-                          value={customSizeInput}
-                          onChange={(e) => setCustomSizeInput(e.target.value)}
-                          onKeyDown={(e) => e.key === 'Enter' && handleAddCustomSize()}
-                          className="w-14 h-9 px-2 rounded-lg text-xs font-medium bg-white border border-zinc-300 focus:border-zinc-900 text-zinc-900 outline-none text-center"
-                          autoFocus
-                        />
-                        <button
-                          type="button"
-                          onClick={handleAddCustomSize}
-                          className="w-8 h-9 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-white flex items-center justify-center text-xs cursor-pointer"
-                        >
-                          <Check className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => setShowAddSizeInput(true)}
-                        className="w-9 h-9 rounded-lg text-xs border border-dashed border-zinc-300 text-zinc-500 hover:border-zinc-500 hover:text-zinc-900 flex items-center justify-center transition cursor-pointer"
-                        title="Add custom size"
-                      >
-                        <Plus className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                {/* Gender / Target Group */}
-                <div className="space-y-2">
-                  <div>
-                    <label className="text-xs font-medium text-zinc-700 block">Gender</label>
-                    <p className="text-[11px] text-zinc-400">Select target audience</p>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    {['Men', 'Woman', 'Unisex'].map((g) => {
-                      const isSelected = gender === g;
-                      return (
-                        <button
-                          key={g}
-                          type="button"
-                          onClick={() => {
-                            setGender(isSelected ? '' : g);
-                            setIsDirty(true);
-                          }}
-                          className={`h-9 px-3 rounded-lg text-xs font-medium border flex items-center gap-2 transition cursor-pointer ${
-                            isSelected
-                              ? 'bg-zinc-900 border-zinc-900 text-white'
-                              : 'bg-white border-zinc-200 text-zinc-700 hover:border-zinc-400 hover:bg-zinc-50'
-                          }`}
-                        >
-                          <span
-                            className={`w-3 h-3 rounded-full border flex items-center justify-center ${
-                              isSelected
-                                ? 'border-white bg-white'
-                                : 'border-zinc-300 bg-white'
-                            }`}
-                          >
-                            {isSelected && <span className="w-1.5 h-1.5 rounded-full bg-zinc-900" />}
-                          </span>
-                          <span>{g}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
               </div>
 
               {/* Brand & Parent SKU Row */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-3 border-t border-zinc-100">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-6">
                 <div className="space-y-1.5">
-                  <label className="text-xs font-medium text-zinc-700 block">Brand</label>
+                  <label className="text-[12px] font-medium text-[#222222] block">Brand</label>
                   <input
                     type="text"
                     placeholder="e.g. REDMODE"
@@ -1872,17 +1999,19 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                       setBrand(e.target.value);
                       setIsDirty(true);
                     }}
-                    className="w-full h-9 px-3 rounded-lg text-xs text-zinc-900 bg-white border border-zinc-200 hover:border-zinc-300 focus:border-zinc-900 focus:ring-1 focus:ring-zinc-900/15 outline-none transition placeholder:text-zinc-400"
+                    className="w-full h-10 px-3 text-[13px] text-[#222222] bg-white border border-[#E5E5E5] hover:border-[#222222]/40 focus:border-[#222222] outline-none transition placeholder:text-[#777777]/60"
                   />
                 </div>
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between">
-                    <label className="text-xs font-medium text-zinc-700">Parent SKU</label>
+                    <label className="text-[12px] font-medium text-[#222222]">Parent SKU</label>
                     <button
                       type="button"
                       onClick={() => {
                         const newSeq = String(Math.floor(1000 + Math.random() * 9000));
-                        const primaryColCode = colors[0]?.code || (colors[0]?.name ? getAutoColorCode(colors[0].name) : 'CLR');
+                        const primaryColCode =
+                          colors[0]?.code ||
+                          (colors[0]?.name ? getAutoColorCode(colors[0].name) : 'CLR');
                         const newSku = buildStructuredParentSku(
                           category,
                           typeStyle || kurtiType,
@@ -1895,7 +2024,7 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                         setIsSkuManuallyEdited(false);
                         setIsDirty(true);
                       }}
-                      className="text-[11px] text-zinc-600 hover:text-zinc-900 font-medium underline underline-offset-2 cursor-pointer"
+                      className="text-[11px] text-[#777777] hover:text-[#222222] font-medium underline underline-offset-4 cursor-pointer"
                     >
                       Auto-Generate
                     </button>
@@ -1909,14 +2038,685 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                       setIsDirty(true);
                     }}
                     placeholder="Auto-generates as you enter details..."
-                    className="w-full h-9 px-3 rounded-lg text-xs font-mono text-zinc-900 bg-zinc-50 border border-zinc-200 hover:border-zinc-300 focus:bg-white focus:border-zinc-900 focus:ring-1 focus:ring-zinc-900/15 outline-none transition placeholder:text-zinc-400"
+                    className="w-full h-10 px-3 text-[13px] font-mono text-[#222222] bg-[#F7F6F3]/70 border border-[#E5E5E5] hover:border-[#222222]/40 focus:bg-white focus:border-[#222222] outline-none transition placeholder:text-[#777777]/60"
                   />
                 </div>
               </div>
             </section>
 
-            {/* 2. PRICING AND STOCK CARD */}
-            <section className="bg-white rounded-xl border border-zinc-200 p-4 sm:p-5 space-y-4">
+            {/* 2. PRODUCT INFORMATION — FOUR-TAB EDITOR (Single Source of Truth) */}
+            <section className="bg-white border border-[#E5E5E5] p-6 sm:p-8 space-y-6">
+              <div className="border-b border-[#E5E5E5] pb-4 flex flex-wrap items-end justify-between gap-2">
+                <div>
+                  <h2 className="text-[15px] font-semibold tracking-[-0.01em] text-[#222222]">
+                    Product Information
+                  </h2>
+                  <p className="text-[12px] text-[#777777] mt-1">
+                    Displayed directly in the MORE INFORMATION section on the product page.
+                  </p>
+                </div>
+                <span className="text-[11px] text-[#777777]">Single source of truth</span>
+              </div>
+
+              {/* Four-Tab Bar */}
+              <div
+                role="tablist"
+                aria-label="Product Information Editor Tabs"
+                className="flex items-center gap-6 border-b border-[#E5E5E5] overflow-x-auto no-scrollbar"
+              >
+                {(
+                  [
+                    { key: 'description', label: 'DESCRIPTION' },
+                    { key: 'fabric', label: 'FABRIC & CARE' },
+                    { key: 'manufacturer', label: 'MANUFACTURER' },
+                    { key: 'shipping', label: 'SHIPPING, RETURN & EXCHANGE' },
+                  ] as const
+                ).map((tab) => {
+                  const isActive = activeInfoTab === tab.key;
+                  return (
+                    <button
+                      key={tab.key}
+                      type="button"
+                      role="tab"
+                      aria-selected={isActive}
+                      onClick={() => setActiveInfoTab(tab.key)}
+                      className={`relative pb-3 text-[11px] font-semibold uppercase tracking-[0.08em] whitespace-nowrap transition-colors cursor-pointer ${
+                        isActive
+                          ? 'text-[#222222]'
+                          : 'text-[#777777] hover:text-[#222222]'
+                      }`}
+                    >
+                      {tab.label}
+                      {isActive && (
+                        <span className="absolute bottom-0 left-0 right-0 h-[1.5px] bg-[#222222]" />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* TAB 1: DESCRIPTION */}
+              {activeInfoTab === 'description' && (
+                <div className="space-y-8 pt-1">
+                  {/* A. Short Introduction */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <label className="text-[12px] font-medium text-[#222222]">
+                        Short Introduction
+                      </label>
+                      <span className="text-[11px] text-[#777777] tabular-nums">
+                        {description.length} chars
+                      </span>
+                    </div>
+                    <textarea
+                      rows={3}
+                      placeholder="Write a concise, product-specific introduction..."
+                      value={description}
+                      onChange={(e) => {
+                        setDescription(e.target.value);
+                        setIsDirty(true);
+                      }}
+                      className="w-full px-3 py-2.5 text-[13px] text-[#222222] bg-white border border-[#E5E5E5] hover:border-[#222222]/40 focus:border-[#222222] outline-none transition leading-relaxed resize-y placeholder:text-[#777777]/60"
+                    />
+                    <p className="text-[11px] text-[#777777]">
+                      Blank descriptions remain hidden on the storefront — no generic copy is injected.
+                    </p>
+                  </div>
+
+                  {/* B. Product Attributes (Two-Column Label / Value) */}
+                  <div className="space-y-4 pt-6 border-t border-[#E5E5E5]">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-[12px] font-semibold uppercase tracking-[0.06em] text-[#222222]">
+                          Product Attributes
+                        </h3>
+                        <p className="text-[11px] text-[#777777] mt-0.5">
+                          Only add attributes relevant to this product. Leave blank ones out.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleAddAttributeRow('')}
+                        className="h-8 px-3 text-[12px] font-medium text-[#222222] bg-white border border-[#E5E5E5] hover:border-[#222222] inline-flex items-center gap-1.5 transition cursor-pointer"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>Add Attribute</span>
+                      </button>
+                    </div>
+
+                    {/* Quick Suggested Attribute Labels */}
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11px] text-[#777777] mr-1">Quick add:</span>
+                      {suggestedAttrLabels.map((lbl) => {
+                        const alreadyAdded = productAttributes.some(
+                          (a) => a.label.trim().toLowerCase() === lbl.toLowerCase()
+                        );
+                        return (
+                          <button
+                            key={lbl}
+                            type="button"
+                            onClick={() => {
+                              if (!alreadyAdded) handleAddAttributeRow(lbl);
+                            }}
+                            disabled={alreadyAdded}
+                            className={`px-2 py-1 text-[11px] border transition ${
+                              alreadyAdded
+                                ? 'bg-[#F7F6F3] text-[#777777]/60 border-[#E5E5E5] cursor-default'
+                                : 'bg-white text-[#222222] border-[#E5E5E5] hover:border-[#222222] cursor-pointer'
+                            }`}
+                          >
+                            + {lbl}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {productAttributes.length > 0 ? (
+                      <div className="space-y-2">
+                        <div className="grid grid-cols-[1fr_1fr_32px] gap-3 text-[11px] font-medium text-[#777777] px-0.5">
+                          <span>Attribute Name</span>
+                          <span>Value</span>
+                          <span />
+                        </div>
+                        {productAttributes.map((attr, idx) => (
+                          <div
+                            key={idx}
+                            className="grid grid-cols-[1fr_1fr_32px] gap-3 items-center"
+                          >
+                            <input
+                              type="text"
+                              value={attr.label}
+                              onChange={(e) =>
+                                handleUpdateAttributeRow(idx, 'label', e.target.value)
+                              }
+                              placeholder="e.g. Colour, Fit, Waist"
+                              className="h-9 px-3 text-[13px] text-[#222222] bg-white border border-[#E5E5E5] hover:border-[#222222]/40 focus:border-[#222222] outline-none transition placeholder:text-[#777777]/50"
+                            />
+                            <input
+                              type="text"
+                              value={attr.value}
+                              onChange={(e) =>
+                                handleUpdateAttributeRow(idx, 'value', e.target.value)
+                              }
+                              placeholder="e.g. Black, Straight Fit"
+                              className="h-9 px-3 text-[13px] text-[#222222] bg-white border border-[#E5E5E5] hover:border-[#222222]/40 focus:border-[#222222] outline-none transition placeholder:text-[#777777]/50"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveAttributeRow(idx)}
+                              className="h-8 w-8 flex items-center justify-center text-[#777777] hover:text-rose-600 transition cursor-pointer"
+                              title="Remove attribute"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="py-4 px-4 bg-[#F7F6F3] border border-dashed border-[#E5E5E5] text-[12px] text-[#777777]">
+                        No product attributes added yet. Click &ldquo;Add Attribute&rdquo; or use a quick label above.
+                      </div>
+                    )}
+                  </div>
+
+                  {/* C. Size & Fit */}
+                  <div className="space-y-1.5 pt-6 border-t border-[#E5E5E5]">
+                    <label className="text-[12px] font-medium text-[#222222] block">
+                      Size &amp; Fit <span className="text-[#777777] font-normal">(Optional)</span>
+                    </label>
+                    <textarea
+                      rows={2}
+                      placeholder="e.g. Regular fit. Model is 5'6&quot; wearing size M. Kurti length: 44 inches."
+                      value={sizeAndFit}
+                      onChange={(e) => {
+                        setSizeAndFit(e.target.value);
+                        setIsDirty(true);
+                      }}
+                      className="w-full px-3 py-2.5 text-[13px] text-[#222222] bg-white border border-[#E5E5E5] hover:border-[#222222]/40 focus:border-[#222222] outline-none transition leading-relaxed resize-y placeholder:text-[#777777]/60"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {/* TAB 2: FABRIC & CARE */}
+              {activeInfoTab === 'fabric' && (
+                <div className="space-y-5 pt-1">
+                  <p className="text-[12px] text-[#777777]">
+                    All fields are optional. Empty fields will be hidden automatically on the customer-facing product page.
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
+                    <div className="space-y-1.5">
+                      <label className="text-[12px] font-medium text-[#222222] block">
+                        Fabric Type
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="e.g. Pure Cotton, Rayon, Linen Blend"
+                        value={fabricCare.fabricType || ''}
+                        onChange={(e) => handleFabricCareChange('fabricType', e.target.value)}
+                        className="w-full h-10 px-3 text-[13px] text-[#222222] bg-white border border-[#E5E5E5] hover:border-[#222222]/40 focus:border-[#222222] outline-none transition placeholder:text-[#777777]/60"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="text-[12px] font-medium text-[#222222] block">
+                        Fabric Composition
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="e.g. 100% Cotton / 80% Cotton 20% Linen"
+                        value={fabricCare.fabricComposition || ''}
+                        onChange={(e) =>
+                          handleFabricCareChange('fabricComposition', e.target.value)
+                        }
+                        className="w-full h-10 px-3 text-[13px] text-[#222222] bg-white border border-[#E5E5E5] hover:border-[#222222]/40 focus:border-[#222222] outline-none transition placeholder:text-[#777777]/60"
+                      />
+                    </div>
+                    <div className="space-y-1.5 sm:col-span-2">
+                      <label className="text-[12px] font-medium text-[#222222] block">
+                        Fabric Feel
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="e.g. Soft, breathable, lightweight weave"
+                        value={fabricCare.fabricFeel || ''}
+                        onChange={(e) => handleFabricCareChange('fabricFeel', e.target.value)}
+                        className="w-full h-10 px-3 text-[13px] text-[#222222] bg-white border border-[#E5E5E5] hover:border-[#222222]/40 focus:border-[#222222] outline-none transition placeholder:text-[#777777]/60"
+                      />
+                    </div>
+                    <div className="space-y-1.5 sm:col-span-2">
+                      <label className="text-[12px] font-medium text-[#222222] block">
+                        Wash Care
+                      </label>
+                      <textarea
+                        rows={2}
+                        placeholder="e.g. Cold gentle hand wash separately with mild detergent. Dry in shade."
+                        value={fabricCare.washCare || ''}
+                        onChange={(e) => handleFabricCareChange('washCare', e.target.value)}
+                        className="w-full px-3 py-2.5 text-[13px] text-[#222222] bg-white border border-[#E5E5E5] hover:border-[#222222]/40 focus:border-[#222222] outline-none transition resize-y placeholder:text-[#777777]/60"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="text-[12px] font-medium text-[#222222] block">
+                        Ironing Instructions
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="e.g. Warm iron on reverse side"
+                        value={fabricCare.ironingInstructions || ''}
+                        onChange={(e) =>
+                          handleFabricCareChange('ironingInstructions', e.target.value)
+                        }
+                        className="w-full h-10 px-3 text-[13px] text-[#222222] bg-white border border-[#E5E5E5] hover:border-[#222222]/40 focus:border-[#222222] outline-none transition placeholder:text-[#777777]/60"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="text-[12px] font-medium text-[#222222] block">
+                        Additional Care Instructions
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="e.g. Do not bleach or tumble dry"
+                        value={fabricCare.additionalCare || ''}
+                        onChange={(e) =>
+                          handleFabricCareChange('additionalCare', e.target.value)
+                        }
+                        className="w-full h-10 px-3 text-[13px] text-[#222222] bg-white border border-[#E5E5E5] hover:border-[#222222]/40 focus:border-[#222222] outline-none transition placeholder:text-[#777777]/60"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* TAB 3: MANUFACTURER DETAILS */}
+              {activeInfoTab === 'manufacturer' && (
+                <div className="space-y-5 pt-1">
+                  <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 bg-[#F7F6F3] border border-[#E5E5E5]">
+                    <div className="space-y-0.5">
+                      <p className="text-[12px] font-semibold text-[#222222]">
+                        {manufacturerMode === 'custom'
+                          ? 'Custom Override for This Product'
+                          : 'Using Global Default'}
+                      </p>
+                      <p className="text-[11px] text-[#777777]">
+                        {manufacturerMode === 'custom'
+                          ? 'Changes apply only to this product unless you save them as the global default.'
+                          : 'Editing any field switches only this product to custom override mode.'}
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {manufacturerMode === 'custom' && (
+                        <button
+                          type="button"
+                          onClick={handleResetManufacturerToDefault}
+                          className="h-8 px-3 text-[11px] font-medium text-[#222222] bg-white border border-[#E5E5E5] hover:border-[#222222] transition cursor-pointer"
+                        >
+                          Reset to Global Default
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={isSavingGlobalManufacturer}
+                        onClick={handleSaveManufacturerAsGlobalDefault}
+                        className="h-8 px-3 text-[11px] font-medium text-white bg-[#222222] hover:bg-black disabled:opacity-50 transition cursor-pointer"
+                      >
+                        {isSavingGlobalManufacturer ? 'Saving...' : 'Save as Global Default'}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
+                    {(
+                      [
+                        { key: 'companyName', label: 'Company Name' },
+                        { key: 'manufacturerName', label: 'Manufacturer Name' },
+                        { key: 'countryOfOrigin', label: 'Country of Origin' },
+                        { key: 'commodity', label: 'Commodity' },
+                        { key: 'netQuantity', label: 'Net Quantity' },
+                        { key: 'contactNumber', label: 'Contact Number' },
+                        { key: 'emailAddress', label: 'Email Address' },
+                      ] as const
+                    ).map((field) => (
+                      <div key={field.key} className="space-y-1.5">
+                        <label className="text-[12px] font-medium text-[#222222] block">
+                          {field.label}
+                        </label>
+                        <input
+                          type="text"
+                          value={manufacturerDetails[field.key] || ''}
+                          onChange={(e) =>
+                            handleManufacturerFieldChange(field.key, e.target.value)
+                          }
+                          className="w-full h-10 px-3 text-[13px] text-[#222222] bg-white border border-[#E5E5E5] hover:border-[#222222]/40 focus:border-[#222222] outline-none transition"
+                        />
+                      </div>
+                    ))}
+                    <div className="space-y-1.5 sm:col-span-2">
+                      <label className="text-[12px] font-medium text-[#222222] block">
+                        Manufacturer Address
+                      </label>
+                      <textarea
+                        rows={2}
+                        value={manufacturerDetails.manufacturerAddress || ''}
+                        onChange={(e) =>
+                          handleManufacturerFieldChange('manufacturerAddress', e.target.value)
+                        }
+                        className="w-full px-3 py-2.5 text-[13px] text-[#222222] bg-white border border-[#E5E5E5] hover:border-[#222222]/40 focus:border-[#222222] outline-none transition resize-y"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* TAB 4: SHIPPING, RETURN & EXCHANGE (Read-Only Live Policy Reference) */}
+              {activeInfoTab === 'shipping' && (
+                <div className="space-y-5 pt-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2 p-3.5 bg-[#F7F6F3] border border-[#E5E5E5]">
+                    <div className="flex items-center gap-2 text-[12px] font-medium text-[#222222]">
+                      <Lock className="w-3.5 h-3.5 text-[#777777]" />
+                      <span>Using Existing Website Policy (Read-only)</span>
+                    </div>
+                    <div className="flex items-center gap-4 text-[11px]">
+                      <a
+                        href="/shipping-policy"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-[#222222] underline underline-offset-4 inline-flex items-center gap-1 hover:text-[#777777]"
+                      >
+                        <span>Shipping Policy</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                      <a
+                        href="/returns-exchange"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-[#222222] underline underline-offset-4 inline-flex items-center gap-1 hover:text-[#777777]"
+                      >
+                        <span>Returns &amp; Exchange</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    </div>
+                  </div>
+
+                  <div className="space-y-2.5">
+                    <h4 className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#777777]">
+                      Shipping Highlights (Pulled from Store Settings)
+                    </h4>
+                    <ul className="space-y-1.5 text-[13px] text-[#222222]">
+                      {shippingSummaryHighlights.map((item, idx) => (
+                        <li key={idx} className="flex items-start gap-2.5">
+                          <span className="mt-[8px] w-1 h-1 rounded-full bg-[#222222] shrink-0" />
+                          <span>{item.label}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+
+                  {isPolicyPreviewExpanded && (
+                    <div className="pt-5 border-t border-[#E5E5E5] space-y-6 max-h-[380px] overflow-y-auto pr-2">
+                      <div className="space-y-2">
+                        <h4 className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#222222]">
+                          Shipping &amp; Delivery Policy
+                        </h4>
+                        <ShippingPolicyContent compact />
+                      </div>
+                      <div className="pt-5 border-t border-[#E5E5E5] space-y-2">
+                        <h4 className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#222222]">
+                          Returns &amp; Exchange Policy
+                        </h4>
+                        <ReturnsExchangeContent compact />
+                      </div>
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => setIsPolicyPreviewExpanded((prev) => !prev)}
+                    className="text-[12px] font-medium text-[#222222] underline underline-offset-4 hover:text-[#777777] cursor-pointer"
+                  >
+                    {isPolicyPreviewExpanded ? 'View Less' : 'View More'}
+                  </button>
+                </div>
+              )}
+            </section>
+
+            {/* 3. PRODUCT HIGHLIGHTS (Separate Organized Section) */}
+            <section className="bg-white border border-[#E5E5E5] p-6 sm:p-8 space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E5E5E5] pb-4">
+                <div>
+                  <h2 className="text-[15px] font-semibold tracking-[-0.01em] text-[#222222] flex items-center gap-2">
+                    <ListChecks className="w-4 h-4 text-[#777777]" />
+                    <span>Product Highlights</span>
+                  </h2>
+                  <p className="text-[12px] text-[#777777] mt-1">
+                    Concise bullet highlights displayed beneath product details.
+                  </p>
+                </div>
+                <div className="flex items-center gap-4">
+                  {highlights.length > 0 && (
+                    <span className="text-[11px] font-medium text-[#777777] tabular-nums">
+                      {highlights.length} added
+                    </span>
+                  )}
+                  {highlights.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setHighlights([]);
+                        setIsDirty(true);
+                      }}
+                      className="text-[11px] font-medium text-[#777777] hover:text-rose-600 transition cursor-pointer"
+                    >
+                      Clear all
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Quick-Select Bullet Point Suggestions */}
+              <div className="p-4 bg-[#F7F6F3] border border-[#E5E5E5] space-y-2.5">
+                <span className="text-[11px] font-medium text-[#777777] block">
+                  Quick suggestions (click to toggle)
+                </span>
+                <div className="flex flex-wrap gap-1.5">
+                  {suggestedBulletPoints.map((presetBullet) => {
+                    const isAdded = highlights.some(
+                      (h) => h.trim().toLowerCase() === presetBullet.toLowerCase()
+                    );
+                    return (
+                      <button
+                        key={presetBullet}
+                        type="button"
+                        onClick={() => handleToggleBulletPreset(presetBullet)}
+                        className={`px-2.5 py-1 text-[11px] font-medium border transition inline-flex items-center gap-1 cursor-pointer ${
+                          isAdded
+                            ? 'bg-[#222222] text-white border-[#222222]'
+                            : 'bg-white text-[#222222] border-[#E5E5E5] hover:border-[#222222]'
+                        }`}
+                      >
+                        {isAdded ? (
+                          <Check className="w-3 h-3 text-white shrink-0" />
+                        ) : (
+                          <Plus className="w-3 h-3 text-[#777777] shrink-0" />
+                        )}
+                        <span>{presetBullet}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Existing Added Bullets List */}
+              {highlights.length > 0 && (
+                <div className="space-y-2">
+                  {highlights.map((bullet, idx) => (
+                    <div key={idx} className="flex items-center gap-2">
+                      <span className="w-5 text-center font-mono text-[11px] text-[#777777] tabular-nums shrink-0">
+                        {idx + 1}.
+                      </span>
+                      <input
+                        type="text"
+                        value={bullet}
+                        onChange={(e) => handleUpdateHighlight(idx, e.target.value)}
+                        placeholder={`Bullet point #${idx + 1}`}
+                        className="flex-1 h-9 px-3 text-[13px] text-[#222222] bg-white border border-[#E5E5E5] hover:border-[#222222]/40 focus:border-[#222222] outline-none transition"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveHighlight(idx)}
+                        className="p-2 text-[#777777] hover:text-rose-600 transition cursor-pointer"
+                        title="Remove bullet point"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* Add New Custom Bullet Field */}
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={newBulletInput}
+                  onChange={(e) => setNewBulletInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      handleAddHighlight();
+                    }
+                  }}
+                  placeholder="Type a custom highlight and press Enter or Add..."
+                  className="flex-1 h-10 px-3 text-[13px] text-[#222222] bg-white border border-[#E5E5E5] hover:border-[#222222]/40 focus:border-[#222222] outline-none transition placeholder:text-[#777777]/60"
+                />
+                <button
+                  type="button"
+                  onClick={handleAddHighlight}
+                  className="h-10 px-4 bg-[#222222] hover:bg-black text-white text-[12px] font-medium inline-flex items-center gap-1.5 transition shrink-0 cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Add Bullet</span>
+                </button>
+              </div>
+            </section>
+
+            {/* 4. SIZE & GENDER (Separate Organized Section) */}
+            <section className="bg-white border border-[#E5E5E5] p-6 sm:p-8 space-y-5">
+              <div className="border-b border-[#E5E5E5] pb-4">
+                <h2 className="text-[15px] font-semibold tracking-[-0.01em] text-[#222222]">
+                  Size &amp; Gender
+                </h2>
+                <p className="text-[12px] text-[#777777] mt-1">
+                  Select available garment sizes and target audience. Leave sizes unselected for Free Size items.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-6">
+                {/* Size Chips */}
+                <div className="space-y-2.5">
+                  <label className="text-[12px] font-medium text-[#222222] block">Sizes</label>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {DEFAULT_SIZES.map((sz) => {
+                      const isSelected = selectedSizes.includes(sz);
+                      return (
+                        <button
+                          key={sz}
+                          type="button"
+                          onClick={() => handleToggleSize(sz)}
+                          className={`min-w-[2.75rem] h-9 px-2.5 text-[12px] font-medium border flex items-center justify-center transition cursor-pointer ${
+                            isSelected
+                              ? 'bg-[#222222] text-white border-[#222222]'
+                              : 'bg-white text-[#222222] border-[#E5E5E5] hover:border-[#222222]'
+                          }`}
+                        >
+                          {sz}
+                        </button>
+                      );
+                    })}
+
+                    {selectedSizes
+                      .filter((s) => !DEFAULT_SIZES.includes(s))
+                      .map((customSz) => (
+                        <button
+                          key={customSz}
+                          type="button"
+                          onClick={() => handleToggleSize(customSz)}
+                          className="h-9 px-2.5 text-[12px] font-medium border flex items-center gap-1 bg-[#222222] text-white border-[#222222] cursor-pointer"
+                        >
+                          <span>{customSz}</span>
+                          <X className="w-3 h-3 text-white/70" />
+                        </button>
+                      ))}
+
+                    {showAddSizeInput ? (
+                      <div className="flex items-center gap-1">
+                        <input
+                          type="text"
+                          placeholder="4XL"
+                          value={customSizeInput}
+                          onChange={(e) => setCustomSizeInput(e.target.value)}
+                          onKeyDown={(e) => e.key === 'Enter' && handleAddCustomSize()}
+                          className="w-16 h-9 px-2 text-[12px] font-medium bg-white border border-[#222222] text-[#222222] outline-none text-center"
+                          autoFocus
+                        />
+                        <button
+                          type="button"
+                          onClick={handleAddCustomSize}
+                          className="w-9 h-9 bg-[#222222] hover:bg-black text-white flex items-center justify-center text-xs cursor-pointer"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setShowAddSizeInput(true)}
+                        className="w-9 h-9 text-xs border border-dashed border-[#E5E5E5] text-[#777777] hover:border-[#222222] hover:text-[#222222] flex items-center justify-center transition cursor-pointer"
+                        title="Add custom size"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Gender / Target Group */}
+                <div className="space-y-2.5">
+                  <label className="text-[12px] font-medium text-[#222222] block">Gender</label>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {['Men', 'Woman', 'Unisex'].map((g) => {
+                      const isSelected = gender === g;
+                      return (
+                        <button
+                          key={g}
+                          type="button"
+                          onClick={() => {
+                            setGender(isSelected ? '' : g);
+                            setIsDirty(true);
+                          }}
+                          className={`h-9 px-3.5 text-[12px] font-medium border flex items-center gap-2 transition cursor-pointer ${
+                            isSelected
+                              ? 'bg-[#222222] border-[#222222] text-white'
+                              : 'bg-white border-[#E5E5E5] text-[#222222] hover:border-[#222222]'
+                          }`}
+                        >
+                          <span
+                            className={`w-3 h-3 rounded-full border flex items-center justify-center ${
+                              isSelected ? 'border-white bg-white' : 'border-[#777777]/50 bg-white'
+                            }`}
+                          >
+                            {isSelected && <span className="w-1.5 h-1.5 rounded-full bg-[#222222]" />}
+                          </span>
+                          <span>{g}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            {/* 5. PRICING AND STOCK CARD */}
+            <section className="bg-white border border-[#E5E5E5] p-6 sm:p-8 space-y-5">
               <div className="border-b border-zinc-100 pb-3 flex items-center justify-between gap-2">
                 <div>
                   <h2 className="text-sm font-semibold text-zinc-900">Pricing &amp; Stock</h2>
@@ -2203,24 +3003,15 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                                   }
                                   return;
                                 }
-                                const inheritedPrimary =
-                                  colors.length === 0
-                                    ? unassignedPrimaryImage
-                                    : activeColor?.primaryImage || '';
-                                const inheritedGallery =
-                                  colors.length === 0
-                                    ? unassignedGalleryImages
-                                    : activeColor?.primaryImage
-                                    ? [activeColor.primaryImage]
-                                    : [];
+                                // Do NOT auto-duplicate main gallery or other colour images into a new colour variant
                                 const newCol: ColorDef = {
                                   id: `col-${Date.now()}`,
                                   name: preset.name,
                                   baseColor: selectedBaseColorFamily,
                                   hex: preset.hex,
                                   code: preset.code,
-                                  primaryImage: inheritedPrimary,
-                                  galleryImages: inheritedGallery,
+                                  primaryImage: '',
+                                  galleryImages: [],
                                 };
                                 setColors((prev) => [...prev, newCol]);
                                 setActiveColorIndex(colors.length);
@@ -2584,162 +3375,383 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
           {/* RIGHT COLUMN: MEDIA, CATEGORY, STOREFRONT (~33% width) */}
           {/* ========================================================= */}
           <div className="lg:col-span-4 space-y-5">
-            {/* 1. PRODUCT PHOTOS CARD */}
-            <section className="bg-white rounded-xl border border-zinc-200 p-4 sm:p-5 space-y-3.5">
-              <div className="border-b border-zinc-100 pb-2.5 flex items-center justify-between">
-                <h2 className="text-sm font-semibold text-zinc-900">Product Photos</h2>
-                {activeColor && (
-                  <span className="text-[11px] text-zinc-500 flex items-center gap-1.5">
-                    <span
-                      className="w-2.5 h-2.5 rounded-full border border-black/15"
-                      style={
-                        isMultiColorName(activeColor.name, activeColor.baseColor)
-                          ? { background: MULTI_COLOR_GRADIENT }
-                          : { backgroundColor: activeColor.hex }
-                      }
-                    />
-                    <span className="truncate max-w-[120px]">{activeColor.name}</span>
+            {/* 1. PRODUCT PHOTOS CARD — Two Clearly Separated Subsections */}
+            <section className="bg-white border border-[#E5E5E5] p-5 sm:p-6 space-y-6">
+              <div className="border-b border-[#E5E5E5] pb-3.5">
+                <h2 className="text-[15px] font-semibold tracking-[-0.01em] text-[#222222]">
+                  Product Photos
+                </h2>
+                <p className="text-[12px] text-[#777777] mt-1">
+                  Manage general gallery photos separately from colour-specific variant images.
+                </p>
+              </div>
+
+              {/* SUBSECTION 1: MAIN PRODUCT GALLERY */}
+              <div className="space-y-3.5">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <h3 className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#222222]">
+                      Main Product Gallery
+                    </h3>
+                    <p className="text-[11px] text-[#777777] mt-0.5">
+                      General images representing this product.
+                    </p>
+                  </div>
+                  <span className="text-[11px] text-[#777777] tabular-nums shrink-0">
+                    {unassignedGalleryImages.length}{' '}
+                    {unassignedGalleryImages.length === 1 ? 'photo' : 'photos'}
                   </span>
-                )}
-              </div>
-
-              {/* Color Switcher if multiple colors exist */}
-              {colors.length > 1 && (
-                <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
-                  {colors.map((c, i) => (
-                    <button
-                      key={c.id}
-                      type="button"
-                      onClick={() => setActiveColorIndex(i)}
-                      className={`h-7 px-2.5 rounded-md text-[11px] font-medium flex items-center gap-1.5 transition shrink-0 cursor-pointer border ${
-                        activeColorIndex === i
-                          ? 'bg-zinc-900 text-white border-zinc-900'
-                          : 'bg-white text-zinc-600 border-zinc-200 hover:bg-zinc-50'
-                      }`}
-                    >
-                      <span
-                        className="w-2 h-2 rounded-full border border-black/15 shrink-0"
-                        style={
-                          isMultiColorName(c.name, c.baseColor)
-                            ? { background: MULTI_COLOR_GRADIENT }
-                            : { backgroundColor: c.hex }
-                        }
-                      />
-                      <span>{c.name}</span>
-                      <span className="text-[10px] opacity-70 tabular-nums">({c.galleryImages?.length || 0})</span>
-                    </button>
-                  ))}
                 </div>
-              )}
 
-              {/* Compact Image Upload / Cover Preview */}
-              <div
-                onClick={() => fileInputRef.current?.click()}
-                className="relative h-56 w-full rounded-lg bg-zinc-50 border border-dashed border-zinc-300 hover:border-zinc-500 overflow-hidden flex items-center justify-center group cursor-pointer transition"
-                title="Click to upload photos"
-              >
-                {currentPrimaryImage ? (
-                  <>
-                    <img
-                      src={currentPrimaryImage}
-                      alt={name || 'Product Image'}
-                      className="w-full h-full object-cover object-center"
-                    />
-                    {/* Direct Delete Cover Photo button */}
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        removeImageFromActiveColor(currentPrimaryImage);
-                      }}
-                      className="absolute top-2 right-2 z-10 p-1.5 rounded-md bg-zinc-900/80 hover:bg-rose-600 text-white transition cursor-pointer"
-                      title="Delete Cover Photo"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                    {/* Subtle hover overlay */}
-                    <div className="absolute inset-0 bg-zinc-950/35 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center pointer-events-none">
-                      <span className="px-3 py-1.5 rounded-md bg-white text-zinc-900 text-xs font-medium shadow-sm">
-                        Replace Cover Photo
-                      </span>
+                {/* Main Gallery Cover Preview / Upload Area */}
+                <div
+                  onClick={() => mainFileInputRef.current?.click()}
+                  className="relative h-52 w-full bg-[#F7F6F3] border border-dashed border-[#E5E5E5] hover:border-[#222222] overflow-hidden flex items-center justify-center group cursor-pointer transition"
+                  title="Upload main product gallery photos"
+                >
+                  {unassignedPrimaryImage ? (
+                    <>
+                      <img
+                        src={unassignedPrimaryImage}
+                        alt={name || 'Main Product Image'}
+                        className="w-full h-full object-cover object-center"
+                      />
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          removeImageFromMainGallery(unassignedPrimaryImage);
+                        }}
+                        className="absolute top-2 right-2 z-10 p-1.5 bg-[#222222]/85 hover:bg-rose-600 text-white transition cursor-pointer"
+                        title="Remove main cover photo"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                      <div className="absolute inset-0 bg-black/30 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center pointer-events-none">
+                        <span className="px-3 py-1.5 bg-white text-[#222222] text-[12px] font-medium">
+                          Upload Main Photos
+                        </span>
+                      </div>
+                    </>
+                  ) : (
+                    <div className="flex flex-col items-center justify-center px-4 text-center">
+                      <div className="w-9 h-9 bg-white border border-[#E5E5E5] text-[#777777] flex items-center justify-center mb-2 group-hover:border-[#222222] group-hover:text-[#222222] transition">
+                        <Upload className="w-4 h-4" />
+                      </div>
+                      <p className="text-[12px] font-medium text-[#222222]">
+                        Upload main gallery photos
+                      </p>
+                      <p className="text-[11px] text-[#777777] mt-0.5">JPG, PNG or WebP</p>
                     </div>
-                  </>
-                ) : (
-                  <div className="flex flex-col items-center justify-center px-4 text-center">
-                    <div className="w-10 h-10 rounded-lg bg-white border border-zinc-200 text-zinc-500 flex items-center justify-center mb-2 group-hover:border-zinc-400 transition">
-                      <Upload className="w-4 h-4" />
-                    </div>
-                    <p className="text-xs font-medium text-zinc-800">Upload product photos</p>
-                    <p className="text-[11px] text-zinc-400 mt-0.5">JPG, PNG or WebP · Click to browse</p>
-                  </div>
-                )}
+                  )}
 
-                {isUploadingImage && (
-                  <div className="absolute inset-0 bg-white/85 flex items-center justify-center z-10">
-                    <span className="text-xs font-medium text-zinc-900">Uploading...</span>
+                  {isUploadingMainImage && (
+                    <div className="absolute inset-0 bg-white/85 flex items-center justify-center z-10">
+                      <span className="text-[12px] font-medium text-[#222222]">Uploading...</span>
+                    </div>
+                  )}
+                </div>
+
+                {/* Main Gallery Thumbnails */}
+                {unassignedGalleryImages.length > 0 && (
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between text-[11px] text-[#777777]">
+                      <span>Click to set main cover</span>
+                      <span>Arrows reorder</span>
+                    </div>
+                    <div className="grid grid-cols-4 gap-2">
+                      {unassignedGalleryImages.map((imgUrl, thumbIdx) => {
+                        const isMain = unassignedPrimaryImage === imgUrl;
+                        return (
+                          <div
+                            key={`main-${imgUrl.slice(-16)}-${thumbIdx}`}
+                            className={`relative group/thumb aspect-square overflow-hidden border cursor-pointer transition ${
+                              isMain
+                                ? 'border-[#222222] ring-1 ring-[#222222]'
+                                : 'border-[#E5E5E5] hover:border-[#222222]/50'
+                            }`}
+                            onClick={() => setMainGalleryCover(imgUrl)}
+                          >
+                            <img
+                              src={imgUrl}
+                              alt={`Main gallery ${thumbIdx + 1}`}
+                              className="w-full h-full object-cover object-center"
+                            />
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                removeImageFromMainGallery(imgUrl);
+                              }}
+                              className="absolute top-0.5 right-0.5 p-0.5 bg-[#222222]/85 text-white hover:bg-rose-600 opacity-0 group-hover/thumb:opacity-100 transition cursor-pointer"
+                              title="Remove from main gallery"
+                            >
+                              <Trash2 className="w-2.5 h-2.5" />
+                            </button>
+                            <div className="absolute top-0.5 left-0.5 flex items-center gap-0.5 opacity-0 group-hover/thumb:opacity-100 transition">
+                              {thumbIdx > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    moveImageInMainGallery(thumbIdx, 'left');
+                                  }}
+                                  className="p-0.5 bg-[#222222]/85 text-white hover:bg-black cursor-pointer"
+                                  title="Move left"
+                                >
+                                  <ChevronLeft className="w-2.5 h-2.5" />
+                                </button>
+                              )}
+                              {thumbIdx < unassignedGalleryImages.length - 1 && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    moveImageInMainGallery(thumbIdx, 'right');
+                                  }}
+                                  className="p-0.5 bg-[#222222]/85 text-white hover:bg-black cursor-pointer"
+                                  title="Move right"
+                                >
+                                  <ChevronRight className="w-2.5 h-2.5" />
+                                </button>
+                              )}
+                            </div>
+                            {isMain && (
+                              <span className="absolute bottom-0 inset-x-0 bg-[#222222]/90 text-white text-[8px] font-semibold text-center py-0.5 leading-none uppercase tracking-wider">
+                                Main
+                              </span>
+                            )}
+                          </div>
+                        );
+                      })}
+
+                      <button
+                        type="button"
+                        onClick={() => mainFileInputRef.current?.click()}
+                        className="aspect-square border border-dashed border-[#E5E5E5] hover:border-[#222222] text-[#777777] hover:text-[#222222] flex items-center justify-center transition cursor-pointer"
+                        title="Add more main gallery photos"
+                      >
+                        <Plus className="w-4 h-4" />
+                      </button>
+                    </div>
                   </div>
                 )}
               </div>
 
-              {/* Clean Thumbnail Grid */}
-              {currentGalleryImages.length > 0 && (
-                <div className="space-y-2 pt-0.5">
-                  <div className="flex items-center justify-between text-[11px] text-zinc-500">
-                    <span className="tabular-nums">
-                      {currentGalleryImages.length}{' '}
-                      {currentGalleryImages.length === 1 ? 'photo' : 'photos'}
-                    </span>
-                    <span className="text-zinc-400">Click thumbnail to set cover</span>
-                  </div>
-                  <div className="grid grid-cols-5 gap-2">
-                    {currentGalleryImages.map((imgUrl, thumbIdx) => {
-                      const isMain = currentPrimaryImage === imgUrl;
-                      return (
-                        <div
-                          key={thumbIdx}
-                          className={`relative group/thumb aspect-square rounded-md overflow-hidden border cursor-pointer transition ${
-                            isMain
-                              ? 'border-zinc-900 ring-1 ring-zinc-900'
-                              : 'border-zinc-200 hover:border-zinc-400'
-                          }`}
-                          onClick={() => setPrimaryImageForActiveColor(imgUrl)}
-                        >
-                          <img
-                            src={imgUrl}
-                            alt={`Thumbnail ${thumbIdx + 1}`}
-                            className="w-full h-full object-cover object-center"
-                          />
+              {/* SUBSECTION 2: COLOUR-WISE PRODUCT PHOTOS */}
+              <div className="pt-6 border-t border-[#E5E5E5] space-y-3.5">
+                <div>
+                  <h3 className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[#222222]">
+                    Colour-Wise Product Photos
+                  </h3>
+                  <p className="text-[11px] text-[#777777] mt-0.5">
+                    Select a colour to upload and manage photos mapped only to that variant.
+                  </p>
+                </div>
+
+                {colors.length > 0 ? (
+                  <>
+                    {/* Colour Variant Selector Buttons */}
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {colors.map((c, i) => {
+                        const isSelected = activeColorIndex === i;
+                        const count = c.galleryImages?.length || 0;
+                        return (
                           <button
+                            key={c.id}
                             type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              removeImageFromActiveColor(imgUrl);
-                            }}
-                            className="absolute top-0.5 right-0.5 p-0.5 rounded bg-zinc-900/80 text-white hover:bg-rose-600 opacity-0 group-hover/thumb:opacity-100 transition cursor-pointer"
-                            title="Delete"
+                            onClick={() => setActiveColorIndex(i)}
+                            className={`h-8 px-2.5 text-[11px] font-medium flex items-center gap-1.5 transition shrink-0 cursor-pointer border ${
+                              isSelected
+                                ? 'bg-[#222222] text-white border-[#222222]'
+                                : 'bg-white text-[#222222] border-[#E5E5E5] hover:border-[#222222]'
+                            }`}
                           >
-                            <Trash2 className="w-2.5 h-2.5" />
+                            <span
+                              className="w-2.5 h-2.5 rounded-full border border-black/15 shrink-0"
+                              style={
+                                isMultiColorName(c.name, c.baseColor)
+                                  ? { background: MULTI_COLOR_GRADIENT }
+                                  : { backgroundColor: c.hex }
+                              }
+                            />
+                            <span className="truncate max-w-[120px]">{c.name}</span>
+                            <span className="text-[10px] opacity-70 tabular-nums">({count})</span>
                           </button>
-                          {isMain && (
-                            <span className="absolute bottom-0 inset-x-0 bg-zinc-900/90 text-white text-[8px] font-semibold text-center py-0.5 leading-none uppercase tracking-wider">
-                              Cover
-                            </span>
+                        );
+                      })}
+                    </div>
+
+                    {activeColor && (
+                      <div className="space-y-3 pt-1">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="text-[#222222] font-medium flex items-center gap-1.5 min-w-0">
+                            <span
+                              className="w-2.5 h-2.5 rounded-full border border-black/15 shrink-0"
+                              style={
+                                isMultiColorName(activeColor.name, activeColor.baseColor)
+                                  ? { background: MULTI_COLOR_GRADIENT }
+                                  : { backgroundColor: activeColor.hex }
+                              }
+                            />
+                            <span className="truncate">{activeColor.name}</span>
+                          </span>
+                          <span className="text-[#777777] tabular-nums shrink-0">
+                            {currentGalleryImages.length}{' '}
+                            {currentGalleryImages.length === 1 ? 'photo' : 'photos'}
+                          </span>
+                        </div>
+
+                        {/* Colour Variant Upload / Cover Preview */}
+                        <div
+                          onClick={() => fileInputRef.current?.click()}
+                          className="relative h-44 w-full bg-[#F7F6F3] border border-dashed border-[#E5E5E5] hover:border-[#222222] overflow-hidden flex items-center justify-center group cursor-pointer transition"
+                          title={`Upload photos for ${activeColor.name}`}
+                        >
+                          {currentPrimaryImage ? (
+                            <>
+                              <img
+                                src={currentPrimaryImage}
+                                alt={`${name || 'Product'} - ${activeColor.name}`}
+                                className="w-full h-full object-cover object-center"
+                              />
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  removeImageFromActiveColor(currentPrimaryImage);
+                                }}
+                                className="absolute top-2 right-2 z-10 p-1.5 bg-[#222222]/85 hover:bg-rose-600 text-white transition cursor-pointer"
+                                title={`Remove cover photo from ${activeColor.name}`}
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                              <div className="absolute inset-0 bg-black/30 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center pointer-events-none">
+                                <span className="px-3 py-1.5 bg-white text-[#222222] text-[12px] font-medium">
+                                  Upload for {activeColor.name}
+                                </span>
+                              </div>
+                            </>
+                          ) : (
+                            <div className="flex flex-col items-center justify-center px-4 text-center">
+                              <div className="w-9 h-9 bg-white border border-[#E5E5E5] text-[#777777] flex items-center justify-center mb-2 group-hover:border-[#222222] group-hover:text-[#222222] transition">
+                                <Upload className="w-4 h-4" />
+                              </div>
+                              <p className="text-[12px] font-medium text-[#222222]">
+                                Upload photos for {activeColor.name}
+                              </p>
+                              <p className="text-[11px] text-[#777777] mt-0.5">
+                                Affects only this colour variant
+                              </p>
+                            </div>
+                          )}
+
+                          {isUploadingImage && (
+                            <div className="absolute inset-0 bg-white/85 flex items-center justify-center z-10">
+                              <span className="text-[12px] font-medium text-[#222222]">
+                                Uploading...
+                              </span>
+                            </div>
                           )}
                         </div>
-                      );
-                    })}
 
-                    <button
-                      type="button"
-                      onClick={() => fileInputRef.current?.click()}
-                      className="aspect-square rounded-md border border-dashed border-zinc-300 hover:border-zinc-500 text-zinc-400 hover:text-zinc-700 flex items-center justify-center transition cursor-pointer"
-                      title="Add more photos"
-                    >
-                      <Plus className="w-4 h-4" />
-                    </button>
+                        {/* Colour Variant Thumbnails */}
+                        {currentGalleryImages.length > 0 && (
+                          <div className="space-y-2">
+                            <div className="flex items-center justify-between text-[11px] text-[#777777]">
+                              <span>Click to set cover</span>
+                              <span>Arrows reorder</span>
+                            </div>
+                            <div className="grid grid-cols-4 gap-2">
+                              {currentGalleryImages.map((imgUrl, thumbIdx) => {
+                                const isMain = currentPrimaryImage === imgUrl;
+                                return (
+                                  <div
+                                    key={`${activeColor.id}-${imgUrl.slice(-16)}-${thumbIdx}`}
+                                    className={`relative group/thumb aspect-square overflow-hidden border cursor-pointer transition ${
+                                      isMain
+                                        ? 'border-[#222222] ring-1 ring-[#222222]'
+                                        : 'border-[#E5E5E5] hover:border-[#222222]/50'
+                                    }`}
+                                    onClick={() => setPrimaryImageForActiveColor(imgUrl)}
+                                  >
+                                    <img
+                                      src={imgUrl}
+                                      alt={`${activeColor.name} ${thumbIdx + 1}`}
+                                      className="w-full h-full object-cover object-center"
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        removeImageFromActiveColor(imgUrl);
+                                      }}
+                                      className="absolute top-0.5 right-0.5 p-0.5 bg-[#222222]/85 text-white hover:bg-rose-600 opacity-0 group-hover/thumb:opacity-100 transition cursor-pointer"
+                                      title={`Remove from ${activeColor.name}`}
+                                    >
+                                      <Trash2 className="w-2.5 h-2.5" />
+                                    </button>
+                                    <div className="absolute top-0.5 left-0.5 flex items-center gap-0.5 opacity-0 group-hover/thumb:opacity-100 transition">
+                                      {thumbIdx > 0 && (
+                                        <button
+                                          type="button"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            moveImageInActiveGallery(thumbIdx, 'left');
+                                          }}
+                                          className="p-0.5 bg-[#222222]/85 text-white hover:bg-black cursor-pointer"
+                                          title="Move left"
+                                        >
+                                          <ChevronLeft className="w-2.5 h-2.5" />
+                                        </button>
+                                      )}
+                                      {thumbIdx < currentGalleryImages.length - 1 && (
+                                        <button
+                                          type="button"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            moveImageInActiveGallery(thumbIdx, 'right');
+                                          }}
+                                          className="p-0.5 bg-[#222222]/85 text-white hover:bg-black cursor-pointer"
+                                          title="Move right"
+                                        >
+                                          <ChevronRight className="w-2.5 h-2.5" />
+                                        </button>
+                                      )}
+                                    </div>
+                                    {isMain && (
+                                      <span className="absolute bottom-0 inset-x-0 bg-[#222222]/90 text-white text-[8px] font-semibold text-center py-0.5 leading-none uppercase tracking-wider">
+                                        Cover
+                                      </span>
+                                    )}
+                                  </div>
+                                );
+                              })}
+
+                              <button
+                                type="button"
+                                onClick={() => fileInputRef.current?.click()}
+                                className="aspect-square border border-dashed border-[#E5E5E5] hover:border-[#222222] text-[#777777] hover:text-[#222222] flex items-center justify-center transition cursor-pointer"
+                                title={`Add more photos for ${activeColor.name}`}
+                              >
+                                <Plus className="w-4 h-4" />
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <div className="p-4 bg-[#F7F6F3] border border-dashed border-[#E5E5E5] text-[12px] text-[#777777]">
+                    Add colour variations in Clothing Variants &amp; SKUs to upload colour-specific photos.
                   </div>
-                </div>
-              )}
+                )}
+
+                <p className="text-[11px] text-[#777777] pt-1">
+                  Product photos stay scoped to this product only and never change homepage or category banners.
+                </p>
+              </div>
             </section>
 
             {/* 2. CATEGORY & CLASSIFICATION CARD */}
@@ -3034,6 +4046,9 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                   className="w-full h-9 px-3 rounded-lg text-xs text-zinc-900 bg-white border border-zinc-200 hover:border-zinc-300 focus:border-zinc-900 focus:ring-1 focus:ring-zinc-900/15 outline-none transition placeholder:text-zinc-400"
                 />
               </div>
+              <p className="text-[11px] text-[#777777]">
+                Featured flags only control product listing placement and never modify homepage or category banners.
+              </p>
             </section>
 
             {/* 4. PRODUCT STATUS / COMPLETION CARD */}
@@ -3075,148 +4090,52 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
               </div>
             </section>
 
-            {/* 5. COLLAPSIBLE ACCORDIONS (Shipping, SEO, Advanced) */}
+            {/* 5. COLLAPSIBLE ACCORDIONS (SEO & Search, Advanced Details) */}
             <div className="space-y-3">
-              {/* Shipping & Returns */}
-              <div className="bg-white rounded-xl border border-zinc-200 overflow-hidden">
-                <button
-                  type="button"
-                  onClick={() => setIsShippingOpen(!isShippingOpen)}
-                  className="w-full px-4 py-3 flex items-center justify-between text-left text-xs font-semibold text-zinc-900 hover:bg-zinc-50 transition cursor-pointer"
-                >
-                  <span className="flex items-center gap-2">
-                    <Truck className="w-3.5 h-3.5 text-zinc-500" />
-                    <span>Shipping &amp; Returns</span>
-                  </span>
-                  {isShippingOpen ? (
-                    <ChevronUp className="w-4 h-4 text-zinc-400" />
-                  ) : (
-                    <ChevronDown className="w-4 h-4 text-zinc-400" />
-                  )}
-                </button>
-                {isShippingOpen && (
-                  <div className="p-4 pt-3 space-y-3 border-t border-zinc-100 text-xs">
-                    <div className="space-y-1.5">
-                      <label className="font-medium text-zinc-700 block">Dispatch Time</label>
-                      <div className="relative">
-                        <select
-                          value={
-                            [
-                              'Shipping within 24–48 Hours',
-                              'Dispatched within 24–48 Hours',
-                              'Same Day / 24 Hours Express Dispatch',
-                              'Shipping within 2–3 Working Days',
-                              'Made to Order (Shipping in 4–5 Days)',
-                            ].includes(dispatchTime)
-                              ? dispatchTime
-                              : '__custom__'
-                          }
-                          onChange={(e) => {
-                            if (e.target.value !== '__custom__') {
-                              setDispatchTime(e.target.value);
-                              setIsDirty(true);
-                            }
-                          }}
-                          className="w-full h-9 pl-3 pr-8 rounded-lg bg-zinc-50 border border-zinc-200 text-zinc-800 outline-none focus:bg-white focus:border-zinc-900 appearance-none cursor-pointer transition"
-                        >
-                          <option value="Shipping within 24–48 Hours">Shipping within 24–48 Hours</option>
-                          <option value="Dispatched within 24–48 Hours">Dispatched within 24–48 Hours</option>
-                          <option value="Same Day / 24 Hours Express Dispatch">Same Day / 24 Hours Express Dispatch</option>
-                          <option value="Shipping within 2–3 Working Days">Shipping within 2–3 Working Days</option>
-                          <option value="Made to Order (Shipping in 4–5 Days)">Made to Order (Shipping in 4–5 Days)</option>
-                          <option value="__custom__">Custom Dispatch Time (Edit below)</option>
-                        </select>
-                        <ChevronDown className="absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-400 pointer-events-none" />
-                      </div>
-                      <input
-                        type="text"
-                        placeholder="e.g. Shipping within 24–48 Hours"
-                        value={dispatchTime}
-                        onChange={(e) => {
-                          setDispatchTime(e.target.value);
-                          setIsDirty(true);
-                        }}
-                        className="w-full h-9 px-3 rounded-lg bg-white border border-zinc-200 text-zinc-900 outline-none focus:border-zinc-900 transition"
-                      />
-                    </div>
-                    <div className="space-y-1.5">
-                      <label className="font-medium text-zinc-700 block">Return Policy</label>
-                      <div className="relative">
-                        <select
-                          value={
-                            [
-                              '7-Day Easy Exchange Available',
-                              '7-Day Easy Exchange & Return Available',
-                              '5-Day Size Exchange Available',
-                              'No Return / Exchange on Sale Items',
-                            ].includes(returnWindow)
-                              ? returnWindow
-                              : '__custom__'
-                          }
-                          onChange={(e) => {
-                            if (e.target.value !== '__custom__') {
-                              setReturnWindow(e.target.value);
-                              setIsDirty(true);
-                            }
-                          }}
-                          className="w-full h-9 pl-3 pr-8 rounded-lg bg-zinc-50 border border-zinc-200 text-zinc-800 outline-none focus:bg-white focus:border-zinc-900 appearance-none cursor-pointer transition"
-                        >
-                          <option value="7-Day Easy Exchange Available">7-Day Easy Exchange Available</option>
-                          <option value="7-Day Easy Exchange & Return Available">7-Day Easy Exchange &amp; Return Available</option>
-                          <option value="5-Day Size Exchange Available">5-Day Size Exchange Available</option>
-                          <option value="No Return / Exchange on Sale Items">No Return / Exchange on Sale Items</option>
-                          <option value="__custom__">Custom Return Policy (Edit below)</option>
-                        </select>
-                        <ChevronDown className="absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-zinc-400 pointer-events-none" />
-                      </div>
-                      <input
-                        type="text"
-                        placeholder="e.g. 7-Day Easy Exchange Available"
-                        value={returnWindow}
-                        onChange={(e) => {
-                          setReturnWindow(e.target.value);
-                          setIsDirty(true);
-                        }}
-                        className="w-full h-9 px-3 rounded-lg bg-white border border-zinc-200 text-zinc-900 outline-none focus:border-zinc-900 transition"
-                      />
-                    </div>
-                    <label className="flex items-center gap-2 text-zinc-700 cursor-pointer pt-1">
-                      <input
-                        type="checkbox"
-                        checked={isCodAvailable}
-                        onChange={(e) => {
-                          setIsCodAvailable(e.target.checked);
-                          setIsDirty(true);
-                        }}
-                        className="w-3.5 h-3.5 rounded border-zinc-300 accent-zinc-900 cursor-pointer"
-                      />
-                      <span>Cash on Delivery (COD) Available</span>
-                    </label>
-                  </div>
-                )}
-              </div>
-
-              {/* SEO & Search (Collapsed by default) */}
-              <div className="bg-white rounded-xl border border-zinc-200 overflow-hidden">
+              {/* SEO & Search Redesign (Google-style Preview + Live Character Counters) */}
+              <div className="bg-white border border-[#E5E5E5] overflow-hidden">
                 <button
                   type="button"
                   onClick={() => setIsSeoOpen(!isSeoOpen)}
-                  className="w-full px-4 py-3 flex items-center justify-between text-left text-xs font-semibold text-zinc-900 hover:bg-zinc-50 transition cursor-pointer"
+                  className="w-full px-5 py-3.5 flex items-center justify-between text-left text-[12px] font-semibold text-[#222222] hover:bg-[#F7F6F3] transition cursor-pointer"
                 >
                   <span className="flex items-center gap-2">
-                    <Link className="w-3.5 h-3.5 text-zinc-500" />
+                    <Globe className="w-3.5 h-3.5 text-[#777777]" />
                     <span>SEO &amp; Search</span>
                   </span>
                   {isSeoOpen ? (
-                    <ChevronUp className="w-4 h-4 text-zinc-400" />
+                    <ChevronUp className="w-4 h-4 text-[#777777]" />
                   ) : (
-                    <ChevronDown className="w-4 h-4 text-zinc-400" />
+                    <ChevronDown className="w-4 h-4 text-[#777777]" />
                   )}
                 </button>
                 {isSeoOpen && (
-                  <div className="p-4 pt-3 space-y-3 border-t border-zinc-100 text-xs">
+                  <div className="p-5 pt-4 space-y-4 border-t border-[#E5E5E5] text-[12px]">
+                    {/* Google Search Engine Preview */}
+                    <div className="p-3.5 bg-[#F7F6F3] border border-[#E5E5E5] space-y-1">
+                      <p className="text-[10px] font-semibold uppercase tracking-[0.08em] text-[#777777] mb-1.5">
+                        Search Result Preview
+                      </p>
+                      <p className="text-[11px] text-[#777777] truncate">
+                        https://redmode.in/product/{urlSlug.trim() || 'product-slug'}
+                      </p>
+                      <p className="text-[14px] font-medium text-[#1a0dab] leading-snug line-clamp-1">
+                        {seoTitle.trim() || name.trim() || 'Product Title — RedMode'}
+                      </p>
+                      <p className="text-[12px] text-[#4d5156] leading-relaxed line-clamp-2">
+                        {metaDescription.trim() ||
+                          description.trim().slice(0, 160) ||
+                          'Add a concise meta description to control how this product appears on Google.'}
+                      </p>
+                    </div>
+
                     <div className="space-y-1.5">
-                      <label className="font-medium text-zinc-700 block">SEO Title</label>
+                      <div className="flex items-center justify-between">
+                        <label className="font-medium text-[#222222]">Meta Title</label>
+                        <span className="text-[11px] text-[#777777] tabular-nums">
+                          {seoTitle.length} / 60
+                        </span>
+                      </div>
                       <input
                         type="text"
                         placeholder={name || 'Product Title'}
@@ -3225,32 +4144,41 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                           setSeoTitle(e.target.value);
                           setIsDirty(true);
                         }}
-                        className="w-full h-9 px-3 rounded-lg bg-white border border-zinc-200 focus:border-zinc-900 text-zinc-900 outline-none transition"
+                        className="w-full h-9 px-3 bg-white border border-[#E5E5E5] focus:border-[#222222] text-[#222222] outline-none transition"
                       />
                     </div>
+
                     <div className="space-y-1.5">
-                      <label className="font-medium text-zinc-700 block">URL Slug</label>
+                      <label className="font-medium text-[#222222] block">URL Slug</label>
                       <input
                         type="text"
                         value={urlSlug}
                         onChange={(e) => {
                           setUrlSlug(e.target.value);
+                          setIsSlugManuallyEdited(true);
                           setIsDirty(true);
                         }}
-                        className="w-full h-9 px-3 rounded-lg bg-zinc-50 border border-zinc-200 focus:bg-white focus:border-zinc-900 text-zinc-900 outline-none font-mono transition"
+                        placeholder="product-url-slug"
+                        className="w-full h-9 px-3 bg-[#F7F6F3]/70 border border-[#E5E5E5] focus:bg-white focus:border-[#222222] text-[#222222] outline-none font-mono text-[12px] transition"
                       />
                     </div>
+
                     <div className="space-y-1.5">
-                      <label className="font-medium text-zinc-700 block">Meta Description</label>
+                      <div className="flex items-center justify-between">
+                        <label className="font-medium text-[#222222]">Meta Description</label>
+                        <span className="text-[11px] text-[#777777] tabular-nums">
+                          {metaDescription.length} / 160
+                        </span>
+                      </div>
                       <textarea
-                        rows={2}
+                        rows={3}
                         value={metaDescription}
                         onChange={(e) => {
                           setMetaDescription(e.target.value);
                           setIsDirty(true);
                         }}
                         placeholder="Brief summary for search engines..."
-                        className="w-full px-3 py-2 rounded-lg bg-white border border-zinc-200 focus:border-zinc-900 text-zinc-900 outline-none resize-none transition"
+                        className="w-full px-3 py-2 bg-white border border-[#E5E5E5] focus:border-[#222222] text-[#222222] outline-none resize-y transition"
                       />
                     </div>
                   </div>
@@ -3591,7 +4519,7 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
         onSave={handleSaveColor}
         initialColor={editingColor}
         existingColors={colors}
-        sampleImageFallback={activeColor?.primaryImage || ''}
+        sampleImageFallback=""
       />
 
       {/* ========================================================= */}

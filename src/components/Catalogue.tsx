@@ -427,45 +427,10 @@ export const Catalogue: React.FC = () => {
     { value: 'high-low', label: 'Price: High to Low' },
   ];
 
-  // Helper to dynamically get image for subcategory from custom category data or real inventory photos (no Unsplash defaults)
-  const getSubcategoryImage = (subSlug: string, subName: string, customImage?: string): string => {
-    if (customImage && customImage.trim()) {
-      return customImage.trim();
-    }
-    const cleanSub = subSlug.toLowerCase().replace(/\s+/g, '-');
-    const cleanName = subName.toLowerCase();
-    const isReal = (url?: string) =>
-      Boolean(url && typeof url === 'string' && !url.includes('images.unsplash.com') && !url.startsWith('/uploads/'));
-
-    const matchProduct = (predicate: (p: any) => boolean) => {
-      const found = products.find((p) => {
-        if (p.published === false) return false;
-        const hasRealImg = isReal(p.mainImage) || (Array.isArray(p.images) && p.images.some(isReal));
-        return hasRealImg && predicate(p);
-      });
-      if (!found) return '';
-      if (isReal(found.mainImage)) return found.mainImage;
-      return (found.images || []).find(isReal) || '';
-    };
-
-    // 1. Direct & stem match against real products in inventory (e.g. Embroidery Kurti -> Embroidered)
-    const direct = matchProduct((p) => {
-      const pSub = (p.subcategory || '').toLowerCase().replace(/\s+/g, '-');
-      const pCat = (p.category || '').toLowerCase().replace(/\s+/g, '-');
-      const pName = (p.name || '').toLowerCase();
-      if (pSub === cleanSub || pSub.includes(cleanSub) || (pSub && cleanSub.includes(pSub)) || pName.includes(cleanName) || pCat === cleanSub) {
-        return true;
-      }
-      if (cleanSub.includes('print')) return pSub.includes('print') || pName.includes('print');
-      if (cleanSub.includes('embroider')) return pSub.includes('embroider') || pName.includes('embroider') || pSub.includes('zari') || pSub.includes('chikankari');
-      if (cleanSub.includes('solid') || cleanSub.includes('simple')) return pSub.includes('solid') || pName.includes('solid');
-      if (cleanSub.includes('straight')) return pSub.includes('straight') || pSub.includes('cigarette') || pSub.includes('tailored') || pName.includes('straight');
-      if (cleanSub.includes('regular') || cleanSub.includes('palazzo')) return pSub.includes('regular') || pSub.includes('palazzo') || pName.includes('palazzo') || pName.includes('wide leg');
-      return false;
-    });
-    if (direct) return direct;
-
-    return '';
+  // Category/subcategory banners are strictly isolated from product galleries.
+  // Only render an image explicitly assigned to the subcategory via banner/category management.
+  const getSubcategoryImage = (_subSlug: string, _subName: string, customImage?: string): string => {
+    return (customImage || '').trim();
   };
 
   return (
