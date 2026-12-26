@@ -1,5 +1,6 @@
 import React, { useState, useMemo, useRef, useEffect } from 'react';
 import { useStore } from '../../context/StoreContext';
+import { generateStructuredVariantSku } from '../../utils/skuGenerator';
 import { Product, ColorVariant } from '../../types';
 import { getCacheBustedUrl } from '../../utils/cacheBuster';
 import {
@@ -665,8 +666,17 @@ export const InventoryView: React.FC<InventoryViewProps> = ({ onEditProduct }) =
     if (!target) return;
 
     const cleanSize = addSkuSize.trim().toUpperCase();
-    const meta = normalizeSize(cleanSize);
-    const autoSku = addSkuCustomCode.trim() || `${target.sku || 'RM-PRD'}-${meta.sizeNumber}`;
+    const targetColor = target.colorOptions?.[addSkuColorIndex];
+    const autoSku =
+      addSkuCustomCode.trim().toUpperCase() ||
+      generateStructuredVariantSku({
+        category: target.category,
+        design: target.typeStyle || target.kurtiType,
+        subcategory: target.subcategory,
+        colorName: targetColor?.name || target.color,
+        colorCode: (targetColor as any)?.code,
+        size: cleanSize,
+      }).sku;
     const validListing = Math.max(1, addSkuListingPrice);
     const validSale = Math.max(1, addSkuSalePrice);
     const validStock = Math.max(0, addSkuStock);

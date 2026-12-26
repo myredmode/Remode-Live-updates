@@ -31,6 +31,7 @@ import {
 } from 'lucide-react';
 import { StoreSettings, AdminProfileSettings, AdminNotificationSettings, AdminUiPreferences, ManufacturerDetails } from '../../types';
 import { getGlobalManufacturerDefaults } from '../../utils/productInfo';
+import { SkuCodeManager } from './SkuCodeManager';
 import { useStore } from '../../context/StoreContext';
 
 interface AdminSettingsViewProps {
@@ -40,7 +41,7 @@ interface AdminSettingsViewProps {
   initialSection?: string;
 }
 
-type SettingsSection = 'store' | 'product-defaults' | 'security' | 'notifications';
+type SettingsSection = 'store' | 'product-defaults' | 'sku-codes' | 'security' | 'notifications';
 
 export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
   settings,
@@ -52,6 +53,7 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
   // Current active sub-section tab - default to store & profile combined
   const [activeSection, setActiveSection] = useState<SettingsSection>(() => {
     if (initialSection === 'product-defaults') return 'product-defaults';
+    if (initialSection === 'sku-codes') return 'sku-codes';
     if (initialSection === 'security') return 'security';
     if (initialSection === 'notifications') return 'notifications';
     return 'store';
@@ -62,7 +64,8 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
       initialSection === 'security' ||
       initialSection === 'notifications' ||
       initialSection === 'store' ||
-      initialSection === 'product-defaults'
+      initialSection === 'product-defaults' ||
+      initialSection === 'sku-codes'
     ) {
       setActiveSection(initialSection as SettingsSection);
     }
@@ -752,6 +755,19 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
 
         <button
           type="button"
+          onClick={() => setActiveSection('sku-codes')}
+          className={`flex items-center gap-2 px-4 py-2.5 rounded-lg text-xs font-semibold whitespace-nowrap transition cursor-pointer border-b-2 -mb-px ${
+            activeSection === 'sku-codes'
+              ? 'border-slate-900 text-slate-900 bg-slate-50 font-bold'
+              : 'border-transparent text-slate-500 hover:text-slate-900 hover:bg-slate-50/60'
+          }`}
+        >
+          <Sliders className="w-3.5 h-3.5" />
+          <span>SKU Codes</span>
+        </button>
+
+        <button
+          type="button"
           onClick={() => setActiveSection('security')}
           className={`flex items-center gap-2 px-4 py-2.5 rounded-lg text-xs font-semibold whitespace-nowrap transition cursor-pointer border-b-2 -mb-px ${
             activeSection === 'security'
@@ -1355,6 +1371,17 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
           </div>
         </form>
         </div>
+      )}
+
+      {/* ========================================================= */}
+      {/* SECTION: SKU CODE MANAGEMENT                              */}
+      {/* ========================================================= */}
+      {activeSection === 'sku-codes' && (
+        <SkuCodeManager
+          settings={settings}
+          updateSettings={updateSettings}
+          onStatus={(msg, type) => showStatus(msg, type)}
+        />
       )}
 
       {/* ========================================================= */}

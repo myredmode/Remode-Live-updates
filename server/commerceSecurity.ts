@@ -2,6 +2,7 @@ import dns from 'node:dns/promises';
 import net from 'node:net';
 import crypto from 'node:crypto';
 import { calculateOrderParcel } from '../src/utils/packaging.ts';
+import { resolveOrderItemSku, resolveProductDesignLabel } from '../src/utils/skuGenerator.ts';
 
 function ipv4ToInt(ip: string): number | null {
   const parts = ip.split('.').map((p) => Number(p));
@@ -431,6 +432,9 @@ export function computeServerOrderPricing(input: ServerPricingInput): ServerPric
       }
     }
 
+    const resolvedSku = resolveOrderItemSku(catalogProd, sizeKey, color);
+    const resolvedDesign = resolveProductDesignLabel(catalogProd);
+
     subtotal += authoritativePrice * qty;
     normalizedItems.push({
       productId: catalogProd.id,
@@ -438,6 +442,8 @@ export function computeServerOrderPricing(input: ServerPricingInput): ServerPric
       image: resolvedImage,
       size: sizeKey,
       color,
+      ...(resolvedSku ? { sku: resolvedSku } : {}),
+      ...(resolvedDesign ? { design: resolvedDesign } : {}),
       quantity: qty,
       price: authoritativePrice,
     });

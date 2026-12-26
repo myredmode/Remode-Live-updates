@@ -143,7 +143,7 @@ export const HomeView: React.FC = () => {
             key={`mobile-${cat.id}`}
             id={`home-category-banner-${cat.slug}`}
             onClick={() => handleCategoryClick(cat)}
-            className="relative w-full aspect-[3/4] overflow-hidden bg-zinc-950 cursor-pointer select-none group border-b border-zinc-900/10 active:scale-[0.992] transition-transform duration-150"
+            className="relative w-full h-[76svh] min-h-[540px] max-h-[820px] overflow-hidden bg-zinc-950 cursor-pointer select-none group border-b border-zinc-900/10 active:scale-[0.992] transition-transform duration-150"
             role="button"
             tabIndex={0}
             aria-label={`Explore ${cat.name} Collection`}
@@ -152,7 +152,7 @@ export const HomeView: React.FC = () => {
               <img
                 src={getCacheBustedUrl(displayImg, cat.updatedAt || cat.order)}
                 alt={cat.name}
-                className="w-full h-full object-cover object-top transition-transform duration-1000 ease-out group-hover:scale-105"
+                className="w-full h-full object-cover object-[50%_24%] scale-[1.18] origin-[50%_25%] transition-transform duration-1000 ease-out group-hover:scale-[1.22]"
                 loading={idx === 0 ? 'eager' : 'lazy'}
               />
             ) : (

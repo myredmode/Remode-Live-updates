@@ -9,7 +9,7 @@ interface OrderPrintModalProps {
   orders?: Order[];
   isOpen: boolean;
   onClose: () => void;
-  initialTab?: 'invoice' | 'label' | 'both';
+  initialTab?: 'invoice' | 'packing' | 'label' | 'both';
   onLabelDownloaded?: (orderId: string, transitionedToRtd?: boolean) => void;
 }
 
@@ -66,7 +66,7 @@ export const OrderPrintModal: React.FC<OrderPrintModalProps> = ({
   onLabelDownloaded,
 }) => {
   const { downloadShippingLabelForOrder } = useStore();
-  const [activeTab, setActiveTab] = useState<'invoice' | 'label' | 'both'>(initialTab);
+  const [activeTab, setActiveTab] = useState<'invoice' | 'packing' | 'label' | 'both'>(initialTab);
   const [downloadedSuccess, setDownloadedSuccess] = useState(false);
   const [isDownloading, setIsDownloading] = useState(false);
   const [downloadFeedback, setDownloadFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
@@ -308,9 +308,13 @@ export const OrderPrintModal: React.FC<OrderPrintModalProps> = ({
                         <td className="py-2.5 px-3 text-center text-slate-500 font-mono">{idx + 1}</td>
                         <td className="py-2.5 px-3">
                           <p className="font-bold text-slate-900">{it.name}</p>
-                          {it.color && (
-                            <p className="text-[10px] text-slate-500">Color: {it.color}</p>
-                          )}
+                          <div className="flex flex-wrap gap-x-2 text-[10px] text-slate-500">
+                            {it.design && <span>Design: {it.design}</span>}
+                            {it.color && <span>Colour: {it.color}</span>}
+                            {it.sku ? (
+                              <span className="font-mono font-semibold text-slate-700">SKU: {it.sku}</span>
+                            ) : null}
+                          </div>
                         </td>
                         <td className="py-2.5 px-2 text-center font-mono text-[10px] text-slate-500">610910</td>
                         <td className="py-2.5 px-2 text-center font-bold">{it.size || 'M'}</td>
@@ -416,6 +420,137 @@ export const OrderPrintModal: React.FC<OrderPrintModalProps> = ({
         )}
 
         {/* ============================================================ */}
+        {/* DOCUMENT 1B: WAREHOUSE PACKING LABEL (EMPLOYEE-FRIENDLY)     */}
+        {/* ============================================================ */}
+        {(activeTab === 'packing' || activeTab === 'both') && (
+          <div
+            id={`printable-packing-label-${orderIndex}`}
+            className="bg-white max-w-md mx-auto p-5 rounded-xl border-2 border-slate-900 shadow-sm print:border-2 print:border-black print:shadow-none text-slate-900 font-sans text-xs leading-snug"
+          >
+            {/* Header */}
+            <div className="flex items-start justify-between border-b-2 border-slate-900 pb-2.5 mb-3">
+              <div>
+                <div className="font-black text-xl tracking-tight text-slate-900">
+                  <span className="text-[#E52229]">RED</span>MODE
+                </div>
+                <p className="text-[9px] font-bold uppercase tracking-widest text-slate-500">
+                  Warehouse Packing Label
+                </p>
+              </div>
+              <div className="text-right font-mono">
+                <div className="text-xs font-black text-slate-900">Order: {orderNo}</div>
+                <div className="text-[10px] text-slate-600">{orderDate}</div>
+                <div className="text-[10px] font-bold text-slate-900 mt-0.5">
+                  Total Qty: {totalQty} {totalQty === 1 ? 'pc' : 'pcs'}
+                </div>
+              </div>
+            </div>
+
+            {/* Per-Item Pick & Pack Blocks */}
+            <div className="space-y-3">
+              {items.map((it, idx) => {
+                const itemSku = it.sku ? String(it.sku).trim() : '';
+                const itemQty = Math.max(1, Number(it.quantity || 1));
+                const skuBarcodeDataUrl = itemSku
+                  ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(
+                      generateCode128Svg(itemSku, { height: 42, moduleWidth: 2, quietZoneModules: 10 })
+                    )}`
+                  : '';
+
+                return (
+                  <div
+                    key={idx}
+                    className="border-2 border-slate-900 rounded-lg p-3 bg-white space-y-2.5"
+                  >
+                    <div className="flex items-start gap-3">
+                      {it.image && (
+                        <img
+                          src={it.image}
+                          alt={it.name}
+                          className="w-16 h-20 object-cover rounded border border-slate-300 shrink-0"
+                        />
+                      )}
+                      <div className="min-w-0 flex-1 space-y-1 text-[11px]">
+                        {items.length > 1 && (
+                          <div className="text-[9px] font-black uppercase tracking-wider text-slate-500">
+                            Item {idx + 1} of {items.length}
+                          </div>
+                        )}
+                        <div>
+                          <span className="font-bold text-slate-500">Product Name: </span>
+                          <span className="font-extrabold text-slate-900">{it.name}</span>
+                        </div>
+                        {it.design && (
+                          <div>
+                            <span className="font-bold text-slate-500">Design: </span>
+                            <span className="font-bold text-slate-900">{it.design}</span>
+                          </div>
+                        )}
+                        <div>
+                          <span className="font-bold text-slate-500">Colour: </span>
+                          <span className="font-bold text-slate-900">{it.color || '—'}</span>
+                        </div>
+                        <div className="flex items-center justify-between gap-2 pt-0.5">
+                          <div>
+                            <span className="font-bold text-slate-500">Size: </span>
+                            <span className="inline-block px-2 py-0.5 bg-slate-900 text-white font-black text-xs rounded">
+                              {it.size || '—'}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="font-bold text-slate-500">Qty: </span>
+                            <span
+                              className={`inline-block px-2 py-0.5 font-black text-xs rounded ${
+                                itemQty > 1
+                                  ? 'bg-amber-200 text-amber-950 border border-amber-500'
+                                  : 'bg-slate-100 text-slate-900 border border-slate-300'
+                              }`}
+                            >
+                              {itemQty}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Prominent Readable SKU + Scannable Code-128 Barcode */}
+                    <div className="pt-2 border-t border-dashed border-slate-400 text-center">
+                      <div className="text-[9px] font-bold uppercase tracking-widest text-slate-500">
+                        SKU
+                      </div>
+                      {itemSku ? (
+                        <>
+                          <div className="font-mono text-base font-black tracking-wider text-slate-950 mt-0.5 select-all">
+                            {itemSku}
+                          </div>
+                          {skuBarcodeDataUrl && (
+                            <img
+                              src={skuBarcodeDataUrl}
+                              alt={`SKU Barcode ${itemSku}`}
+                              className="h-11 w-full max-w-[260px] mx-auto object-contain mt-1.5"
+                            />
+                          )}
+                        </>
+                      ) : (
+                        <div className="font-mono text-xs font-bold text-slate-500 mt-1">
+                          Not recorded (Historical order)
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Customer Reference Footer */}
+            <div className="mt-3 pt-2 border-t border-slate-300 flex items-center justify-between text-[10px] text-slate-600">
+              <span className="truncate font-semibold">Ship to: {customerName}</span>
+              <span className="font-mono font-bold shrink-0 ml-2">PIN: {pincode}</span>
+            </div>
+          </div>
+        )}
+
+        {/* ============================================================ */}
         {/* DOCUMENT 2: SHIPPING LABEL (4x6 / THERMAL / A6 FORMAT)       */}
         {/* ============================================================ */}
         {(activeTab === 'label' || activeTab === 'both') && (
@@ -514,14 +649,26 @@ export const OrderPrintModal: React.FC<OrderPrintModalProps> = ({
               </div>
             </div>
 
-            {/* Order Summary Line */}
-            <div className="p-2 border border-slate-200 rounded-lg text-[10px] text-slate-600 space-y-1 bg-white">
+            {/* Order Summary & SKU Pick List */}
+            <div className="p-2 border border-slate-200 rounded-lg text-[10px] text-slate-600 space-y-1.5 bg-white">
               <div className="flex justify-between font-bold text-slate-800">
                 <span>Order: {orderNo}</span>
                 <span>Total Qty: {totalQty} items</span>
               </div>
-              <div className="text-[10px] text-slate-500 truncate">
-                Items: {items.map((it) => `${it.name} (${it.size}) x${it.quantity || 1}`).join(', ')}
+              <div className="space-y-1">
+                {items.map((it, idx) => (
+                  <div key={idx} className="p-1.5 border border-slate-200 rounded bg-slate-50/70">
+                    <div className="font-bold text-slate-900 leading-tight">{it.name}</div>
+                    <div className="text-[9.5px] text-slate-700">
+                      {it.design ? `Design: ${it.design} • ` : ''}
+                      {it.color ? `Colour: ${it.color} • ` : ''}
+                      Size: <strong>{it.size || '—'}</strong> • Qty: <strong>{it.quantity || 1}</strong>
+                    </div>
+                    <div className="font-mono font-black text-[10.5px] text-slate-950 mt-0.5">
+                      SKU: {it.sku ? it.sku : 'Not recorded'}
+                    </div>
+                  </div>
+                ))}
               </div>
               <div className="flex justify-between text-[9px] text-slate-400 pt-0.5">
                 <span>Weight: 0.45 Kg (Volumetric)</span>
@@ -594,6 +741,16 @@ export const OrderPrintModal: React.FC<OrderPrintModalProps> = ({
             </button>
             <button
               type="button"
+              onClick={() => setActiveTab('packing')}
+              className={`px-3 py-1.5 rounded-lg transition flex items-center gap-1.5 cursor-pointer ${
+                activeTab === 'packing' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              <Tag className="w-3.5 h-3.5" />
+              <span>Packing Label</span>
+            </button>
+            <button
+              type="button"
               onClick={() => setActiveTab('label')}
               className={`px-3 py-1.5 rounded-lg transition flex items-center gap-1.5 cursor-pointer ${
                 activeTab === 'label' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-300 hover:text-white'
@@ -609,7 +766,7 @@ export const OrderPrintModal: React.FC<OrderPrintModalProps> = ({
                 activeTab === 'both' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-300 hover:text-white'
               }`}
             >
-              <span>Both (A4 Sheet)</span>
+              <span>All (A4 Sheet)</span>
             </button>
           </div>
 
@@ -731,7 +888,16 @@ export const OrderPrintModal: React.FC<OrderPrintModalProps> = ({
               className="px-4 py-1.5 bg-[#E52229] hover:bg-red-700 text-white rounded-lg font-bold flex items-center gap-1.5 cursor-pointer shadow-xs"
             >
               <Printer className="w-3.5 h-3.5" />
-              <span>Print {activeTab === 'label' ? 'Preview' : activeTab === 'invoice' ? 'Invoice' : 'Documents'}</span>
+              <span>
+                Print{' '}
+                {activeTab === 'packing'
+                  ? 'Packing Label'
+                  : activeTab === 'label'
+                  ? 'Preview'
+                  : activeTab === 'invoice'
+                  ? 'Invoice'
+                  : 'All Documents'}
+              </span>
             </button>
           </div>
         </div>

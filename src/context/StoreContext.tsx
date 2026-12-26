@@ -2,6 +2,7 @@ import React, { createContext, useContext, useState, useEffect, useRef, useCallb
 import { useIpGeolocation } from '../hooks/useIpGeolocation';
 import { deleteSavedUploadedImage } from '../utils/userUploadedImages';
 import { getOrderAwbNumber, hasRealDelhiveryAwb } from '../utils/barcode128';
+import { resolveOrderItemSku, resolveProductDesignLabel } from '../utils/skuGenerator';
 import {
   getAdminSessionToken,
   setAdminSessionToken,
@@ -2682,7 +2683,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     const targetPrice = targetVariant?.price ?? product.price;
     const targetMrp = targetVariant?.mrp ?? product.mrp;
-    const targetSku = targetVariant?.sku ?? product.sku;
+    const targetSku = resolveOrderItemSku(product, targetSize, targetColor) || targetVariant?.sku || product.sku;
 
     // Check size stock for this color variant if specified, otherwise fall back to product stock
     const availableStock =
@@ -2936,15 +2937,24 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     const orderNumber = `#${Math.floor(10000 + Math.random() * 90000)}`;
 
-    const orderItems: OrderItem[] = cart.map((item) => ({
-      productId: item.productId,
-      name: item.product.name,
-      image: item.selectedColorImage || item.product.mainImage,
-      size: item.selectedSize,
-      color: item.selectedColor,
-      quantity: item.quantity,
-      price: item.product.price,
-    }));
+    const orderItems: OrderItem[] = cart.map((item) => {
+      const liveProd = products.find((p) => p.id === item.productId) || item.product;
+      const resolvedSku =
+        item.variantSku ||
+        resolveOrderItemSku(liveProd, item.selectedSize, item.selectedColor);
+      const resolvedDesign = resolveProductDesignLabel(liveProd);
+      return {
+        productId: item.productId,
+        name: item.product.name,
+        image: item.selectedColorImage || item.product.mainImage,
+        size: item.selectedSize,
+        color: item.selectedColor,
+        ...(resolvedSku ? { sku: resolvedSku } : {}),
+        ...(resolvedDesign ? { design: resolvedDesign } : {}),
+        quantity: item.quantity,
+        price: item.product.price,
+      };
+    });
 
     const parcel = calculateOrderParcel(orderItems, products);
     const isInternationalOrder = Boolean(customer.country && customer.country.toLowerCase() !== 'india');

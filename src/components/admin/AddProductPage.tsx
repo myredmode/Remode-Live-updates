@@ -69,6 +69,12 @@ import {
 } from '../../utils/productInfo';
 import { ShippingPolicyContent } from '../ShippingPolicy';
 import { ReturnsExchangeContent } from '../ReturnsExchange';
+import {
+  buildParentSku,
+  generateStructuredVariantSku,
+  resolveColorSkuCode,
+  collectProductVariantSkus,
+} from '../../utils/skuGenerator';
 
 interface AddProductPageProps {
   initialProduct?: Product | null;
@@ -179,26 +185,12 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
   const [collapsedColors, setCollapsedColors] = useState<Record<string, boolean>>({});
   const manuallyEditedVariantSkusRef = useRef<Set<string>>(new Set());
 
-  // Set of SKUs already used by OTHER products in the catalog so auto-SKUs never collide
+  // Set of variant SKUs already used by OTHER products in the catalog so duplicates are caught immediately
   const existingCatalogSkus = useMemo(() => {
     const used = new Set<string>();
     (existingProducts || []).forEach((p) => {
       if (!p || (initialProduct && p.id === initialProduct.id)) return;
-      if (p.sku) used.add(String(p.sku).trim().toUpperCase());
-      if (p.skuBySize && typeof p.skuBySize === 'object') {
-        Object.values(p.skuBySize).forEach((s) => {
-          if (s) used.add(String(s).trim().toUpperCase());
-        });
-      }
-      if (Array.isArray(p.colorOptions)) {
-        p.colorOptions.forEach((c: any) => {
-          if (c?.skuBySize && typeof c.skuBySize === 'object') {
-            Object.values(c.skuBySize).forEach((s: any) => {
-              if (s) used.add(String(s).trim().toUpperCase());
-            });
-          }
-        });
-      }
+      collectProductVariantSkus(p).forEach((s) => used.add(s));
     });
     return used;
   }, [existingProducts, initialProduct]);
@@ -452,43 +444,70 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
     setTimeout(() => setToastMessage(null), 3000);
   };
 
-  // Helper for generating readable structured Parent SKU & Variant SKU
+  // Helper for generating controlled CATEGORY-DESIGN Parent SKU & CATEGORY-DESIGN-COLOUR-SIZE Variant SKU
+  const skuMappings = settings?.skuCodeMappings;
+
+  const currentSkuMeta = useMemo(
+    () =>
+      buildParentSku({
+        category,
+        design: typeStyle || kurtiType,
+        subcategory,
+        mappings: skuMappings,
+      }),
+    [category, typeStyle, kurtiType, subcategory, skuMappings]
+  );
+
   const buildStructuredParentSku = (
     catName: string,
     prodType: string,
     subCat: string,
-    prodTitle: string,
-    colCode: string,
-    seq: string
+    _prodTitle?: string,
+    _colCode?: string,
+    _seq?: string
   ) => {
-    const cleanAlpha = (str: string, len: number, fallback: string) => {
-      const cleaned = (str || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
-      return cleaned.length >= 2 ? cleaned.slice(0, len) : fallback;
-    };
-    const catSegment = cleanAlpha(catName, 3, 'PRD');
-    const typeSource = prodType || subCat || prodTitle;
-    const typeFirstWord = (typeSource || '').trim().split(/\s+/)[0] || '';
-    const typeSegment = cleanAlpha(typeFirstWord, 5, 'STD');
-    const colorSegment = cleanAlpha(colCode, 3, 'CLR');
-    let candidate = `RM-${catSegment}-${typeSegment}-${colorSegment}-${seq}`;
-    let bump = 1;
-    while (existingCatalogSkus.has(candidate.toUpperCase()) && bump < 50) {
-      const nextNum = ((parseInt(seq, 10) || 1000) + bump) % 9000 + 1000;
-      candidate = `RM-${catSegment}-${typeSegment}-${colorSegment}-${nextNum}`;
-      bump++;
-    }
-    return candidate;
+    return buildParentSku({
+      category: catName,
+      design: prodType,
+      subcategory: subCat,
+      mappings: skuMappings,
+    }).parentSku;
   };
 
-  const generateSku = (pSku: string, cCode: string, size: string) => {
-    const cleanParent = (pSku || 'RM-PRD').trim().toUpperCase();
-    const cleanColor = (cCode || 'CL').trim().toUpperCase();
-    const cleanSize = (size || 'STD').trim().toUpperCase();
-    if (cleanParent.includes(`-${cleanColor}-`)) {
-      return `${cleanParent}-${cleanSize}`;
-    }
-    return `${cleanParent}-${cleanColor}-${cleanSize}`;
+  const generateSku = (
+    _pSku: string,
+    cCode: string,
+    size: string,
+    cName?: string
+  ) => {
+    return generateStructuredVariantSku({
+      category,
+      design: typeStyle || kurtiType,
+      subcategory,
+      colorName: cName || cCode,
+      colorCode: cCode,
+      size: size === 'FS' ? 'Free size' : size,
+      mappings: skuMappings,
+    }).sku;
   };
+
+  const unmappedSkuWarnings = useMemo(() => {
+    const warnings: string[] = [];
+    if (category.trim() && currentSkuMeta.unmappedParts.includes('category')) {
+      warnings.push(`Category "${category.trim()}"`);
+    }
+    const designLabel = (typeStyle || kurtiType || subcategory).trim();
+    if (designLabel && currentSkuMeta.unmappedParts.includes('design')) {
+      warnings.push(`Design "${designLabel}"`);
+    }
+    colors.forEach((col) => {
+      const clrRes = resolveColorSkuCode(col.name, skuMappings, col.code);
+      if (!clrRes.mapped && col.name.trim()) {
+        warnings.push(`Colour "${col.name.trim()}"`);
+      }
+    });
+    return Array.from(new Set(warnings));
+  }, [category, typeStyle, kurtiType, subcategory, colors, currentSkuMeta, skuMappings]);
 
   // Variants Matrix: Color × Size (Hydrates synthetic 'Standard' rows when product has no colors so stock never drops to 0)
   const [variants, setVariants] = useState<VariantRow[]>(() => {
@@ -668,7 +687,7 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
               colorHex: col.hex,
               colorCode: col.code,
               size: 'Free size',
-              sku: keepExistingSku ? existing.sku : generateSku(parent, col.code, 'FS'),
+              sku: keepExistingSku ? existing.sku : generateSku(parent, col.code, 'FS', col.name),
             });
           } else {
             newRows.push({
@@ -678,7 +697,7 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
               colorHex: col.hex,
               colorCode: col.code,
               size: 'Free size',
-              sku: generateSku(parent, col.code, 'FS'),
+              sku: generateSku(parent, col.code, 'FS', col.name),
               stock: 0,
               priceOverride: '',
               active: true,
@@ -702,7 +721,7 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                 colorName: col.name,
                 colorHex: col.hex,
                 colorCode: col.code,
-                sku: keepExistingSku ? existing.sku : generateSku(parent, col.code, sz),
+                sku: keepExistingSku ? existing.sku : generateSku(parent, col.code, sz, col.name),
               });
             } else {
               newRows.push({
@@ -712,7 +731,7 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                 colorHex: col.hex,
                 colorCode: col.code,
                 size: sz,
-                sku: generateSku(parent, col.code, sz),
+                sku: generateSku(parent, col.code, sz, col.name),
                 stock: 0,
                 priceOverride: '',
                 active: true,
@@ -741,35 +760,30 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
 
       return newRows;
     });
-  }, [colors, selectedSizes, parentSku, isEditing, skuSequence, unassignedPrimaryImage, unassignedGalleryImages]);
+  }, [colors, selectedSizes, parentSku, isEditing, skuSequence, unassignedPrimaryImage, unassignedGalleryImages, category, typeStyle, kurtiType, subcategory, skuMappings]);
 
-  // Automatically update Parent SKU dynamically before first save ONLY once product details are being entered
+  // Automatically update Parent SKU dynamically before first save using controlled CATEGORY-DESIGN mapping
+  // (NEVER overwrites Parent SKU on existing products or when product name changes!)
   useEffect(() => {
     if (!isEditing && !isSkuManuallyEdited) {
-      const hasAnyInput = Boolean(
-        name.trim() ||
-          category.trim() ||
+      const hasSkuInputs = Boolean(
+        category.trim() ||
           subcategory.trim() ||
           kurtiType.trim() ||
-          typeStyle.trim() ||
-          colors.length > 0
+          typeStyle.trim()
       );
-      if (!hasAnyInput) {
+      if (!hasSkuInputs) {
         setParentSku('');
         return;
       }
-      const primaryColCode = colors[0]?.code || (colors[0]?.name ? getAutoColorCode(colors[0].name) : 'CLR');
       const autoSku = buildStructuredParentSku(
         category,
         typeStyle || kurtiType,
-        subcategory,
-        name,
-        primaryColCode,
-        skuSequence
+        subcategory
       );
       setParentSku(autoSku);
     }
-  }, [name, category, subcategory, kurtiType, typeStyle, colors, isEditing, isSkuManuallyEdited, skuSequence]);
+  }, [category, subcategory, kurtiType, typeStyle, isEditing, isSkuManuallyEdited, skuMappings]);
 
   // Fancy Product Naming & Dynamic Fancy Colour Naming State (No default colour pre-selected for new products)
   const [selectedBaseColorFamily, setSelectedBaseColorFamily] = useState<string>(() => {
@@ -1212,30 +1226,24 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
     setIsDirty(true);
   };
 
-  // Regenerate all variant SKUs
+  // Regenerate all variant SKUs in controlled CATEGORY-DESIGN-COLOUR-SIZE format
   const handleRegenerateAllSkus = () => {
     setIsDirty(true);
-    const primaryColCode = colors[0]?.code || (colors[0]?.name ? getAutoColorCode(colors[0].name) : 'CLR');
-    const parent =
-      parentSku ||
-      buildStructuredParentSku(
-        category,
-        typeStyle || kurtiType,
-        subcategory,
-        name,
-        primaryColCode,
-        skuSequence
-      );
-    if (!parentSku) {
-      setParentSku(parent);
-    }
+    const parent = buildStructuredParentSku(
+      category,
+      typeStyle || kurtiType,
+      subcategory
+    );
+    setParentSku(parent);
+    setIsSkuManuallyEdited(false);
+    manuallyEditedVariantSkusRef.current.clear();
     setVariants((prev) =>
       prev.map((row) => ({
         ...row,
-        sku: generateSku(parent, row.colorCode, row.size),
+        sku: generateSku(parent, row.colorCode, row.size, row.colorName),
       }))
     );
-    showToast('All variant SKUs regenerated');
+    showToast('All variant SKUs regenerated (CATEGORY-DESIGN-COLOUR-SIZE)');
   };
 
   // Main Product Gallery helpers (isolated from colour-specific photos)
@@ -2037,9 +2045,17 @@ export const AddProductPage: React.FC<AddProductPageProps> = ({
                       setIsSkuManuallyEdited(true);
                       setIsDirty(true);
                     }}
-                    placeholder="Auto-generates as you enter details..."
+                    placeholder="e.g. TRS-STF (auto-fills from Category & Design)"
                     className="w-full h-10 px-3 text-[13px] font-mono text-[#222222] bg-[#F7F6F3]/70 border border-[#E5E5E5] hover:border-[#222222]/40 focus:bg-white focus:border-[#222222] outline-none transition placeholder:text-[#777777]/60"
                   />
+                  <p className="text-[11px] text-[#777777]">
+                    Variant format: <span className="font-mono text-[#222222]">CATEGORY-DESIGN-COLOUR-SIZE</span> (e.g. <span className="font-mono">TRS-STF-BLK-038</span>)
+                  </p>
+                  {unmappedSkuWarnings.length > 0 && (
+                    <p className="text-[11px] text-amber-700">
+                      No controlled SKU code mapped yet for: {unmappedSkuWarnings.join(', ')}. Configure in Admin Settings → SKU Codes.
+                    </p>
+                  )}
                 </div>
               </div>
             </section>

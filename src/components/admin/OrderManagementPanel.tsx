@@ -38,6 +38,7 @@ import {
   PauseCircle,
   Layers,
   CheckSquare,
+  Copy,
 } from 'lucide-react';
 import { Order, WhatsAppHealthState, WhatsAppMessageLog } from '../../types';
 import { useStore } from '../../context/StoreContext';
@@ -185,7 +186,7 @@ export const OrderManagementPanel: React.FC<OrderManagementPanelProps> = ({ init
   const [selectedOrderForPrint, setSelectedOrderForPrint] = useState<Order | null>(null);
   const [selectedBulkOrdersForPrint, setSelectedBulkOrdersForPrint] = useState<Order[] | null>(null);
   const [isBulkStatusMenuOpen, setIsBulkStatusMenuOpen] = useState(false);
-  const [printModalTab, setPrintModalTab] = useState<'invoice' | 'label'>('invoice');
+  const [printModalTab, setPrintModalTab] = useState<'invoice' | 'packing' | 'label' | 'both'>('invoice');
   const [isRtoDropdownOpen, setIsRtoDropdownOpen] = useState(false);
 
   const getAdminAuthHeaders = (): Record<string, string> => {
@@ -409,7 +410,11 @@ export const OrderManagementPanel: React.FC<OrderManagementPanelProps> = ({ init
         const nameMatch = (order.customer?.name || '').toLowerCase().includes(q);
         const phoneMatch = (order.customer?.phone || order.customer?.mobile || '').toLowerCase().includes(q);
         const cityMatch = (order.customer?.city || '').toLowerCase().includes(q);
-        const itemsMatch = (order.items || []).some((item) => item.name.toLowerCase().includes(q));
+        const itemsMatch = (order.items || []).some(
+          (item) =>
+            item.name.toLowerCase().includes(q) ||
+            (item.sku && item.sku.toLowerCase().includes(q))
+        );
         const awbMatch = (order.awb_number || '').toLowerCase().includes(q);
 
         if (!idMatch && !nameMatch && !phoneMatch && !cityMatch && !itemsMatch && !awbMatch) {
@@ -3200,25 +3205,76 @@ export const OrderManagementPanel: React.FC<OrderManagementPanelProps> = ({ init
 
                 {/* Products List */}
                 <div>
-                  <span className="text-[10px] font-semibold text-slate-400 uppercase tracking-wider block mb-2">
-                    Order Items ({detailOrd.items?.length || 0})
-                  </span>
+                  <div className="flex items-center justify-between gap-2 mb-2">
+                    <span className="text-[10px] font-semibold text-slate-400 uppercase tracking-wider">
+                      Order Items ({detailOrd.items?.length || 0})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPrintModalTab('packing');
+                        setSelectedOrderForPrint(detailOrd);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[10px] font-semibold transition cursor-pointer"
+                    >
+                      <Printer className="w-3 h-3" />
+                      <span>Print Packing Label</span>
+                    </button>
+                  </div>
                   <div className="border border-slate-200 rounded-xl divide-y divide-slate-100 overflow-hidden">
                     {detailOrd.items?.map((item, idx) => (
-                      <div key={idx} className="p-3 flex items-center justify-between gap-3">
-                        <div className="flex items-center gap-3 min-w-0">
+                      <div key={idx} className="p-3 flex items-start justify-between gap-3">
+                        <div className="flex items-start gap-3 min-w-0">
                           {item.image && (
                             <img
                               src={item.image}
                               alt={item.name}
-                              className="w-11 h-11 rounded object-cover border border-slate-200 shrink-0"
+                              className="w-12 h-14 rounded object-cover border border-slate-200 shrink-0"
                             />
                           )}
-                          <div className="min-w-0">
-                            <div className="font-semibold text-slate-900 truncate">{item.name}</div>
-                            <div className="text-[11px] text-slate-500 mt-0.5">
-                              Size: <span className="font-medium text-slate-800">{item.size || 'Free Size'}</span> | Qty:{' '}
-                              <span className="font-medium text-slate-800">{item.quantity}</span>
+                          <div className="min-w-0 space-y-1">
+                            <div className="font-semibold text-slate-900 leading-snug">{item.name}</div>
+                            <div className="text-[11px] text-slate-600 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                              {item.design && (
+                                <span>
+                                  Design: <span className="font-medium text-slate-900">{item.design}</span>
+                                </span>
+                              )}
+                              {item.color && (
+                                <span>
+                                  Colour: <span className="font-medium text-slate-900">{item.color}</span>
+                                </span>
+                              )}
+                              <span>
+                                Size: <span className="font-semibold text-slate-900">{item.size || 'Free Size'}</span>
+                              </span>
+                              <span>
+                                Qty: <span className="font-semibold text-slate-900">{item.quantity}</span>
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-1.5 pt-0.5">
+                              {item.sku ? (
+                                <>
+                                  <span className="inline-flex items-center px-2 py-0.5 rounded bg-slate-100 border border-slate-300 font-mono text-[11px] font-bold text-slate-900 tracking-wide">
+                                    SKU: {item.sku}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      navigator.clipboard?.writeText(item.sku || '');
+                                      showToast(`Copied SKU: ${item.sku}`);
+                                    }}
+                                    className="p-1 rounded hover:bg-slate-100 text-slate-500 hover:text-slate-900 transition cursor-pointer"
+                                    title="Copy SKU"
+                                  >
+                                    <Copy className="w-3 h-3" />
+                                  </button>
+                                </>
+                              ) : (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded bg-slate-50 border border-slate-200 text-[10px] font-medium text-slate-500">
+                                  SKU: Not recorded (Historical order)
+                                </span>
+                              )}
                             </div>
                           </div>
                         </div>

@@ -155,6 +155,13 @@ export interface ManufacturerDetails {
   emailAddress?: string;
 }
 
+export interface SkuCodeMappings {
+  categoryCodes: Record<string, string>;
+  designCodesByCategory: Record<string, Record<string, string>>;
+  colorCodes: Record<string, string>;
+  sizeCodes?: Record<string, string>;
+}
+
 export interface Subcategory {
   id: string;
   name: string;
@@ -237,6 +244,8 @@ export interface OrderItem {
   image: string;
   size: string;
   color?: string;
+  sku?: string;
+  design?: string;
   quantity: number;
   price: number;
 }
@@ -851,6 +860,7 @@ export interface StoreSettings {
   returnPolicyText: string;
   contactInfo: string;
   manufacturerDefaults?: ManufacturerDetails;
+  skuCodeMappings?: SkuCodeMappings;
   adminPassword?: string;
   adminUsername?: string;
   delhiverySettings?: DelhiverySettings;

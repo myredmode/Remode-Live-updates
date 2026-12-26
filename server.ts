@@ -74,6 +74,13 @@ import {
   isProductDesignIssueReason,
 } from './src/utils/cancellationReasons.ts';
 import {
+  findProductSkuConflicts,
+  getEffectiveSkuMappings,
+  sanitizeSkuMappingsForSave,
+  resolveOrderItemSku,
+  resolveProductDesignLabel,
+} from './src/utils/skuGenerator.ts';
+import {
   getTemplateMetadataForMessageType,
   extractInboundWhatsAppMessage,
   resolveButtonAction,
@@ -1368,6 +1375,15 @@ function buildDelhiveryThermalLabelHtml(params: {
   codAmount: number;
   totalAmount: number;
   itemsSummary: string;
+  items?: Array<{
+    name?: string;
+    design?: string;
+    color?: string;
+    size?: string;
+    sku?: string;
+    quantity?: number;
+    image?: string;
+  }>;
   totalQty: number;
   weightKg: number;
   dimensionsText: string;
@@ -1564,9 +1580,33 @@ function buildDelhiveryThermalLabelHtml(params: {
     </div>
 
     <div class="items">
-      <div class="sec-title">SKU / ITEM SUMMARY:</div>
-      <div>${escapeLabelHtml(params.itemsSummary)}</div>
-      <div style="margin-top:4px;max-width:200px;">${orderBarcodeSvg}</div>
+      <div class="sec-title">PACKING &amp; SKU PICK LIST:</div>
+      ${
+        Array.isArray(params.items) && params.items.length > 0
+          ? params.items
+              .map((it) => {
+                const safeSku = String(it?.sku || '').trim();
+                const safeSkuBarcode = safeSku
+                  ? generateServerCode128Svg(safeSku.replace(/[^\x20-\x7E]/g, ''), 26)
+                  : '';
+                const qtyVal = Math.max(1, Number(it?.quantity || 1));
+                const metaParts = [
+                  it?.design ? `Design: ${escapeLabelHtml(it.design)}` : '',
+                  it?.color ? `Colour: ${escapeLabelHtml(it.color)}` : '',
+                  `Size: ${escapeLabelHtml(it?.size || 'Free')}`,
+                  `Qty: ${qtyVal}`,
+                ].filter(Boolean);
+                return `<div style="border:1px solid #111;padding:5px 6px;margin-top:4px;background:#fff;">
+                  <div style="font-size:10.5px;font-weight:800;color:#000;line-height:1.25;">${escapeLabelHtml(it?.name || 'Apparel')}</div>
+                  <div style="font-size:9.5px;color:#222;margin-top:2px;">${metaParts.join(' &bull; ')}</div>
+                  <div style="font-family:monospace;font-size:12px;font-weight:900;color:#000;margin-top:3px;letter-spacing:0.6px;">SKU: ${safeSku ? escapeLabelHtml(safeSku) : 'NOT RECORDED'}</div>
+                  ${safeSkuBarcode ? `<div style="margin-top:3px;max-width:220px;">${safeSkuBarcode}</div>` : ''}
+                </div>`;
+              })
+              .join('')
+          : `<div>${escapeLabelHtml(params.itemsSummary)}</div>`
+      }
+      <div style="margin-top:5px;max-width:200px;">${orderBarcodeSvg}</div>
     </div>
 
     <div class="shipper">
@@ -4038,6 +4078,21 @@ async function startServer() {
         )
       );
       const existing = readServerProducts();
+      const skuConflicts = findProductSkuConflicts(normalized, existing);
+      if (skuConflicts.length > 0) {
+        const first = skuConflicts[0];
+        const conflictList = Array.from(new Set(skuConflicts.map((c) => c.sku))).join(', ');
+        const msg =
+          first.reason === 'duplicate_in_catalog'
+            ? `Duplicate SKU rejected: ${conflictList} is already assigned to "${first.conflictingProductName}". Every variant must have a unique SKU.`
+            : `Duplicate SKU rejected: ${conflictList} is used more than once in this product.`;
+        return res.status(409).json({
+          success: false,
+          code: 'DUPLICATE_SKU',
+          message: msg,
+          conflicts: skuConflicts,
+        });
+      }
       const idx = existing.findIndex((p) => p.id === normalized.id);
       if (idx >= 0) {
         existing[idx] = { ...existing[idx], ...normalized };
@@ -4088,6 +4143,28 @@ async function startServer() {
       );
       const existing = readServerProducts();
       const idx = existing.findIndex((p) => p.id === id);
+      const mergedForValidation = idx >= 0 ? { ...existing[idx], ...normalized, id } : { ...normalized, id };
+      const shouldValidateSkus =
+        normalized.skuBySize !== undefined ||
+        normalized.colorOptions !== undefined ||
+        normalized.sku !== undefined;
+      if (shouldValidateSkus) {
+        const skuConflicts = findProductSkuConflicts(mergedForValidation, existing);
+        if (skuConflicts.length > 0) {
+          const first = skuConflicts[0];
+          const conflictList = Array.from(new Set(skuConflicts.map((c) => c.sku))).join(', ');
+          const msg =
+            first.reason === 'duplicate_in_catalog'
+              ? `Duplicate SKU rejected: ${conflictList} is already assigned to "${first.conflictingProductName}". Every variant must have a unique SKU.`
+              : `Duplicate SKU rejected: ${conflictList} is used more than once in this product.`;
+          return res.status(409).json({
+            success: false,
+            code: 'DUPLICATE_SKU',
+            message: msg,
+            conflicts: skuConflicts,
+          });
+        }
+      }
       if (idx >= 0) {
         const oldFiles = collectServerProductUploads(existing[idx]);
         const newFiles = new Set(collectServerProductUploads(normalized));
@@ -4460,9 +4537,28 @@ async function startServer() {
                   : prevOrder.cancellationReason,
             };
 
+        // Preserve immutable saved order-item SKUs & designs on existing orders (never infer/overwrite)
+        const preservedItems =
+          Array.isArray(safeIncoming.items) && Array.isArray(prevOrder.items)
+            ? safeIncoming.items.map((it: any, iIdx: number) => {
+                const prevIt = prevOrder.items[iIdx];
+                if (!prevIt || prevIt.productId !== it?.productId) return it;
+                const sameVariant =
+                  String(prevIt.size || '') === String(it?.size || '') &&
+                  String(prevIt.color || '').toLowerCase() === String(it?.color || '').toLowerCase();
+                if (!sameVariant) return it;
+                return {
+                  ...it,
+                  ...(prevIt.sku ? { sku: prevIt.sku } : {}),
+                  ...(prevIt.design ? { design: prevIt.design } : {}),
+                };
+              })
+            : prevOrder.items;
+
         const merged = {
           ...prevOrder,
           ...safeIncoming,
+          items: preservedItems,
           // Preserve authoritative confirmation, payment verification & webhook flags unless explicitly updated
           paymentVerified: Boolean(prevOrder.paymentVerified || (verifiedAdmin && incoming.paymentVerified)),
           paymentVerifiedAt: prevOrder.paymentVerifiedAt || (verifiedAdmin ? incoming.paymentVerifiedAt : undefined),
@@ -5095,11 +5191,16 @@ async function startServer() {
           if (colorChanged) diffParts.push(`Color ${orig.color || 'Default'} → ${newColor}`);
           changes.push(`${orig.name}: ${diffParts.join(', ')}`);
 
+          const resolvedNewSku = catalogProd ? resolveOrderItemSku(catalogProd, newSize || orig.size, newColor) : undefined;
+          const resolvedNewDesign = catalogProd ? resolveProductDesignLabel(catalogProd) : orig.design;
+
           nextItems[itemIdx] = {
             ...orig,
             size: newSize || orig.size,
             color: newColor || undefined,
             image: resolvedImage,
+            sku: resolvedNewSku,
+            design: resolvedNewDesign,
           };
         }
       }
@@ -5832,6 +5933,35 @@ async function startServer() {
       return res.json({ success: true, manufacturerDefaults, settings: publicCopy });
     } catch (err: any) {
       return res.status(500).json({ success: false, message: err?.message || 'Failed updating manufacturer defaults.' });
+    }
+  });
+
+  app.get('/api/admin/sku-mappings', requireStaffOrAdmin, (_req: Request, res: Response) => {
+    const current = readServerStoreSettings();
+    const mappings = getEffectiveSkuMappings(current?.skuCodeMappings);
+    return res.json({ success: true, skuCodeMappings: mappings });
+  });
+
+  app.put('/api/admin/sku-mappings', requireStaffOrAdmin, async (req: Request, res: Response) => {
+    try {
+      const raw = req.body?.skuCodeMappings || req.body || {};
+      const skuCodeMappings = sanitizeSkuMappingsForSave(raw);
+      const merged = {
+        ...readServerStoreSettings(),
+        skuCodeMappings,
+      };
+      writeServerStoreSettings(merged);
+      const publicCopy = sanitizeSettingsForPublicClient(merged);
+      if (isServerFirestoreEnabled()) {
+        await persistPublicStoreSettingsToFirestore(publicCopy);
+      }
+      return res.json({
+        success: true,
+        skuCodeMappings: getEffectiveSkuMappings(skuCodeMappings),
+        settings: publicCopy,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, message: err?.message || 'Failed updating SKU code mappings.' });
     }
   });
 
@@ -7767,6 +7897,7 @@ async function startServer() {
       codAmount: paymentMode.toUpperCase() === 'COD' ? totalAmount : 0,
       totalAmount,
       itemsSummary,
+      items,
       totalQty,
       weightKg,
       dimensionsText: dims,
@@ -12617,6 +12748,7 @@ async function startServer() {
         codAmount: paymentMode === 'COD' ? totalAmount : 0,
         totalAmount,
         itemsSummary,
+        items,
         totalQty,
         weightKg: Number(order.final_package_weight || 0.45),
         dimensionsText: `${Number(order.final_package_length || 25)} x ${Number(order.final_package_width || 20)} x ${Number(order.final_package_height || 4)} cm`,
@@ -15347,6 +15479,7 @@ async function startServer() {
       codAmount: paymentMode === 'COD' ? totalAmount : 0,
       totalAmount,
       itemsSummary,
+      items,
       totalQty,
       weightKg,
       dimensionsText: dims,
