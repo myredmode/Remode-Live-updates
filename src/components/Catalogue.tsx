@@ -436,7 +436,7 @@ export const Catalogue: React.FC = () => {
   return (
     <div className="w-full bg-white font-sans text-zinc-900 pb-20 sm:pb-12">
       {isBrowsingSubcategoryShowcase ? (
-        <section className="w-full bg-zinc-950 overflow-hidden">
+        <section className="w-full bg-zinc-950">
           {/* Quick bar on Subcategory Showcase so customers can view All Products or All in this Category */}
           <div className="w-full bg-white border-b border-zinc-200 px-3 sm:px-6 lg:px-8 py-2.5">
             <div className="max-w-[1920px] mx-auto flex items-center justify-between gap-3">
@@ -489,8 +489,8 @@ export const Catalogue: React.FC = () => {
             </div>
           </div>
 
-          {/* 1. Mobile Subcategories (Stacked Full-Screen Banners) */}
-          <div className="md:hidden w-full flex flex-col">
+          {/* 1. Mobile Subcategories (Stacked Full-Screen Banners — matches HomeView exactly) */}
+          <div className="w-full space-y-0 md:hidden">
             {activeSubcategories.map((sub, idx) => {
               const rawSubImage = sub.imageUrl || sub.bannerUrl;
               const resolvedSubImg = getSubcategoryImage(sub.slug, sub.name, rawSubImage);
@@ -505,7 +505,7 @@ export const Catalogue: React.FC = () => {
                     setSubcategoriesShowcaseCategorySlug(null);
                     window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
                   }}
-                  className="relative w-full aspect-[2/3] overflow-hidden bg-zinc-950 cursor-pointer select-none group border-b border-zinc-900/40 active:scale-[0.992] transition-transform duration-150"
+                  className="relative block w-full aspect-[2/3] overflow-hidden bg-zinc-950 cursor-pointer select-none group border-b border-zinc-900/10 active:scale-[0.992] transition-transform duration-150"
                   role="button"
                   tabIndex={0}
                   aria-label={`Explore ${sub.name}`}
@@ -514,25 +514,25 @@ export const Catalogue: React.FC = () => {
                     <img
                       src={imageUrl}
                       alt={sub.name}
-                      className="w-full h-full object-cover object-top transition-transform duration-700 ease-out group-hover:scale-105"
+                      className="absolute inset-0 w-full h-full object-cover object-top transition-transform duration-700 ease-out group-hover:scale-105"
                       loading={idx === 0 ? 'eager' : 'lazy'}
                     />
                   ) : (
-                    <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-b from-zinc-900 to-black text-white p-6 text-center">
+                    <div className="absolute inset-0 w-full h-full flex flex-col items-center justify-center bg-gradient-to-b from-zinc-900 to-black text-white p-6 text-center">
                       <img src="/assets/redmode-official-emblem.png" alt="REDMODE" className="w-16 h-16 opacity-50 mb-4 object-contain" />
                       <span className="text-xs font-semibold tracking-[0.25em] uppercase text-zinc-400">REDMODE COLLECTION</span>
                       <span className="text-2xl font-bold tracking-wider uppercase text-white mt-1">{sub.name}</span>
                     </div>
                   )}
                   <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/25 to-transparent pointer-events-none" />
-                  <div className="absolute inset-x-0 bottom-8 px-4 text-center flex flex-col items-center justify-center pointer-events-none space-y-1">
-                    <span className="text-[10px] font-semibold tracking-[0.24em] text-zinc-300 uppercase drop-shadow-md">
+                  <div className="absolute inset-x-0 bottom-8 px-4 text-center flex flex-col items-center justify-center pointer-events-none space-y-2">
+                    <span className="text-xs font-semibold tracking-[0.22em] text-zinc-200 uppercase drop-shadow-md">
                       {sub.description || 'EXCLUSIVE LUXURY EDIT'}
                     </span>
                     <h2 className="text-3xl font-bold uppercase tracking-wider text-white drop-shadow-[0_2px_12px_rgba(0,0,0,0.8)]">
                       {sub.name.toUpperCase()}
                     </h2>
-                    <span className="text-[10px] text-white/90 tracking-[0.18em] uppercase font-medium pt-1 underline underline-offset-4 decoration-white/60">
+                    <span className="text-xs text-white/95 tracking-[0.18em] uppercase font-medium pt-1 underline underline-offset-4 decoration-white/70">
                       EXPLORE COLLECTION →
                     </span>
                   </div>
@@ -544,7 +544,7 @@ export const Catalogue: React.FC = () => {
           {/* 2. Desktop Subcategories Grid (Side-by-Side Vertical Split Banners) */}
           <div
             id="desktop-subcategory-banners"
-            className="hidden md:grid w-full h-[calc(100vh-48px)] min-h-[600px] max-h-[920px] bg-zinc-950 overflow-hidden"
+            className="hidden md:grid w-full h-[calc(100vh-56px)] min-h-[600px] max-h-[920px] bg-zinc-950 overflow-hidden"
             style={{
               gridTemplateColumns: `repeat(${activeSubcategories.length}, minmax(0, 1fr))`,
             }}
@@ -572,11 +572,11 @@ export const Catalogue: React.FC = () => {
                     <img
                       src={imageUrl}
                       alt={sub.name}
-                      className="w-full h-full object-cover object-top transition-transform duration-700 ease-out group-hover:scale-105"
+                      className="absolute inset-0 w-full h-full object-cover object-top transition-transform duration-700 ease-out group-hover:scale-105"
                       loading={idx === 0 ? 'eager' : 'lazy'}
                     />
                   ) : (
-                    <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-b from-zinc-900 to-black text-white p-6 text-center">
+                    <div className="absolute inset-0 w-full h-full flex flex-col items-center justify-center bg-gradient-to-b from-zinc-900 to-black text-white p-6 text-center">
                       <img src="/assets/redmode-official-emblem.png" alt="REDMODE" className="w-14 h-14 opacity-50 mb-4 object-contain" />
                       <span className="text-xs font-semibold tracking-[0.25em] uppercase text-zinc-400">REDMODE COLLECTION</span>
                       <span className="text-lg font-bold tracking-wider uppercase text-white mt-1">{sub.name}</span>

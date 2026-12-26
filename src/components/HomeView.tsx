@@ -92,11 +92,11 @@ export const HomeView: React.FC = () => {
         <img
           src={getCacheBustedUrl(displayImg, cat.updatedAt || cat.order)}
           alt={cat.name}
-          className="w-full h-full object-cover object-top transition-transform duration-700 ease-out group-hover:scale-105"
+          className="absolute inset-0 w-full h-full object-cover object-top transition-transform duration-700 ease-out group-hover:scale-105"
           loading="eager"
         />
       ) : (
-        <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-b from-zinc-900 to-black text-white p-6 text-center">
+        <div className="absolute inset-0 w-full h-full flex flex-col items-center justify-center bg-gradient-to-b from-zinc-900 to-black text-white p-6 text-center">
           <img src="/assets/redmode-official-emblem.png" alt="REDMODE" className="w-14 h-14 opacity-50 mb-4 object-contain" />
           <span className="text-xs font-semibold tracking-[0.25em] uppercase text-zinc-400">REDMODE COLLECTION</span>
           <span className="text-lg font-bold tracking-wider uppercase text-white mt-1">{cat.name}</span>
@@ -143,7 +143,7 @@ export const HomeView: React.FC = () => {
             key={`mobile-${cat.id}`}
             id={`home-category-banner-${cat.slug}`}
             onClick={() => handleCategoryClick(cat)}
-            className="relative w-full aspect-[2/3] overflow-hidden bg-zinc-950 cursor-pointer select-none group border-b border-zinc-900/10 active:scale-[0.992] transition-transform duration-150"
+            className="relative block w-full aspect-[2/3] overflow-hidden bg-zinc-950 cursor-pointer select-none group border-b border-zinc-900/10 active:scale-[0.992] transition-transform duration-150"
             role="button"
             tabIndex={0}
             aria-label={`Explore ${cat.name} Collection`}
@@ -152,11 +152,11 @@ export const HomeView: React.FC = () => {
               <img
                 src={getCacheBustedUrl(displayImg, cat.updatedAt || cat.order)}
                 alt={cat.name}
-                className="w-full h-full object-cover object-top transition-transform duration-700 ease-out group-hover:scale-105"
+                className="absolute inset-0 w-full h-full object-cover object-top transition-transform duration-700 ease-out group-hover:scale-105"
                 loading={idx === 0 ? 'eager' : 'lazy'}
               />
             ) : (
-              <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-b from-zinc-900 to-black text-white p-6 text-center">
+              <div className="absolute inset-0 w-full h-full flex flex-col items-center justify-center bg-gradient-to-b from-zinc-900 to-black text-white p-6 text-center">
                 <img src="/assets/redmode-official-emblem.png" alt="REDMODE" className="w-16 h-16 opacity-50 mb-4 object-contain" />
                 <span className="text-xs font-semibold tracking-[0.25em] uppercase text-zinc-400">REDMODE COLLECTION</span>
                 <span className="text-2xl font-bold tracking-wider uppercase text-white mt-1">{cat.name}</span>
