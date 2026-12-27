@@ -13,65 +13,167 @@ import { SeoManager } from './components/SeoManager';
 import { resolveCanonicalPath } from './utils/seo';
 import { useNavigationAnalytics } from './hooks/useNavigationAnalytics';
 
+const CHUNK_RELOAD_KEY = 'redmode_chunk_reload_attempted';
+
+const isChunkLoadError = (err: unknown): boolean => {
+  const msg = String((err as any)?.message || err || '');
+  return (
+    msg.includes('Failed to fetch dynamically imported module') ||
+    msg.includes('Importing a module script failed') ||
+    msg.includes('Loading chunk') ||
+    msg.includes('ChunkLoadError')
+  );
+};
+
+function lazyWithRetry<T extends React.ComponentType<any>>(
+  factory: () => Promise<{ default: T }>
+): React.LazyExoticComponent<T> {
+  return lazy(async () => {
+    try {
+      const mod = await factory();
+      try {
+        sessionStorage.removeItem(CHUNK_RELOAD_KEY);
+      } catch {}
+      return mod;
+    } catch (firstErr) {
+      if (!isChunkLoadError(firstErr)) throw firstErr;
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      try {
+        const mod = await factory();
+        try {
+          sessionStorage.removeItem(CHUNK_RELOAD_KEY);
+        } catch {}
+        return mod;
+      } catch (retryErr) {
+        if (isChunkLoadError(retryErr) && typeof window !== 'undefined') {
+          let alreadyReloaded = false;
+          try {
+            alreadyReloaded = sessionStorage.getItem(CHUNK_RELOAD_KEY) === '1';
+            if (!alreadyReloaded) sessionStorage.setItem(CHUNK_RELOAD_KEY, '1');
+          } catch {}
+          if (!alreadyReloaded) {
+            window.location.reload();
+            return new Promise<{ default: T }>(() => {});
+          }
+        }
+        throw retryErr;
+      }
+    }
+  });
+}
+
+interface RouteErrorBoundaryProps {
+  children?: React.ReactNode;
+  resetKey?: string;
+}
+
+interface RouteErrorBoundaryState {
+  hasError: boolean;
+}
+
+class RouteErrorBoundary extends React.Component<
+  RouteErrorBoundaryProps,
+  RouteErrorBoundaryState
+> {
+  declare props: Readonly<RouteErrorBoundaryProps>;
+  declare state: RouteErrorBoundaryState;
+  declare setState: (state: Partial<RouteErrorBoundaryState>) => void;
+
+  constructor(props: RouteErrorBoundaryProps) {
+    super(props);
+    this.state = { hasError: false };
+  }
+
+  static getDerivedStateFromError(): RouteErrorBoundaryState {
+    return { hasError: true };
+  }
+
+  componentDidUpdate(prevProps: RouteErrorBoundaryProps) {
+    if (this.state.hasError && prevProps.resetKey !== this.props.resetKey) {
+      this.setState({ hasError: false });
+    }
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="min-h-[55vh] w-full flex flex-col items-center justify-center p-8 bg-white text-center space-y-4">
+          <p className="text-sm font-medium text-zinc-800">
+            This page could not be loaded right now.
+          </p>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="px-5 py-2.5 bg-zinc-950 text-white text-xs font-semibold uppercase tracking-[0.18em] hover:bg-zinc-800 transition cursor-pointer"
+          >
+            Reload Page
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 // Lazy-loaded routes & heavy modules to keep storefront initial bundle fast and lightweight
-const ProductDetail = lazy(() =>
+const ProductDetail = lazyWithRetry(() =>
   import('./components/ProductDetail').then((m) => ({ default: m.ProductDetail }))
 );
-const Checkout = lazy(() =>
+const Checkout = lazyWithRetry(() =>
   import('./components/Checkout').then((m) => ({ default: m.Checkout }))
 );
-const TrackOrder = lazy(() =>
+const TrackOrder = lazyWithRetry(() =>
   import('./components/TrackOrder').then((m) => ({ default: m.TrackOrder }))
 );
-const MyAccount = lazy(() =>
+const MyAccount = lazyWithRetry(() =>
   import('./components/MyAccount').then((m) => ({ default: m.MyAccount }))
 );
-const ContactUs = lazy(() =>
+const ContactUs = lazyWithRetry(() =>
   import('./components/ContactUs').then((m) => ({ default: m.ContactUs }))
 );
-const Catalogue = lazy(() =>
+const Catalogue = lazyWithRetry(() =>
   import('./components/Catalogue').then((m) => ({ default: m.Catalogue }))
 );
-const AllProductsPage = lazy(() =>
+const AllProductsPage = lazyWithRetry(() =>
   import('./components/AllProductsPage').then((m) => ({ default: m.AllProductsPage }))
 );
-const Blogs = lazy(() =>
+const Blogs = lazyWithRetry(() =>
   import('./components/Blogs').then((m) => ({ default: m.Blogs }))
 );
-const WishlistView = lazy(() =>
+const WishlistView = lazyWithRetry(() =>
   import('./components/WishlistView').then((m) => ({ default: m.WishlistView }))
 );
-const SearchModal = lazy(() =>
+const SearchModal = lazyWithRetry(() =>
   import('./components/SearchModal').then((m) => ({ default: m.SearchModal }))
 );
-const AdminPanel = lazy(() =>
+const AdminPanel = lazyWithRetry(() =>
   import('./components/admin/AdminPanel').then((m) => ({ default: m.AdminPanel }))
 );
-const AdminLoginGate = lazy(() =>
+const AdminLoginGate = lazyWithRetry(() =>
   import('./components/admin/AdminLoginGate').then((m) => ({ default: m.AdminLoginGate }))
 );
-const PrivacyPolicy = lazy(() =>
+const PrivacyPolicy = lazyWithRetry(() =>
   import('./components/PrivacyPolicy').then((m) => ({ default: m.PrivacyPolicy }))
 );
-const TermsAndConditions = lazy(() =>
+const TermsAndConditions = lazyWithRetry(() =>
   import('./components/TermsAndConditions').then((m) => ({ default: m.TermsAndConditions }))
 );
-const CancellationPolicy = lazy(() =>
+const CancellationPolicy = lazyWithRetry(() =>
   import('./components/CancellationPolicy').then((m) => ({ default: m.CancellationPolicy }))
 );
-const ShippingPolicy = lazy(() =>
+const ShippingPolicy = lazyWithRetry(() =>
   import('./components/ShippingPolicy').then((m) => ({ default: m.ShippingPolicy }))
 );
-const ReturnsExchange = lazy(() =>
+const ReturnsExchange = lazyWithRetry(() =>
   import('./components/ReturnsExchange').then((m) => ({ default: m.ReturnsExchange }))
 );
-const StitchingServices = lazy(() =>
+const StitchingServices = lazyWithRetry(() =>
   import('./components/StitchingServices').then((m) => ({ default: m.StitchingServices }))
 );
-const SizeGuide = lazy(() =>
+const SizeGuide = lazyWithRetry(() =>
   import('./components/SizeGuide').then((m) => ({ default: m.SizeGuide }))
 );
-const FAQs = lazy(() =>
+const FAQs = lazyWithRetry(() =>
   import('./components/FAQs').then((m) => ({ default: m.FAQs }))
 );
 
@@ -801,9 +903,11 @@ const StoreContent: React.FC = () => {
             exit={shouldReduceMotion ? undefined : 'exit'}
             className="w-full flex-1 flex flex-col"
           >
-            <Suspense fallback={<RouteLoadingFallback />}>
-              {renderActiveView()}
-            </Suspense>
+            <RouteErrorBoundary resetKey={viewKey}>
+              <Suspense fallback={<RouteLoadingFallback />}>
+                {renderActiveView()}
+              </Suspense>
+            </RouteErrorBoundary>
           </motion.div>
         </AnimatePresence>
       </main>

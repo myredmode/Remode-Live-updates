@@ -15819,6 +15819,7 @@ async function startServer() {
       if (seoPayload.robots === 'noindex, nofollow') {
         res.setHeader('X-Robots-Tag', 'noindex, nofollow');
       }
+      res.setHeader('Cache-Control', 'no-store, must-revalidate');
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       return res.status(200).send(patchedHtml);
     } catch (err: any) {
@@ -15827,6 +15828,7 @@ async function startServer() {
         path: req.path,
         error: err?.message || String(err),
       });
+      res.setHeader('Cache-Control', 'no-store, must-revalidate');
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       return res.status(200).send(rawHtml);
     }
@@ -15838,6 +15840,9 @@ async function startServer() {
     app.get('*', (req: Request, res: Response) => {
       if (req.path.startsWith('/api/')) {
         return res.status(404).json({ success: false, message: 'API endpoint not found.' });
+      }
+      if (req.path.startsWith('/assets/')) {
+        return res.status(404).type('text/plain').send('Asset not found');
       }
       return sendRouteAwareSeoHtml(req, res, getCachedFallbackHtml());
     });
